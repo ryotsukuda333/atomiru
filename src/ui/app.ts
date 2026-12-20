@@ -43,6 +43,7 @@ import {
   mediaLabel,
   OVERVIEW_UNAVAILABLE,
   posterSource,
+  RATING_PENDING_TEXT,
   ratingView,
   tmdbUrl,
   type RatingView,
@@ -1788,8 +1789,9 @@ export class App {
     return { value: this.notes.get(work.key) ?? '', source: 'local-note' };
   }
 
-  /** CSSで描く1〜3個の星（★・★★は銀、★★★は金。空星なし。装飾で読み上げは親のaria-labelが担う）。 */
-  private starsEl(r: RatingView): HTMLElement {
+  /** CSSで描く1〜3個の星（★・★★は銀、★★★は金。空星なし。装飾で読み上げは親のaria-labelが担う）。評価保留（1～29票）はnull。 */
+  private starsEl(r: RatingView): HTMLElement | null {
+    if (r.stars === 0 || r.medal === null) return null;
     return h(
       'span',
       { class: `stars stars-${r.medal}`, 'aria-hidden': 'true', 'data-stars': r.stars },
@@ -1799,10 +1801,12 @@ export class App {
 
   /**
    * カード右上の星だけの表示（帯・背景なし・数値なし。操作不可・pointer-events noneでスワイプは透過）。
-   * 評価が無ければ何も出さない（偽の星やバッジを出さない）。
+   * 評価が無い・1～29票（評価保留）なら何も出さない（偽の星やバッジ・読み上げを出さない）。
    */
   private ratingRibbon(r: RatingView | null): HTMLElement | null {
-    if (!r) return null;
+    if (!r || r.pending || r.starLabel === null) return null;
+    const stars = this.starsEl(r);
+    if (!stars) return null;
     return h(
       'div',
       {
@@ -1813,7 +1817,7 @@ export class App {
         'data-fid': 'rating',
         'data-stars': r.stars,
       },
-      this.starsEl(r),
+      stars,
     );
   }
 
@@ -1860,14 +1864,20 @@ export class App {
     );
   }
 
+  /** 詳細の評価。点数・件数は常に残し、1～29票は星を出さず「評価保留」を明示する。 */
   private ratingEl(tag: 'li' | 'p', r: RatingView, cls: string): HTMLElement {
-    return h(
+    const el = h(
       tag,
-      { class: cls, title: r.label, 'aria-label': r.label, 'data-fid': 'rating' },
-      this.starsEl(r),
+      { class: r.pending ? `${cls} rating-pending` : cls, title: r.label, 'aria-label': r.label, 'data-fid': 'rating' },
+    );
+    const stars = this.starsEl(r);
+    if (stars) el.append(stars);
+    el.append(
       h('span', { class: 'rating-score', 'aria-hidden': 'true' }, r.score),
       h('span', { class: 'rating-count', 'aria-hidden': 'true' }, r.count),
     );
+    if (r.pending) el.append(h('span', { class: 'rating-count rating-pending-note', 'aria-hidden': 'true' }, RATING_PENDING_TEXT));
+    return el;
   }
 
   private renderDetail(e: ShelfEntry): HTMLElement {

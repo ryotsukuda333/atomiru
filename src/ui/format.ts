@@ -54,9 +54,14 @@ export const OVERVIEW_UNAVAILABLE = '日本語のあらすじはまだ用意さ�
 
 /** カードの格付け枠。gold=8.5以上、silver=7.5以上（どちらも30件以上）。 */
 export type RatingTier = 'gold' | 'silver' | null;
-/** 星の色。★（評価あり・30件未満または7.5未満）と★★は銀、★★★だけ金。星の数（基準）は従来どおり。 */
+/** 星の色。★（30票以上で7.5未満）と★★は銀、★★★だけ金。1～29票は星なし（評価保留）。 */
 export type StarMedal = 'silver' | 'gold';
 export type StarCount = 1 | 2 | 3;
+/** 1～29票は星を出さない（評価保留）。表示用の星の数は0〜3。 */
+export type ShownStarCount = 0 | StarCount;
+
+/** 1～29票のときの明示（詳細のみ。カードには出さない）。 */
+export const RATING_PENDING_TEXT = '評価保留（投票数30票未満）';
 
 export const TIER_MIN_VOTES = 30;
 export const SILVER_MIN_SCORE = 7.5;
@@ -69,17 +74,20 @@ export interface RatingView {
   readonly count: string;
   /** title/aria用の完全な説明。 */
   readonly label: string;
-  /** 星の数（1〜3。空星は描かない）。 */
-  readonly stars: StarCount;
-  readonly medal: StarMedal;
-  /** 星だけの読み上げ用（例: 「星2つ（銀）」）。カードは数値を出さない。 */
-  readonly starLabel: string;
+  /** 星の数（0〜3。0は1～29票の評価保留で星を描かない。空星は描かない）。 */
+  readonly stars: ShownStarCount;
+  /** 星の色。評価保留（stars=0）はnull。 */
+  readonly medal: StarMedal | null;
+  /** 星だけの読み上げ用（例: 「星2つ（銀）」）。カードは数値を出さない。評価保留はnull（カードに何も出さない）。 */
+  readonly starLabel: string | null;
   readonly tier: RatingTier;
+  /** 1～29票で星を出さない（評価保留）。 */
+  readonly pending: boolean;
 }
 
 const MEDAL_NAMES: Record<StarMedal, string> = { silver: '銀', gold: '金' };
 
-/** 格付けから星の段階へ。評価があれば最低★1（銀）。 */
+/** 格付けから星の段階へ（30票以上のときだけ使う）。30票以上なら最低★1（銀）。 */
 export function starMedal(tier: RatingTier): { readonly stars: StarCount; readonly medal: StarMedal } {
   if (tier === 'gold') return { stars: 3, medal: 'gold' };
   if (tier === 'silver') return { stars: 2, medal: 'silver' };
@@ -102,6 +110,19 @@ export function ratingView(work: { readonly voteAverage?: number; readonly voteC
   const full = n.toLocaleString('ja-JP');
   const count = n >= 10_000 ? `${(Math.floor(n / 1000) / 10).toLocaleString('ja-JP')}万件` : `${full}件`;
   const tier = ratingTier(avg, n);
+  if (n < TIER_MIN_VOTES) {
+    // 1～29票: 星はDOM・読み上げとも出さない。詳細の点数・件数は残し、評価保留を明示する。
+    return {
+      score: `TMDB ${score}/10`,
+      count,
+      label: `TMDB評価 10点中${score}（${full}件の評価）。${RATING_PENDING_TEXT}`,
+      stars: 0,
+      medal: null,
+      starLabel: null,
+      tier,
+      pending: true,
+    };
+  }
   const { stars, medal } = starMedal(tier);
   return {
     score: `TMDB ${score}/10`,
@@ -111,6 +132,7 @@ export function ratingView(work: { readonly voteAverage?: number; readonly voteC
     medal,
     starLabel: `TMDB評価 星${stars}つ（${MEDAL_NAMES[medal]}）`,
     tier,
+    pending: false,
   };
 }
 
