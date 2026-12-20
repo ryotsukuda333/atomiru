@@ -233,6 +233,11 @@ function renderCredits(src: SourceInfo, nowMs: number): HTMLElement[] {
       ),
       h('p', { class: 'tmdb-notice', lang: 'en' }, TMDB_NOTICE),
       h('p', {}, '表示する配信情報は候補です。配信の有無や期間は変わることがあるため、視聴前に各配信サービスで確認してください。'),
+      h(
+        'p',
+        { 'data-fid': 'sole-service-note' },
+        '「見放題は◯◯のみ」は、TMDB経由のJustWatch日本の見放題欄に対象5社のうち1社だけ記載されていることを確認できた一部の作品に表示します。独占契約や現在の配信を保証するものではありません。',
+      ),
       h('p', { class: 'info-links' }, externalLink(LINKS.tmdb, 'TMDB'), externalLink(LINKS.justwatch, 'JustWatch')),
     ),
   ];

@@ -44,7 +44,16 @@ export interface Work {
   readonly voteAverage?: number;
   /** TMDB評価件数（1以上の整数）。voteAverageと対。 */
   readonly voteCount?: number;
+  /**
+   * TMDB経由のJustWatch日本で見放題欄に対象5社のうち1社だけ記載された作品のその1社。
+   * 独占契約や現在の配信を保証しない。旧カタログ・該当なしは省略。
+   */
+  readonly soleJpService?: SoleJpService;
 }
+
+/** 「見放題は◯◯のみ」表示に使う配信サービス識別子（列挙のみ）。 */
+export const SOLE_JP_SERVICES = ['netflix', 'primeVideo', 'unext', 'hulu', 'abema'] as const;
+export type SoleJpService = (typeof SOLE_JP_SERVICES)[number];
 
 /** 評価件数の上限。 */
 export const MAX_VOTE_COUNT = 100_000_000;

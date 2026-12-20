@@ -1175,6 +1175,45 @@ select:disabled {
   background: #463c28;
 }
 
+/* 「見放題は◯◯のみ」：タグ列の一番左。各社色（docs/atomiru-motion.htmlと同じ）を不透明に塗り、
+   判断色が透けて染まらないようにする。白文字で読めるコントラスト。狭い幅では列ごと折り返し、長くても枠内で改行する。 */
+.ticket .tag-sole {
+  --svc: #d9101b;
+  --svc-edge: #d9101b;
+  max-width: 100%;
+  border-color: var(--svc-edge);
+  background: var(--svc);
+  color: #fff;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.35);
+}
+
+.ticket .tag-sole[data-svc='netflix'] {
+  --svc: #d9101b;
+  --svc-edge: #d9101b;
+}
+
+.ticket .tag-sole[data-svc='primeVideo'] {
+  --svc: #0a5fb4;
+  --svc-edge: #0a5fb4;
+}
+
+.ticket .tag-sole[data-svc='unext'] {
+  --svc: #0b1f3f;
+  --svc-edge: #4fc3f0;
+}
+
+.ticket .tag-sole[data-svc='hulu'] {
+  --svc: #14703a;
+  --svc-edge: #14703a;
+}
+
+.ticket .tag-sole[data-svc='abema'] {
+  --svc: #111;
+  --svc-edge: rgb(255 255 255 / 0.55);
+}
+
 .ticket .rating-score {
   color: var(--paper);
 }

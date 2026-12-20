@@ -6,6 +6,8 @@ import {
   MAX_VOTE_COUNT,
   POSTER_SIZES,
   SCHEMA_VERSION,
+  SOLE_JP_SERVICES,
+  type SoleJpService,
   type Catalog,
   type ImageConfig,
   type PosterSize,
@@ -46,7 +48,12 @@ const CATALOG_FIELDS = [
 const WORK_FIELDS = [
   'key', 'id', 'mediaType', 'title', 'overview', 'posterPath', 'year', 'genreIds', 'isJapaneseAnime',
 ] as const;
-const WORK_OPTIONAL_FIELDS = ['voteAverage', 'voteCount'] as const;
+const WORK_OPTIONAL_FIELDS = ['voteAverage', 'voteCount', 'soleJpService'] as const;
+
+/** 既知の配信サービス識別子か（未知値・大文字違い・非文字列は不可）。 */
+export function isSoleJpService(v: unknown): v is SoleJpService {
+  return typeof v === 'string' && (SOLE_JP_SERVICES as readonly string[]).includes(v);
+}
 const IMAGE_FIELDS = ['secureBaseUrl', 'posterSize', 'fetchedAt', 'expiresAt'] as const;
 const PROVIDER_FIELDS = ['movie', 'tv'] as const;
 
@@ -218,8 +225,11 @@ function validateWork(ctx: Ctx, path: string, v: unknown): Work | null {
   if (hasAvg !== hasCount) ctx.add(path, 'voteAverage and voteCount must appear together');
   if (hasAvg && !isVoteAverage(v['voteAverage'])) ctx.add(`${path}.voteAverage`, 'must be a number 0..10 with at most 1 decimal');
   if (hasCount && !isVoteCount(v['voteCount'])) ctx.add(`${path}.voteCount`, `must be an integer 1..${MAX_VOTE_COUNT}`);
+  const hasSole = Object.prototype.hasOwnProperty.call(v, 'soleJpService');
+  if (hasSole && !isSoleJpService(v['soleJpService'])) ctx.add(`${path}.soleJpService`, `must be one of ${SOLE_JP_SERVICES.join(', ')}`);
   if (ctx.errors.length !== before || genres === null) return null;
   const rating = hasAvg && hasCount ? { voteAverage: v['voteAverage'] as number, voteCount: v['voteCount'] as number } : {};
+  const sole = hasSole ? { soleJpService: v['soleJpService'] as SoleJpService } : {};
   return {
     key: key as WorkKey,
     id: id as number,
@@ -231,6 +241,7 @@ function validateWork(ctx: Ctx, path: string, v: unknown): Work | null {
     genreIds: genres,
     isJapaneseAnime: isJapaneseAnime as boolean,
     ...rating,
+    ...sole,
   };
 }
 

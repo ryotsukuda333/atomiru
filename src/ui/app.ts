@@ -10,9 +10,12 @@ import {
   reshuffleQueue,
   resolveCurrentKey,
   toJstDate,
+  isSoleJpService,
   type DecisionStatus,
   type Filter,
+  type FreshnessStatus,
   type SavedMetadata,
+  type SoleJpService,
   type Work,
   type WorkKey,
 } from '../domain/index';
@@ -1740,9 +1743,12 @@ export class App {
         )
       : h('p', { id: overviewId, class: 'overview missing' }, OVERVIEW_UNAVAILABLE);
     const rating = ratingView(work);
+    const sole = soleServiceTag(work, { isDemo: this.isDemo, freshness: this.snap?.freshness?.status });
     const tags = h(
       'ul',
       { class: 'meta tags', 'aria-label': '作品の種類', 'data-meta': cardMetaText(work.mediaType, work.isJapaneseAnime, work.year, work.genreIds) },
+      // 配信タグはタグ列の一番左。既存の種類・年タグはそのまま後ろに続く。
+      ...(sole ? [h('li', { class: 'tag tag-sole', 'data-svc': sole.service, 'data-fid': 'sole-service' }, sole.label)] : []),
       ...cardTags(work.mediaType, work.isJapaneseAnime, work.year, work.genreIds).map((t) => h('li', { class: `tag tag-${t.kind}` }, t.label)),
     );
     const ribbon = this.ratingRibbon(rating);
@@ -2264,6 +2270,29 @@ export interface OverviewRevealInput {
   readonly overviewTop: number;
   /** 文書の最大スクロール量。 */
   readonly maxScroll: number;
+}
+
+/** 「見放題は◯◯のみ」タグの表示名（各社の正式な表記）。 */
+export const SOLE_SERVICE_LABELS: Readonly<Record<SoleJpService, string>> = {
+  netflix: 'Netflix',
+  primeVideo: 'Prime Video',
+  unext: 'U-NEXT',
+  hulu: 'Hulu',
+  abema: 'ABEMA',
+};
+
+/**
+ * 探すの現在カードに出す「見放題は◯◯のみ」タグ。
+ * 期限切れ・鮮度未確認・デモ・情報なし（未知値を含む）は出さない。
+ */
+export function soleServiceTag(
+  work: Pick<Work, 'soleJpService'>,
+  ctx: { readonly isDemo: boolean; readonly freshness: FreshnessStatus | null | undefined },
+): { readonly service: SoleJpService; readonly label: string } | null {
+  if (ctx.isDemo || !ctx.freshness || ctx.freshness === 'expired' || ctx.freshness === 'unverified') return null;
+  const s = work.soleJpService;
+  if (!isSoleJpService(s)) return null;
+  return { service: s, label: `見放題は${SOLE_SERVICE_LABELS[s]}のみ` };
 }
 
 /** 本文冒頭を置く位置（画面上端からの割合）。 */
