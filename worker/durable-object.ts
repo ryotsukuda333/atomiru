@@ -2,7 +2,15 @@
 // 上流送信の可否・予算・再送防止はcoordinator.tsが判断する（プラットフォームのalarm「1回」に依存しない）。
 // refill（追加読込み）はcloud-refill.tsが同じstore・予算キーを共有して判断する。
 // このファイルはCloudflareの型（tsconfig.worker.json）で型検査する。
-import { CloudRefill, REFILL_PATH, isValidRefillVersion, nextRefillExpiry, purgeExpiredRefill } from './cloud-refill';
+import {
+  CRON_REFILL_PATH,
+  CloudRefill,
+  REFILL_PATH,
+  isValidRefillVersion,
+  nextRefillExpiry,
+  probeCatalogKv,
+  purgeExpiredRefill,
+} from './cloud-refill';
 import { Coordinator, type AlarmPlan, type CoordinatorStore, type StoreTx, type UpstreamGate } from './coordinator';
 import { readCatalog } from './read-catalog';
 import { isRefillFilter, parseRefillGenre } from './refill';
@@ -25,7 +33,7 @@ export interface Env {
 export const REGISTER_PATH = '/internal/register';
 /** 公開GETで有効版が無いときの遅延初回構築。検証ジョブは作らない。 */
 export const LAZY_REGISTER_PATH = '/internal/register-lazy';
-export { REFILL_PATH };
+export { CRON_REFILL_PATH, REFILL_PATH };
 
 export function readGate(env: Pick<Env, 'TMDB_API_TOKEN' | 'ENABLE_UPSTREAM' | 'VERIFY_DATE'>): UpstreamGate {
   const token = env.TMDB_API_TOKEN;
@@ -130,7 +138,16 @@ export class CatalogCoordinatorObject implements DurableObject {
       },
       kvPut: (key, value, options) => env.CATALOG_KV.put(key, value, options),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      probeKv: () => probeCatalogKv(env.CATALOG_KV, Date.now()),
     });
+  }
+
+  /** refill種・累積版の期限掃除alarmを確実に置く（coordinatorの計画は変えない）。 */
+  private async ensureExpiryAlarm(): Promise<void> {
+    if ((await this.ctx.storage.getAlarm()) === null) {
+      const exp = nextRefillExpiry(this.store);
+      if (exp !== null) await this.ctx.storage.setAlarm(exp);
+    }
   }
 
   private async apply(plan: AlarmPlan): Promise<void> {
@@ -151,6 +168,15 @@ export class CatalogCoordinatorObject implements DurableObject {
       await this.apply(this.coordinator.register({ allowVerify: url.pathname === REGISTER_PATH }));
       return new Response(null, { status: 204 });
     }
+    if (url.pathname === CRON_REFILL_PATH) {
+      // Cron専用。上流無効なら何もしない。検証ジョブは作らない（allowVerify:false固定）。
+      const out = await this.refill.scheduled();
+      if (out.kind === 'register') await this.apply(this.coordinator.register({ allowVerify: false }));
+      else if (out.kind === 'refill') await this.ensureExpiryAlarm();
+      const detail = out.kind === 'skip' ? out.reason : out.kind === 'refill' ? out.reply.status : null;
+      console.log(JSON.stringify({ event: 'cron_refill', kind: out.kind, detail }));
+      return new Response(null, { status: 204 });
+    }
     if (url.pathname === REFILL_PATH) {
       const version = request.headers.get('X-Catalog-Version');
       const filter = request.headers.get('X-Catalog-Filter');
@@ -159,11 +185,7 @@ export class CatalogCoordinatorObject implements DurableObject {
       const genre = rawGenre === null ? null : parseRefillGenre(rawGenre, filter);
       if (rawGenre !== null && genre === null) return new Response(null, { status: 400 });
       const r = await this.refill.handle(version, filter, genre);
-      // 期限掃除alarmを確実に置く（coordinatorの計画は変えない）。
-      if ((await this.ctx.storage.getAlarm()) === null) {
-        const exp = nextRefillExpiry(this.store);
-        if (exp !== null) await this.ctx.storage.setAlarm(exp);
-      }
+      await this.ensureExpiryAlarm();
       if (r.status === 204) return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
       const headers: Record<string, string> = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
       if (r.retryAfterSec !== undefined) headers['Retry-After'] = String(r.retryAfterSec);

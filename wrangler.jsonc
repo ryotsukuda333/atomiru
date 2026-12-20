@@ -15,7 +15,10 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["CatalogCoordinatorObject"] }],
   "kv_namespaces": [{ "binding": "CATALOG_KV", "id": "UNSET_KV_NAMESPACE_ID" }],
-  // Cron無効。初回構築はGET /api/catalogで有効版が無いときに固定DOのregister()を遅延起動する。
-  "triggers": { "crons": [] },
+  // Cronは1つだけ（UTC毎時35分）。ENABLE_UPSTREAMが'true'以外なら何もしない。
+  // 有効時は固定DOの内部専用ルートへ1回POSTし、余った通常枠（1日18回以内、日中は手動分3回を残しJST22/23時に解放）で
+  // 共通カタログへ1回だけ自動補充する。有効版が無いと確認できた時だけ検証なしでregisterする（検証枠は動かさない）。
+  // 初回構築はGET /api/catalogで有効版が無いときの遅延register()でも起動する。
+  "triggers": { "crons": ["35 * * * *"] },
   "observability": { "enabled": false }
 }

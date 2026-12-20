@@ -33,12 +33,57 @@ import {
   type RefillCursors,
   type RefillDiscoverOutcome,
 } from './refill';
+import { candidateKeys, checkKvMetadata } from './read-catalog';
 import type { TmdbAdapter } from './tmdb-adapter';
-import { catalogKvKey, type CatalogKvMetadata } from './types';
+import { catalogKvKey, type CatalogKvMetadata, type KvReadPort } from './types';
 
 export const REFILL_PATH = '/internal/refill';
+/** Cron（scheduled）からDO binding経由でだけ呼ぶ内部ルート。公開ルートは無い。 */
+export const CRON_REFILL_PATH = '/internal/cron-refill';
+/** 日中（JST 22時より前）にCronが残しておく手動補充分の通常枠。 */
+export const MANUAL_RESERVE_NORMAL = 3;
+/** このJST時刻以降のCronは手動分の取り置きを解いて余りを使う（22時台・23時台）。 */
+export const RESERVE_RELEASE_JST_HOUR = 22;
 export const MAX_REFILL_VERSION_CHARS = 64;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/** JSTの時（0〜23）。 */
+export function jstHour(nowMs: number): number {
+  return new Date(nowMs + JST_OFFSET_MS).getUTCHours();
+}
+
+/** Cronが残す通常枠。日中は手動分3回を優先し、JST22/23時は0（余りを使い切る）。 */
+export function scheduledReserve(nowMs: number): number {
+  return jstHour(nowMs) >= RESERVE_RELEASE_JST_HOUR ? 0 : MANUAL_RESERVE_NORMAL;
+}
+
+/** KVの有効版の有無。読取り失敗があり有効版も見つからなければunknown（未作成と断定しない）。 */
+export type KvProbe = 'valid' | 'missing' | 'unknown';
+
+export async function probeCatalogKv(kv: KvReadPort, nowMs: number): Promise<KvProbe> {
+  if (!Number.isFinite(nowMs)) return 'unknown';
+  let failed = false;
+  for (const key of candidateKeys(nowMs)) {
+    let entry: { readonly value: ReadableStream<Uint8Array> | null; readonly metadata: unknown };
+    try {
+      entry = await kv.getWithMetadata(key, 'stream');
+    } catch {
+      failed = true;
+      continue;
+    }
+    if (entry.value === null) continue;
+    void entry.value.cancel().catch(() => {});
+    if (checkKvMetadata(entry.metadata, key.slice('catalog:jp:'.length), nowMs) !== null) return 'valid';
+  }
+  return failed ? 'unknown' : 'missing';
+}
+
+/** Cron 1回の結果。registerはDO側でregister({allowVerify:false})を行う指示。 */
+export type ScheduledOutcome =
+  | { readonly kind: 'skip'; readonly reason: string }
+  | { readonly kind: 'register' }
+  | { readonly kind: 'refill'; readonly reply: RefillReply };
 
 export interface RefillState {
   version: string;
@@ -74,6 +119,8 @@ export interface CloudRefillDeps {
   readonly kvGetMetadata: (key: string) => Promise<unknown>;
   readonly kvPut: (key: string, value: string, options: { expiration: number; metadata: CatalogKvMetadata }) => Promise<void>;
   readonly sleep: (ms: number) => Promise<void>;
+  /** Cron用。KVの有効版の有無（未指定はunknown=登録しない）。 */
+  readonly probeKv?: () => Promise<KvProbe>;
 }
 
 export interface RefillReply {
@@ -100,6 +147,14 @@ function secs(ms: number): number {
 function untilNextJstMidnight(now: number): number {
   return Date.parse(`${toJstDate(now)}T00:00:00+09:00`) + DAY_MS - now;
 }
+
+function normalCap(reserve: number): number {
+  return NORMAL_JOB_LIMIT - reserve;
+}
+
+type Resolved =
+  | { readonly kind: 'error'; readonly reply: RefillReply }
+  | { readonly kind: 'ok'; readonly kvBody: string; readonly kvVersion: string; readonly latest: RefillState | null };
 
 /** 通常ジョブが進行中/公開中なら、cursor・予算の競合を避けてrefillしない。 */
 function jobRunning(tx: StoreTx): boolean {
@@ -145,16 +200,21 @@ export class CloudRefill {
    * 直列化し、同一versionの同時要求は1回の処理に合流させる（ジャンル有無を問わず共通の累積版に追記するため）。
    * genreIdは任意。指定時は種類に合う実IDだけ（それ以外は400）。
    */
-  handle(version: string, filter: Filter, genreId?: number | null): Promise<RefillReply> {
+  handle(version: string, filter: Filter, genreId?: number | null, opts: { readonly reserveNormal?: number } = {}): Promise<RefillReply> {
     if (!isValidRefillVersion(version) || !isRefillFilter(filter)) return Promise.resolve({ status: 400, error: 'invalid_request' });
     if (genreId != null && !isRefillGenreFor(genreId, filter)) return Promise.resolve({ status: 400, error: 'invalid_genre' });
     const genre = genreId ?? undefined;
+    const r = opts.reserveNormal;
+    const reserve = typeof r === 'number' && Number.isSafeInteger(r) ? Math.min(Math.max(r, 0), NORMAL_JOB_LIMIT) : 0;
     const existing = this.inflight.get(version);
     if (existing !== undefined) return existing;
     const p = this.chain
-      .then(() => this.run(version, filter, genre))
+      .then(() => this.run(version, filter, genre, reserve))
       .catch((): RefillReply => ({ status: 503, error: 'refill_unavailable', retryAfterSec: 60 }));
     this.chain = p;
+    // 取り置き付き（Cron）の処理には手動要求を合流させない（手動が取り置き分の429を受けないため）。
+    // 後続の手動要求は直列化の後に最新版を受け取る（behind=上流なし）か、自分の枠で続ける。
+    if (reserve > 0) return p;
     this.inflight.set(version, p);
     void p.finally(() => {
       if (this.inflight.get(version) === p) this.inflight.delete(version);
@@ -162,17 +222,17 @@ export class CloudRefill {
     return p;
   }
 
-  private async run(version: string, filter: Filter, genre: number | undefined): Promise<RefillReply> {
+  /** 現在のKV有効版と、DO状態/seedから決まる最新の累積版（無ければnull）。 */
+  private async resolveLatest(): Promise<Resolved> {
     const { store } = this.deps;
-    const start = this.deps.now();
-    store.transaction((tx) => purgeExpiredRefill(tx, start));
-
     const kvBody = await this.deps.readBase();
     const kvParsed = kvBody === null ? null : parseCatalogJson(kvBody);
-    if (kvParsed === null || !kvParsed.ok) return { status: 503, error: 'catalog_preparing', retryAfterSec: 60 };
+    if (kvBody === null || kvParsed === null || !kvParsed.ok) {
+      return { kind: 'error', reply: { status: 503, error: 'catalog_preparing', retryAfterSec: 60 } };
+    }
     const kvCat = kvParsed.catalog;
     const kvVer = parseRefillVersion(kvCat.version);
-    if (kvVer === null) return { status: 503, error: 'refill_unavailable', retryAfterSec: 60 };
+    if (kvVer === null) return { kind: 'error', reply: { status: 503, error: 'refill_unavailable', retryAfterSec: 60 } };
 
     // 最新の累積版を決める（DO状態がKVより新しければDO状態）。
     const { seed, state } = store.transaction((tx) => ({
@@ -184,12 +244,72 @@ export class CloudRefill {
     if (state !== undefined && sv !== null && sv.base === kvVer.base && sv.revision >= kvVer.revision) {
       latest = state;
     } else if (seed !== undefined && seed.version === kvCat.version && isValidCursors(seed.cursors)) {
-      latest = { version: kvCat.version, body: kvBody as string, animationGenreId: seed.animationGenreId, expiresAtMs: seed.expiresAtMs, cursors: seed.cursors };
+      latest = { version: kvCat.version, body: kvBody, animationGenreId: seed.animationGenreId, expiresAtMs: seed.expiresAtMs, cursors: seed.cursors };
     }
+    return { kind: 'ok', kvBody, kvVersion: kvCat.version, latest };
+  }
+
+  /**
+   * Cron 1回分。上流有効・有効版あり・通常ジョブ無し・notBefore外・通常枠に余り（日中は手動分3回を残す）のときだけ、
+   * 最新版（DO状態かKV）に対して handle(latest, 'all') を1回実行する。KVの未作成/期限切れが確認でき、
+   * 期限内のseedも無いときだけregister指示を返す（検証は作らない。DO側でallowVerify:false）。
+   */
+  async scheduled(): Promise<ScheduledOutcome> {
+    const { store } = this.deps;
+    if (!this.deps.gate.enabled) return { kind: 'skip', reason: 'upstream_disabled' };
+    const now = this.deps.now();
+    if (!Number.isFinite(now)) return { kind: 'skip', reason: 'clock' };
+    store.transaction((tx) => purgeExpiredRefill(tx, now));
+    const blocked = store.transaction((tx): string | null => {
+      if (jobRunning(tx)) return 'busy';
+      if (now < num(tx, KEYS.notBefore)) return 'rate_limited';
+      return null;
+    });
+    if (blocked !== null) return { kind: 'skip', reason: blocked };
+
+    let probe: KvProbe = 'unknown';
+    try {
+      if (this.deps.probeKv !== undefined) probe = await this.deps.probeKv();
+    } catch {
+      probe = 'unknown';
+    }
+    if (probe === 'unknown') return { kind: 'skip', reason: 'kv_unknown' };
+    if (probe === 'missing') {
+      // 正常版（期限内のseed）がある間は新規バッチでリセットしない。
+      const seedLive = store.transaction((tx) => {
+        const seed = tx.get(KEYS.refillSeed) as Partial<RefillSeed> | undefined;
+        return typeof seed?.expiresAtMs === 'number' && now < seed.expiresAtMs;
+      });
+      return seedLive ? { kind: 'skip', reason: 'seed_live' } : { kind: 'register' };
+    }
+
+    const reserve = scheduledReserve(now);
+    const hasBudget = store.transaction((tx) => {
+      const day = tx.get(KEYS.day(toJstDate(now))) as DayRecord | undefined;
+      return day === undefined || (day.normal < normalCap(reserve) && day.total < DAILY_LIMIT);
+    });
+    if (!hasBudget) return { kind: 'skip', reason: 'budget' };
+
+    const resolved = await this.resolveLatest();
+    if (resolved.kind !== 'ok' || resolved.latest === null) return { kind: 'skip', reason: 'no_latest' };
+    // 今日（JST）中に期限が来る版なら、次の初回バッチ用に今日の通常枠を残す。
+    if (resolved.latest.expiresAtMs < now + untilNextJstMidnight(now)) return { kind: 'skip', reason: 'expiring_today' };
+    const reply = await this.handle(resolved.latest.version, 'all', null, { reserveNormal: reserve });
+    return { kind: 'refill', reply };
+  }
+
+  private async run(version: string, filter: Filter, genre: number | undefined, reserve: number): Promise<RefillReply> {
+    const { store } = this.deps;
+    const start = this.deps.now();
+    store.transaction((tx) => purgeExpiredRefill(tx, start));
+
+    const resolved = await this.resolveLatest();
+    if (resolved.kind === 'error') return resolved.reply;
+    const { kvBody, latest } = resolved;
     if (latest === null) {
       // KVと一致しない旧版をrequestedに使わせない。
-      const rel = compareRequestedVersion(version, kvCat.version);
-      if (rel === 'behind') return { status: 200, body: kvBody as string };
+      const rel = compareRequestedVersion(version, resolved.kvVersion);
+      if (rel === 'behind') return { status: 200, body: kvBody };
       if (rel === 'mismatch') return { status: 409, error: 'version_mismatch' };
       return { status: 503, error: 'refill_unavailable', retryAfterSec: 60 };
     }
@@ -208,7 +328,7 @@ export class CloudRefill {
       const nb = num(tx, KEYS.notBefore);
       if (now < nb) return { status: 429, error: 'rate_limited', retryAfterSec: secs(nb - now) };
       const day = tx.get(KEYS.day(toJstDate(now))) as DayRecord | undefined;
-      if (day !== undefined && (day.normal >= NORMAL_JOB_LIMIT || day.total >= DAILY_LIMIT)) {
+      if (day !== undefined && (day.normal >= normalCap(reserve) || day.total >= DAILY_LIMIT)) {
         return { status: 429, error: 'daily_limit', retryAfterSec: secs(untilNextJstMidnight(now)) };
       }
       return null;
@@ -228,7 +348,7 @@ export class CloudRefill {
         if (now < num(tx, KEYS.lastSendAt) + MIN_SEND_INTERVAL_MS) return { ok: false, reason: 'budget' };
         const date = toJstDate(now);
         const day = (tx.get(KEYS.day(date)) as DayRecord | undefined) ?? { date, total: 0, normal: 0, verify: 0 };
-        if (day.normal + 1 > NORMAL_JOB_LIMIT || day.total + 1 > DAILY_LIMIT) return { ok: false, reason: 'budget' };
+        if (day.normal + 1 > normalCap(reserve) || day.total + 1 > DAILY_LIMIT) return { ok: false, reason: 'budget' };
         day.normal += 1;
         day.total += 1;
         tx.put(KEYS.day(date), day);

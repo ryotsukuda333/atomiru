@@ -3,7 +3,7 @@
 // それ以外の非APIはASSETSがあればASSETSへ、無ければ404（Pages構成ではASSETSをバインドしない）。任意proxy・任意URL/page・verify用の公開HTTPルートは持たない。
 import { COORDINATOR_NAME } from './coordinator';
 import { isValidRefillVersion } from './cloud-refill';
-import { LAZY_REGISTER_PATH, REFILL_PATH, REGISTER_PATH, readGate, type Env } from './durable-object';
+import { CRON_REFILL_PATH, LAZY_REGISTER_PATH, REFILL_PATH, readGate, type Env } from './durable-object';
 import { readCatalog } from './read-catalog';
 import { handleSharePage } from './share-page';
 import { toJstDate } from '../src/domain/time';
@@ -127,10 +127,18 @@ export async function handleFetch(request: Request, env: FetchEnv, ctx?: WaitCtx
   return env.ASSETS.fetch(request);
 }
 
-/** Cronは無効（wrangler.jsonc）。手動トリガー用に残す。 */
-export async function handleScheduled(env: Pick<Env, 'CATALOG_COORDINATOR'>): Promise<void> {
-  const res = await stubOf(env.CATALOG_COORDINATOR).fetch(`https://coordinator.internal${REGISTER_PATH}`, { method: 'POST' });
-  if (res.status !== 204) throw new Error(`register failed: ${res.status}`);
+/**
+ * Cron（UTC毎時35分）。上流無効なら何もしない（DOにも触れない）。有効時は固定DOの内部専用Cronルートへ
+ * 1回だけPOSTし、余った通常枠での補充（または有効版が無いと確認できた時だけ検証なしの登録）を任せる。
+ * 検証枠を動かすREGISTER_PATHはここから呼ばない。
+ */
+export async function handleScheduled(
+  env: Pick<Env, 'CATALOG_COORDINATOR'> & Partial<Pick<Env, 'ENABLE_UPSTREAM' | 'TMDB_API_TOKEN' | 'VERIFY_DATE'>>,
+): Promise<void> {
+  if (!readGate(env).enabled || env.CATALOG_COORDINATOR === undefined) return;
+  const res = await stubOf(env.CATALOG_COORDINATOR).fetch(`https://coordinator.internal${CRON_REFILL_PATH}`, { method: 'POST' });
+  await res.body?.cancel().catch(() => {});
+  if (res.status !== 204) throw new Error(`cron refill failed: ${res.status}`);
 }
 
 export default {

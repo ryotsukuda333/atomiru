@@ -3,10 +3,15 @@ import { describe, expect, it } from 'vitest';
 import {
   CloudRefill,
   GENRE_CURSOR_PREFIX,
+  MANUAL_RESERVE_NORMAL,
   genreCursorKey,
+  jstHour,
   nextRefillExpiry,
+  probeCatalogKv,
   purgeExpiredRefill,
+  scheduledReserve,
   type GenreCursorRecord,
+  type KvProbe,
   type RefillState,
 } from '../worker/cloud-refill';
 import { KEYS, NORMAL_JOB_LIMIT, createMemoryStore, type RefillSeed } from '../worker/coordinator';
@@ -38,7 +43,7 @@ const SEED: RefillSeed = {
   cursors: { movie: { nextPage: 4, done: false }, tv: { nextPage: 4, done: false }, animeMovie: { nextPage: 3, done: false }, animeTv: { nextPage: 3, done: false } },
 };
 
-function setup(opts: { enabled?: boolean; now?: number; fail?: (n: number) => unknown; kvBody?: string | null } = {}) {
+function setup(opts: { enabled?: boolean; now?: number; fail?: (n: number) => unknown; kvBody?: string | null; probe?: KvProbe | 'throw' } = {}) {
   const store = createMemoryStore();
   store.transaction((tx) => tx.put(KEYS.refillSeed, SEED));
   let clock = opts.now ?? T0 + 3600e3;
@@ -80,6 +85,11 @@ function setup(opts: { enabled?: boolean; now?: number; fail?: (n: number) => un
     },
     sleep: async (ms) => {
       clock += ms;
+    },
+    probeKv: async () => {
+      const p = opts.probe ?? 'valid';
+      if (p === 'throw') throw new Error('kv down');
+      return p;
     },
   });
   return { store, r, calls, puts, setClock: (t: number) => (clock = t), reads: () => readBases };
@@ -271,5 +281,166 @@ describe('CloudRefill', () => {
     const d = s.store.dump();
     expect(d[KEYS.refillSeed]).toBeUndefined();
     expect(d[KEYS.refillState]).toBeUndefined();
+  });
+});
+
+describe('CloudRefill Cron（scheduled）', () => {
+  const DAY = '2026-12-17';
+  const JST = (hhmm: string) => Date.parse(`${DAY}T${hhmm}:00+09:00`);
+  const setDay = (s: ReturnType<typeof setup>, normal: number) =>
+    s.store.transaction((tx) => tx.put(KEYS.day(DAY), { date: DAY, total: normal, normal, verify: 0 }));
+  const day = (s: ReturnType<typeof setup>) => s.store.dump()[KEYS.day(DAY)] as { normal: number; total: number } | undefined;
+
+  it('JST時刻と取り置き: 日中は手動分3回、22/23時は0', () => {
+    expect(jstHour(JST('21:35'))).toBe(21);
+    expect(scheduledReserve(JST('00:35'))).toBe(MANUAL_RESERVE_NORMAL);
+    expect(scheduledReserve(JST('21:35'))).toBe(3);
+    expect(scheduledReserve(JST('22:35'))).toBe(0);
+    expect(scheduledReserve(JST('23:35'))).toBe(0);
+  });
+
+  it('上流無効は何もしない（上流0・状態不変）', async () => {
+    const s = setup({ enabled: false });
+    const before = JSON.stringify(s.store.dump());
+    expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'upstream_disabled' });
+    expect(s.calls).toHaveLength(0);
+    expect(s.reads()).toBe(0);
+    expect(JSON.stringify(s.store.dump())).toBe(before);
+  });
+
+  it('日中・枠に余り: handle(latest, all)を1回だけ実行し共通カタログへ追記', async () => {
+    const s = setup({ now: JST('13:35') });
+    const out = await s.r.scheduled();
+    expect(out.kind).toBe('refill');
+    if (out.kind !== 'refill') return;
+    expect(out.reply.status).toBe(200);
+    expect(JSON.parse(out.reply.body!).version).toBe(`${BASE}.r1`);
+    expect(s.calls).toHaveLength(3);
+    expect(day(s)).toMatchObject({ normal: 3, total: 3 });
+    expect(s.puts).toHaveLength(1);
+  });
+
+  it('DO状態がKVより新しければDOの最新版に続けて追記する', async () => {
+    const s = setup({ now: JST('13:35') });
+    await s.r.handle(BASE, 'all'); // KVはBASEのまま（readBase固定）、DOはr1
+    const out = await s.r.scheduled();
+    expect(out.kind === 'refill' && JSON.parse(out.reply.body!).version).toBe(`${BASE}.r2`);
+    expect(s.calls).toHaveLength(6);
+  });
+
+  it('日中は残り3回を手動用に残す（残り5なら2回だけ使い、手動はその後3回使える）', async () => {
+    const s = setup({ now: JST('13:35') });
+    setDay(s, NORMAL_JOB_LIMIT - 5);
+    const out = await s.r.scheduled();
+    expect(out.kind === 'refill' && out.reply.status).toBe(200); // 2回分の部分追記
+    expect(s.calls).toHaveLength(2);
+    expect(day(s)!.normal).toBe(NORMAL_JOB_LIMIT - MANUAL_RESERVE_NORMAL);
+    const manual = await s.r.handle(`${BASE}.r1`, 'all');
+    expect(manual.status).toBe(200);
+    expect(s.calls).toHaveLength(5);
+    expect(day(s)!.normal).toBe(NORMAL_JOB_LIMIT);
+  });
+
+  it('日中で残り3回以下なら上流0でskip', async () => {
+    const s = setup({ now: JST('21:35') });
+    setDay(s, NORMAL_JOB_LIMIT - 3);
+    expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'budget' });
+    expect(s.calls).toHaveLength(0);
+  });
+
+  it('JST22/23時は余り（1〜2回でも）を使い切り、上限18を越えない', async () => {
+    const s = setup({ now: JST('22:35') });
+    setDay(s, NORMAL_JOB_LIMIT - 2);
+    const a = await s.r.scheduled();
+    expect(a.kind === 'refill' && a.reply.status).toBe(200);
+    expect(s.calls).toHaveLength(2);
+    expect(day(s)!.normal).toBe(NORMAL_JOB_LIMIT);
+    s.setClock(JST('23:35'));
+    expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'budget' });
+    const t = setup({ now: JST('23:35') });
+    setDay(t, NORMAL_JOB_LIMIT - 1);
+    const b = await t.r.scheduled();
+    expect(b.kind === 'refill' && b.reply.status).toBe(200);
+    expect(t.calls).toHaveLength(1);
+    expect(day(t)!.normal).toBe(NORMAL_JOB_LIMIT);
+  });
+
+  it('通常ジョブ中・notBefore（429）中・KV不明は上流0でskip', async () => {
+    const a = setup();
+    a.store.transaction((tx) => tx.put(KEYS.job(DAY, 'normal'), { status: 'active' }));
+    expect(await a.r.scheduled()).toEqual({ kind: 'skip', reason: 'busy' });
+    const b = setup();
+    b.store.transaction((tx) => tx.put(KEYS.notBefore, T0 + 7200e3));
+    expect(await b.r.scheduled()).toEqual({ kind: 'skip', reason: 'rate_limited' });
+    for (const probe of ['unknown', 'throw'] as const) {
+      const c = setup({ probe });
+      expect(await c.r.scheduled()).toEqual({ kind: 'skip', reason: 'kv_unknown' });
+      expect(c.calls).toHaveLength(0);
+    }
+    expect(a.calls.length + b.calls.length).toBe(0);
+  });
+
+  it('上流429はnotBeforeを守り、次のCronは上流0', async () => {
+    const s = setup({ fail: () => ({ ok: false, error: { kind: 'rate_limited', retryAt: T0 + 7200e3 } }) });
+    const out = await s.r.scheduled();
+    expect(out.kind === 'refill' && out.reply.status).toBe(429);
+    expect(s.calls).toHaveLength(1);
+    expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'rate_limited' });
+    expect(s.calls).toHaveLength(1);
+  });
+
+  it('KV未作成/期限切れが確認できた時だけregister指示。期限内のseedがあればリセットしない', async () => {
+    const live = setup({ probe: 'missing' });
+    expect(await live.r.scheduled()).toEqual({ kind: 'skip', reason: 'seed_live' });
+    const gone = setup({ probe: 'missing' });
+    gone.store.transaction((tx) => tx.delete(KEYS.refillSeed));
+    expect(await gone.r.scheduled()).toEqual({ kind: 'register' });
+    const expired = setup({ probe: 'missing', now: EXP + 1 });
+    expect(await expired.r.scheduled()).toEqual({ kind: 'register' });
+    expect(live.calls.length + gone.calls.length + expired.calls.length).toBe(0);
+  });
+
+  it('今日中に期限が来る版では通常枠を次の初回バッチ用に残す', async () => {
+    const s = setup({ now: EXP - 2 * 3600e3 });
+    expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'expiring_today' });
+    expect(s.calls).toHaveLength(0);
+  });
+
+  it('取り置き付きの処理に手動要求は合流しない（手動は直列化後に最新版を受け取る）', async () => {
+    const s = setup();
+    setDay(s, NORMAL_JOB_LIMIT - 4);
+    const [cron, manual] = await Promise.all([s.r.handle(BASE, 'all', null, { reserveNormal: 3 }), s.r.handle(BASE, 'all')]);
+    expect(cron).not.toBe(manual);
+    expect(JSON.parse(cron.body!).version).toBe(`${BASE}.r1`);
+    expect(manual.status).toBe(200); // behind → 最新版（上流なし）
+    expect(JSON.parse(manual.body!).version).toBe(`${BASE}.r1`);
+    expect(s.calls).toHaveLength(1);
+    expect(day(s)!.normal).toBe(NORMAL_JOB_LIMIT - 3);
+  });
+});
+
+describe('probeCatalogKv', () => {
+  const now = T0 + 3600e3;
+  const meta = {
+    schemaVersion: 1, version: BASE, jobDateJst: '2026-12-17', region: 'JP', sourceFetchedAt: catalog().sourceFetchedAt,
+    freshUntil: catalog().freshUntil, expiresAt: catalog().expiresAt, byteLength: 10,
+  };
+  const stream = () => new ReadableStream<Uint8Array>();
+  const kv = (f: (key: string) => { value: ReadableStream<Uint8Array> | null; metadata: unknown }) => ({
+    getWithMetadata: async (key: string) => f(key),
+  });
+
+  it('有効版ありはvalid、全キー空/期限切れはmissing、読取り失敗・時刻不正はunknown', async () => {
+    const todayOnly = kv((k) => (k.endsWith('2026-12-17') ? { value: stream(), metadata: meta } : { value: null, metadata: null }));
+    expect(await probeCatalogKv(todayOnly, now)).toBe('valid');
+    expect(await probeCatalogKv(kv(() => ({ value: null, metadata: null })), now)).toBe('missing');
+    expect(await probeCatalogKv(kv(() => ({ value: stream(), metadata: meta })), EXP)).toBe('missing');
+    const failing = {
+      getWithMetadata: async (): Promise<never> => {
+        throw new Error('kv');
+      },
+    };
+    expect(await probeCatalogKv(failing, now)).toBe('unknown');
+    expect(await probeCatalogKv(kv(() => ({ value: null, metadata: null })), Number.NaN)).toBe('unknown');
   });
 });
