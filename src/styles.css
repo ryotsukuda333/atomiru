@@ -360,8 +360,12 @@ select:disabled {
   outline-color: var(--paper);
 }
 
-.chip:has(input:disabled) {
-  opacity: 0.5;
+/* 操作ロック（スワイプの確定・保存中のdisabled）でも見た目は変えない（点滅・ラジオの透け防止）。
+   汎用のinput:disabled（opacity: 0.5）より詳細度を上げて透明・カーソルを維持する。 */
+.chip input:disabled,
+.chip input[disabled] {
+  opacity: 0;
+  cursor: pointer;
 }
 
 /* 2行目：左にジャンル、右に件数（探す）。 */
@@ -433,8 +437,11 @@ select:disabled {
   border-radius: 3px;
 }
 
-.genre-field:has(.genre-select:disabled) {
-  opacity: 0.5;
+/* 操作ロック中も透明のまま（汎用select:disabledの0.5に負けるとネイティブの文字が重なって二重に見える）。 */
+.genre-field .genre-select:disabled,
+.genre-field .genre-select[disabled] {
+  opacity: 0;
+  cursor: pointer;
 }
 
 .discover-count {
@@ -548,7 +555,20 @@ select:disabled {
 }
 
 .swipe-bg > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   opacity: 0;
+}
+
+.swipe-bg-symbol {
+  display: inline-flex;
+}
+
+.swipe-bg-symbol .icon {
+  width: 18px;
+  height: 18px;
+  stroke-width: 2;
 }
 
 .swipe-stage[data-lean] .swipe-bg {
@@ -677,9 +697,16 @@ select:disabled {
   transform: scale(calc(0.85 + 0.15 * var(--swipe-strength, 0)));
 }
 
+/* ハートと×は同じviewBox（24）・同じ寸法の自作SVG（文字グリフの書体差で大きさがずれない）。 */
 .swipe-symbol {
-  font-size: 2.25rem;
+  display: inline-flex;
   line-height: 1;
+}
+
+.swipe-symbol .icon {
+  width: 36px;
+  height: 36px;
+  stroke-width: 2;
 }
 
 .swipe-word {
@@ -723,49 +750,83 @@ select:disabled {
    再描画では同じ要素を付け直し、--hint-elapsed（負のdelay）で続きから再生する。 */
 .first-hint {
   --hint-elapsed: 0ms;
-  /* カードの上下中央付近（下端の題名と重ならない）。 */
+  /* カード（ステージと同寸）のほぼ全面を覆う暗幕。中身は上下中央（下端の題名に依存しない）。 */
   position: absolute;
   inset-block: 0;
-  inset-inline: 12px;
+  inset-inline: 0;
   z-index: 2;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 10px;
+  gap: 18px;
+  padding: 16px;
+  border-radius: var(--card-radius);
+  background: rgb(12 12 12 / 0.7);
+  color: #fff;
   pointer-events: none;
   user-select: none;
   animation: first-hint-fade 4200ms ease-out var(--hint-elapsed) both;
 }
 
-.first-hint-mark {
-  display: inline-flex;
+/* 大きな右矢印の上を、白丸のハートが左から右へ動く。記号はすべて自作SVG（同じ24のviewBox）。 */
+.first-hint-track {
+  position: relative;
+  display: block;
+  width: 184px;
+  height: 80px;
+}
+
+.first-hint-arrow {
+  position: absolute;
+  inset-block: 0;
+  right: 0;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 8px 16px;
-  border-radius: 999px;
+  color: #fff;
+}
+
+.first-hint-arrow .icon {
+  width: 84px;
+  height: 84px;
+  stroke-width: 2.25;
+}
+
+.first-hint-mark {
+  position: absolute;
+  top: 6px;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
   background: #fff;
   color: var(--save);
-  border: 2px solid currentColor;
-  font-size: 1.5rem;
-  line-height: 1;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.35);
   transform-origin: 50% 120%;
   animation: first-hint-lean 1400ms ease-in-out calc(var(--hint-elapsed) + 300ms) 2 both;
 }
 
-.first-hint-arrow {
-  font-size: 1.125rem;
+.first-hint-heart {
+  display: inline-flex;
+}
+
+.first-hint-heart .icon {
+  width: 40px;
+  height: 40px;
+  fill: currentColor;
+  stroke-width: 2;
 }
 
 .first-hint-text {
   max-width: 22em;
-  padding: 8px 14px;
-  border-radius: 12px;
-  background: rgb(20 20 20 / 0.82);
   color: #fff;
-  font-size: 0.9375rem;
-  line-height: 1.5;
+  font-size: 1.125rem;
+  line-height: 1.55;
+  letter-spacing: 0.02em;
   text-align: center;
+  text-shadow: 0 1px 3px rgb(0 0 0 / 0.6);
 }
 
 /* 意味の区切りで2行。行内は語の途中で折らず、収まらない時だけ折り返す（1文字だけの孤立を防ぐ）。 */
@@ -807,7 +868,8 @@ select:disabled {
   }
   45%,
   60% {
-    transform: translateX(28px) rotate(10deg);
+    /* 矢印の先端まで右へ（トラック184px − 丸68px）。 */
+    transform: translateX(116px) rotate(10deg);
   }
 }
 

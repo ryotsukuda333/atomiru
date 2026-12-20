@@ -1,7 +1,7 @@
 // 自作の線画アイコン（インラインSVG・外部画像なし）。色はcurrentColor、装飾なのでaria-hidden。
 const NS = 'http://www.w3.org/2000/svg';
 
-export type IconName = 'bell' | 'gear' | 'cross' | 'heart' | 'film' | 'bookmark' | 'chevron' | 'dice';
+export type IconName = 'bell' | 'gear' | 'cross' | 'heart' | 'film' | 'bookmark' | 'chevron' | 'dice' | 'arrow';
 
 type Shape = readonly [tag: 'path' | 'circle' | 'rect', attrs: Readonly<Record<string, string | number>>];
 
@@ -40,6 +40,8 @@ const SHAPES: Record<IconName, readonly Shape[]> = {
   ],
   bookmark: [['path', { d: 'M7 3.5h10v17l-5-3.6-5 3.6z' }]],
   chevron: [['path', { d: 'M7 10l5 5 5-5' }]],
+  // 右向き矢印（初回案内）。横3〜21で×・ハートと同じ24枠。
+  arrow: [['path', { d: 'M3 12h17M14 5.5l6.5 6.5-6.5 6.5' }]],
   dice: [
     ['rect', { x: 4, y: 4, width: 16, height: 16, rx: 3 }],
     ['circle', { cx: 8.6, cy: 8.6, r: 1.1, fill: 'currentColor', stroke: 'none' }],

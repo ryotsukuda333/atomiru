@@ -147,9 +147,9 @@ describe('探す画面の操作ボタン', () => {
     expect(skipBlock).not.toContain('act-symbol');
     expect(skipBlock).toContain("'スキップ'");
     expect(appSource).toContain("h('span', { class: 'act-symbol', 'aria-hidden': 'true' }, icon('heart')), 'あとで観る'");
-    // カード上のスキップ札（×バッジ）・背景の×・棚の×は残す。
-    expect(appSource).toContain("h('span', { class: 'swipe-symbol' }, '×')");
-    expect(appSource).toContain("'× スキップ'");
+    // カード上のスキップ札（×バッジ）・背景の×・棚の×は残す（記号は文字でなく自作SVG）。
+    expect(appSource).toContain("h('span', { class: 'swipe-symbol' }, icon('cross'))");
+    expect(appSource).toContain("h('span', { class: 'swipe-bg-skip' }, h('span', { class: 'swipe-bg-symbol' }, icon('cross')), 'スキップ')");
     expect(appSource).toContain("'poster-remove-dot', 'aria-hidden': 'true' }, icon('cross')");
     expect(stylesCss).toMatch(/\.act\.skip\s*\{[^}]*justify-content:\s*center/);
   });

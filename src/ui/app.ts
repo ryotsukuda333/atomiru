@@ -1628,8 +1628,8 @@ export class App {
     const badge = h(
       'div',
       { class: 'swipe-badge', 'aria-hidden': 'true' },
-      h('span', { class: 'swipe-badge-save' }, h('span', { class: 'swipe-symbol' }, '♥'), h('span', { class: 'swipe-word' }, 'あとで観る')),
-      h('span', { class: 'swipe-badge-skip' }, h('span', { class: 'swipe-symbol' }, '×'), h('span', { class: 'swipe-word' }, 'スキップ')),
+      h('span', { class: 'swipe-badge-save' }, h('span', { class: 'swipe-symbol' }, icon('heart')), h('span', { class: 'swipe-word' }, 'あとで観る')),
+      h('span', { class: 'swipe-badge-skip' }, h('span', { class: 'swipe-symbol' }, icon('cross')), h('span', { class: 'swipe-word' }, 'スキップ')),
     );
     const card = h(
       'article',
@@ -1740,8 +1740,8 @@ export class App {
       'div',
       { class: 'swipe-stage' },
       h('div', { class: 'swipe-bg', 'aria-hidden': 'true' },
-        h('span', { class: 'swipe-bg-skip' }, '× スキップ'),
-        h('span', { class: 'swipe-bg-save' }, 'あとで観る ♥'),
+        h('span', { class: 'swipe-bg-skip' }, h('span', { class: 'swipe-bg-symbol' }, icon('cross')), 'スキップ'),
+        h('span', { class: 'swipe-bg-save' }, 'あとで観る', h('span', { class: 'swipe-bg-symbol' }, icon('heart'))),
       ),
       card,
     );

@@ -61,6 +61,32 @@ describe('問い合わせ先・利用規約等', () => {
   });
 });
 
+describe('スワイプ確定・保存中のヘッダ（種類・ジャンル）が点滅しない（回帰）', () => {
+  it('操作ロックのdisabledでチップ・ジャンル欄を薄くしない', () => {
+    expect(stylesCss).not.toMatch(/\.chip:has\(input:disabled\)/);
+    expect(stylesCss).not.toMatch(/\.genre-field:has\(\.genre-select:disabled\)/);
+  });
+
+  it('透明なラジオ・selectは汎用disabledのopacity 0.5に負けず透明のまま（文字の二重表示を防ぐ）', () => {
+    // 汎用ルール（詳細度0,1,1）より後ろ・高い詳細度で透明を指定する。
+    const generic = stylesCss.indexOf('select:disabled {');
+    expect(generic).toBeGreaterThan(-1);
+    const chip = rule('.chip input:disabled,\n.chip input[disabled]');
+    expect(chip).toContain('opacity: 0;');
+    expect(chip).toContain('cursor: pointer');
+    const sel = rule('.genre-field .genre-select:disabled,\n.genre-field .genre-select[disabled]');
+    expect(sel).toContain('opacity: 0;');
+    expect(sel).toContain('cursor: pointer');
+    expect(stylesCss.indexOf('.chip input:disabled')).toBeGreaterThan(generic);
+    expect(stylesCss.indexOf('.genre-field .genre-select:disabled')).toBeGreaterThan(generic);
+  });
+
+  it('操作ロック自体（data-lockのdisabled化）は維持する', () => {
+    expect(appSource).toMatch(/querySelectorAll<[^>]+>\('\[data-lock\]'\)[\s\S]{0,80}el\.disabled = busy/);
+    expect(appSource).toMatch(/class: 'genre-select'[^}]*'data-lock': true[^}]*disabled: this\.busy/);
+  });
+});
+
 describe('スワイプ時の判断色がタグへ被らない（回帰）', () => {
   it('判断色のオーバーレイはポスター段だけを覆い、本文（タイトル・タグ）とジャンル札はその前面', () => {
     const badge = rule('.ticket .swipe-badge');
@@ -95,7 +121,18 @@ describe('スワイプ時の判断色がタグへ被らない（回帰）', () =
     expect(stylesCss).toMatch(/\.ticket\[data-lean='save'\] \.swipe-badge \{[^}]*var\(--save\)/);
     expect(stylesCss).toMatch(/\.ticket\[data-lean='skip'\] \.swipe-badge \{[^}]*var\(--skip\)/);
     expect(stylesCss).toMatch(/\.swipe-stage\[data-lean='save'\] \.swipe-bg \{[^}]*var\(--save-tint\)/);
-    expect(appSource).toContain("h('span', { class: 'swipe-symbol' }, '♥')");
-    expect(appSource).toContain("h('span', { class: 'swipe-symbol' }, '×')");
+    expect(appSource).toContain("h('span', { class: 'swipe-symbol' }, icon('heart'))");
+    expect(appSource).toContain("h('span', { class: 'swipe-symbol' }, icon('cross'))");
+  });
+
+  it('スワイプ中のハートと×は文字でなく同じ寸法の自作SVG（カード上・背景とも）', () => {
+    expect(appSource).not.toMatch(/h\('span', \{[^}]*\}, '[^']*[♥×]/);
+    expect(appSource).not.toMatch(/'[^'\n]*[♥×][^'\n]*'\)/);
+    expect(appSource).toContain("h('span', { class: 'swipe-bg-symbol' }, icon('cross'))");
+    expect(appSource).toContain("h('span', { class: 'swipe-bg-symbol' }, icon('heart'))");
+    // 両方とも同じ.iconの寸法を使う（記号ごとの個別サイズなし）。
+    expect(stylesCss).toMatch(/\.swipe-symbol \.icon \{[^}]*width: 36px;[^}]*height: 36px;/);
+    expect(stylesCss).toMatch(/\.swipe-bg-symbol \.icon \{[^}]*width: 18px;[^}]*height: 18px;/);
+    expect(stylesCss).not.toMatch(/\.icon-(heart|cross)\s*\{/);
   });
 });

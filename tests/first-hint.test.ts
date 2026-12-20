@@ -11,6 +11,8 @@ import {
   readHintSeen,
 } from '../src/ui/first-hint';
 import appSource from '../src/ui/app.ts?raw';
+import hintSource from '../src/ui/first-hint.ts?raw';
+import iconsSource from '../src/ui/icons.ts?raw';
 
 const stylesCss = readFileSync(fileURLToPath(new URL('../src/styles.css', import.meta.url)), 'utf8');
 
@@ -187,6 +189,26 @@ describe('初回案内の組み込み（回帰）', () => {
     expect(stylesCss).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*\.first-hint,\s*\.first-hint \.first-hint-mark \{\s*animation: none;/);
     // 案内の層自体はカードの中に置かない（カードを動かすのは下の:hasセレクタだけ）。
     expect(stylesCss).not.toMatch(/\.ticket[^{]*\.first-hint/);
+  });
+
+  it('ハートと矢印は文字でなく自作SVG（同じ24のviewBox）', () => {
+    expect(hintSource).not.toMatch(/[♥→]'/);
+    expect(hintSource).toContain("icon('arrow')");
+    expect(hintSource).toContain("icon('heart')");
+    expect(iconsSource).toMatch(/arrow: \[\['path', \{ d: 'M3 12h17M14 5\.5l6\.5 6\.5-6\.5 6\.5' \}\]\]/);
+    expect(iconsSource).toContain("svg.setAttribute('viewBox', '0 0 24 24')");
+  });
+
+  it('CSS: カードほぼ全面の見やすい暗幕と、大きな矢印・ハート・案内文', () => {
+    const block = stylesCss.match(/\.first-hint \{[^}]*\}/)?.[0] ?? '';
+    expect(block).toContain('inset-inline: 0');
+    expect(block).toMatch(/background: rgb\(12 12 12 \/ 0\.7\)/);
+    expect(block).toContain('border-radius: var(--card-radius)');
+    expect(stylesCss).toMatch(/\.first-hint-arrow \.icon \{[^}]*width: 84px;/);
+    expect(stylesCss).toMatch(/\.first-hint-mark \{[^}]*width: 68px;/);
+    expect(stylesCss).toMatch(/\.first-hint-text \{[^}]*font-size: 1\.125rem;/);
+    // ハートは右へ（矢印の先端まで）大きく動く。
+    expect(stylesCss).toMatch(/@keyframes first-hint-lean[\s\S]*?translateX\(116px\) rotate\(10deg\)/);
   });
 
   it('CSS: 案内はカードの上下中央付近、行は語の途中で折らない（「る」の孤立・題名との重なり回帰）', () => {

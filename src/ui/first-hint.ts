@@ -1,6 +1,7 @@
 // 初回訪問時だけ、最初の操作できるカードに重ねる短いスワイプ案内。
 // 表示専用：pointer-eventsなし・カードのtransformや判断・保存・補充には触れない（カードの小さな揺れはCSSの個別translate/rotateのみ）。
 import { h } from './dom';
+import { icon } from './icons';
 
 export const FIRST_HINT_DURATION_MS = 4200;
 /** 意味の区切りで2行（360px幅でも1文字だけの孤立や題名との重なりを出さない）。 */
@@ -10,14 +11,19 @@ export const FIRST_HINT_TEXT = FIRST_HINT_LINES.join('');
 type KV = Pick<Storage, 'getItem' | 'setItem'>;
 
 /**
- * 案内の見た目（ハートが右へ少し傾いて戻る＋短い文）。読み上げはカードの説明（card-hint）が担うのでaria-hidden。
- * reducedなら静止表示だけ。
+ * 案内の見た目（カードほぼ全面の暗幕に、大きな右矢印の上をハートが右へ動く＋短い文）。
+ * 記号は文字でなく自作SVG。読み上げはカードの説明（card-hint）が担うのでaria-hidden。reducedなら静止表示だけ。
  */
 export function firstHintElement(reduced: boolean): HTMLElement {
   return h(
     'div',
     { class: reduced ? 'first-hint still' : 'first-hint', 'aria-hidden': 'true', 'data-first-hint': '' },
-    h('span', { class: 'first-hint-mark' }, h('span', { class: 'first-hint-heart' }, '♥'), h('span', { class: 'first-hint-arrow' }, '→')),
+    h(
+      'span',
+      { class: 'first-hint-track' },
+      h('span', { class: 'first-hint-arrow' }, icon('arrow')),
+      h('span', { class: 'first-hint-mark' }, h('span', { class: 'first-hint-heart' }, icon('heart'))),
+    ),
     h('span', { class: 'first-hint-text' }, ...FIRST_HINT_LINES.map((line) => h('span', { class: 'first-hint-line' }, line))),
   );
 }
