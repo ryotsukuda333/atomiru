@@ -34,7 +34,7 @@ import { FirstSwipeHint, firstHintElement } from './first-hint';
 import { SHOW_ACTIONS_CLASS, defaultPrefStorage, readShowActions, writeShowActions } from './action-pref';
 import { openDraw } from './draw';
 import { onFontsLoaded } from './fonts';
-import { icon } from './icons';
+import { icon, serviceBadge } from './icons';
 import {
   FILTER_LABELS,
   FILTER_ORDER,
@@ -61,7 +61,7 @@ import {
   matchesGenre,
 } from './genres';
 import { loadLocalNotes, type LocalNotes } from './local-notes';
-import { loadNetflixIds, netflixLink, type NetflixIds } from './netflix';
+import { loadNetflixIds, netflixLink, serviceSearchLinks, type NetflixIds } from './netflix';
 import { contactLink, openInfo, type InfoPage, type SourceInfo } from './info';
 import { runtimePublicUrl, shareIntentUrl } from './share';
 
@@ -2000,6 +2000,43 @@ export class App {
     );
   }
 
+  /** 「作品名で検索」：5社の検索ページへの外部リンク（自動通信なし）。架空デモ・題名不明はnull。配信の保証ではない。 */
+  private serviceSearchEl(e: ShelfEntry): HTMLElement | null {
+    const links = serviceSearchLinks(e.title, this.isDemo || tmdbUrl(e.key) === null);
+    if (!links.length) return null;
+    const name = (e.title ?? '').trim();
+    return h(
+      'div',
+      { class: 'service-search', 'data-fid': 'service-search' },
+      h('p', { class: 'service-search-heading', id: 'service-search-heading' }, '作品名で検索'),
+      h(
+        'ul',
+        { class: 'service-search-grid', 'aria-labelledby': 'service-search-heading' },
+        ...links.map((l) =>
+          h(
+            'li',
+            {},
+            h(
+              'a',
+              {
+                class: `service-search-link service-${l.id}`,
+                href: l.href,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                'data-service': l.id,
+                'aria-label': `${l.name}で「${name}」を検索（外部サイト・新しいタブ）`,
+              },
+              serviceBadge(l.id),
+              h('span', { class: 'service-search-name' }, l.name),
+              h('span', { class: 'service-search-ext', 'aria-hidden': 'true' }, '↗'),
+            ),
+          ),
+        ),
+      ),
+      h('p', { class: 'service-search-note' }, '各サービスの検索結果を開くだけです。配信中であることは保証しません。'),
+    );
+  }
+
   /**
    * 「Xでシェア」（実作品で作品名がある時だけ）。押すと新しいタブでXの投稿画面を開くだけで、
    * 投稿の確定は利用者がX上で行う。外部スクリプト・自動共有なし。公開URL設定時だけ
@@ -2048,8 +2085,11 @@ export class App {
       h('div', { class: 'detail-figure' }, this.posterEl(idOfKey(e.key), e.posterPath, e.title ?? '', 'detail-poster')),
       h('h2', { id: 'detail-heading', class: 'detail-title', tabindex: -1, 'data-fid': 'detail-heading' }, title),
     );
+    // 検証済みIDのNetflix直リンクだけを単独で出し、題名検索は下の5社グリッドにまとめる（重複させない）。
     const nf = this.netflixAnchor(e.key, e.title, 'detail-netflix');
-    if (nf) sec.append(nf);
+    if (nf && nf.dataset['kind'] === 'title') sec.append(nf);
+    const search = this.serviceSearchEl(e);
+    if (search) sec.append(search);
     const share = this.shareAnchor(e);
     if (share) sec.append(share);
     if (e.work) {

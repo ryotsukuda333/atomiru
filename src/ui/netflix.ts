@@ -78,3 +78,29 @@ export function netflixLink(key: WorkKey, title: string | null, ids: NetflixIds,
   if (!q) return null;
   return { href: `https://www.netflix.com/search?q=${encodeURIComponent(q)}`, label: 'Netflixで検索 ↗', kind: 'search' };
 }
+
+export type SearchServiceId = 'netflix' | 'prime' | 'unext' | 'hulu' | 'abema';
+
+export interface SearchServiceLink {
+  readonly id: SearchServiceId;
+  readonly name: string;
+  readonly href: string;
+}
+
+/** 作品名検索の外部先（固定。URLはこのモジュールで組み立て、題名はencodeURIComponentで末尾に付ける）。 */
+const SEARCH_SERVICES: readonly { readonly id: SearchServiceId; readonly name: string; readonly base: string }[] = [
+  { id: 'netflix', name: 'Netflix', base: 'https://www.netflix.com/search?q=' },
+  { id: 'prime', name: 'Prime Video', base: 'https://www.amazon.co.jp/s?i=instant-video&k=' },
+  { id: 'unext', name: 'U-NEXT', base: 'https://video.unext.jp/freeword?query=' },
+  { id: 'hulu', name: 'Hulu', base: 'https://www.hulu.jp/search?q=' },
+  { id: 'abema', name: 'ABEMA', base: 'https://abema.tv/search?q=' },
+];
+
+/** 実作品で題名が分かる時だけ5社の作品名検索リンク。架空デモ・題名不明は空配列。配信の保証ではない。 */
+export function serviceSearchLinks(title: string | null, isDemo: boolean): SearchServiceLink[] {
+  if (isDemo) return [];
+  const q = (title ?? '').trim();
+  if (!q) return [];
+  const enc = encodeURIComponent(q);
+  return SEARCH_SERVICES.map((s) => ({ id: s.id, name: s.name, href: `${s.base}${enc}` }));
+}

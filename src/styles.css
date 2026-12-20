@@ -1732,6 +1732,78 @@ dialog.remove-confirm {
   margin: 8px 0 4px;
 }
 
+/* 作品名で検索（5社・新しいタブ）。自作の色別バッジ＋社名＋↗。公式ロゴではない。 */
+.service-search {
+  margin: 8px 0 4px;
+}
+
+.service-search-heading {
+  margin: 0 0 4px;
+  font-size: 0.8125rem;
+}
+
+.service-search-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.service-search-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 8px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 0.8125rem;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.service-search-link:hover {
+  border-color: var(--ink);
+  background: var(--skip-tint);
+}
+
+.service-search-link:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.service-badge {
+  flex: none;
+  width: 20px;
+  height: 20px;
+}
+
+.service-search-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.service-search-ext {
+  flex: none;
+}
+
+.service-badge-netflix { color: #b3261e; }
+.service-badge-prime { color: #1f6fb2; }
+.service-badge-unext { color: #2b2b2b; }
+.service-badge-hulu { color: #2e7d32; }
+.service-badge-abema { color: #6a4c93; }
+
+.service-search-note {
+  margin: 4px 0 0;
+  font-size: 0.75rem;
+  color: var(--skip);
+}
+
 /* Xでシェア（実作品のみ・新しいタブ。投稿確定はX上で利用者）。墨の線。 */
 .share-link {
   display: inline-flex;

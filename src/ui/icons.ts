@@ -34,6 +34,28 @@ const SHAPES: Record<IconName, readonly Shape[]> = {
   ],
 };
 
+export type ServiceBadgeId = 'netflix' | 'prime' | 'unext' | 'hulu' | 'abema';
+
+/** 作品名検索ボタン用の自作バッジ（色付き角丸＋頭文字）。各社の公式ロゴではない。色はCSSクラスで付ける。 */
+const SERVICE_GLYPH: Record<ServiceBadgeId, string> = { netflix: 'N', prime: 'P', unext: 'U', hulu: 'H', abema: 'A' };
+
+export function serviceBadge(id: ServiceBadgeId): SVGSVGElement {
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('class', `service-badge service-badge-${id}`);
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const rect = document.createElementNS(NS, 'rect');
+  const rectAttrs: Record<string, string> = { x: '1', y: '1', width: '18', height: '18', rx: '4', fill: 'currentColor' };
+  for (const [k, v] of Object.entries(rectAttrs)) rect.setAttribute(k, v);
+  const text = document.createElementNS(NS, 'text');
+  const textAttrs: Record<string, string> = { x: '10', y: '14.2', 'text-anchor': 'middle', 'font-size': '11', fill: '#fff' };
+  for (const [k, v] of Object.entries(textAttrs)) text.setAttribute(k, v);
+  text.textContent = SERVICE_GLYPH[id];
+  svg.append(rect, text);
+  return svg;
+}
+
 export function icon(name: IconName): SVGSVGElement {
   const svg = document.createElementNS(NS, 'svg');
   svg.setAttribute('class', `icon icon-${name}`);
