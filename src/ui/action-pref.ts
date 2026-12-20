@@ -33,3 +33,25 @@ export function writeShowActions(storage: KV | null, on: boolean): void {
     // 保存不可でも表示の切替はこのページ内で有効。
   }
 }
+
+// 探すの現在カードのポスターをゆっくり拡大する「寄る」の設定（標準オン）。オフの時だけ'0'を保存する。
+export const POSTER_ZOOM_KEY = 'atomiru:poster-zoom';
+
+export function readPosterZoom(storage: KV | null): boolean {
+  if (!storage) return true;
+  try {
+    return storage.getItem(POSTER_ZOOM_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+export function writePosterZoom(storage: KV | null, on: boolean): void {
+  if (!storage) return;
+  try {
+    if (on) storage.removeItem(POSTER_ZOOM_KEY);
+    else storage.setItem(POSTER_ZOOM_KEY, '0');
+  } catch {
+    // 保存不可でも切替はこのページ内で有効。
+  }
+}

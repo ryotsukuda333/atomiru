@@ -33,7 +33,14 @@ import type { SwipeDecision } from '../gestures/swipe';
 import { bindCardGesture } from './card-gesture';
 import { h, prefersReducedMotion } from './dom';
 import { FirstSwipeHint, firstHintElement } from './first-hint';
-import { SHOW_ACTIONS_CLASS, defaultPrefStorage, readShowActions, writeShowActions } from './action-pref';
+import {
+  SHOW_ACTIONS_CLASS,
+  defaultPrefStorage,
+  readPosterZoom,
+  readShowActions,
+  writePosterZoom,
+  writeShowActions,
+} from './action-pref';
 import { openDraw } from './draw';
 import { onFontsLoaded } from './fonts';
 import { icon, serviceBadge, tmdbFilmIcon } from './icons';
@@ -181,6 +188,10 @@ export class App {
   private readonly firstHint: FirstSwipeHint;
   /** 「寄る」を開始した作品と開始時刻。再描画（補充・展開など）では最初からやり直さず続きから描く。 */
   private readonly posterPushStarted = new Map<WorkKey, number>();
+  /** 「寄る」を使うか（メニューで切替・標準オン）。保存不可でもこのページ内では有効。 */
+  private posterZoom = readPosterZoom(defaultPrefStorage());
+  /** 直近に描いた現在カードのポスター（再オン時にその場で開始するため）。 */
+  private posterPushCurrent: { readonly key: WorkKey; readonly poster: HTMLElement } | null = null;
 
   private readonly view: HTMLElement;
   private readonly actions: HTMLElement;
@@ -1267,6 +1278,10 @@ export class App {
           writeShowActions(defaultPrefStorage(), on);
         },
       },
+      posterZoom: {
+        get: () => this.posterZoom,
+        set: (on) => this.setPosterZoom(on),
+      },
     });
     this.addSettingsContact();
   }
@@ -1686,13 +1701,14 @@ export class App {
 
   /**
    * 「寄る」：探すの現在カードの実ポスター画像だけを100→109%へ4秒で滑らかに減速して寄せ、そのまま保持（1回）。
-   * 画像の読み込み成功から開始し、初回案内の表示中は終わるまで待つ。欠損・reduced-motionでは動かさない。
+   * 画像の読み込み成功から開始し、初回案内の表示中は終わるまで待つ。欠損・reduced-motion・設定オフでは動かさない。
    * 同じ作品の再描画では開始時刻からの経過を負のdelayで渡し、最初からやり直さない。
    * 画像要素だけに掛けるので、カードのスワイプtransformや題名まわりのボタンとは独立。
    */
   private posterPush(key: WorkKey, poster: HTMLElement): void {
+    this.posterPushCurrent = { key, poster };
     const img = poster.querySelector('img');
-    if (!img || prefersReducedMotion()) return;
+    if (!img || !this.posterZoom || prefersReducedMotion()) return;
     const apply = (startedAt: number): void => {
       img.style.setProperty('--push-elapsed', `-${Math.round(Math.max(0, performance.now() - startedAt))}ms`);
       img.classList.add('poster-push');
@@ -1704,7 +1720,8 @@ export class App {
     }
     const begin = (): void => {
       // 差し替え済み（再描画・判断・読み込み失敗）の古い要素からは開始しない。
-      if (!img.isConnected || !img.closest('.ticket:not(.ticket-peek)') || prefersReducedMotion()) return;
+      // オフにされたら待機中のタイマー・読み込み待ちからも再開しない。
+      if (!this.posterZoom || !img.isConnected || !img.closest('.ticket:not(.ticket-peek)') || prefersReducedMotion()) return;
       const prev = this.posterPushStarted.get(key);
       if (prev !== undefined) return apply(prev);
       if (this.firstHint.active) {
@@ -1717,6 +1734,25 @@ export class App {
     };
     if (img.complete && img.naturalWidth > 0) requestAnimationFrame(begin);
     else img.addEventListener('load', begin, { once: true });
+  }
+
+  /**
+   * 「寄る」のオン・オフ（メニュー）。オフは表示中のポスターも即座に100%で静止し、以降も動かさない。
+   * 再オンは現在カードを最初から開始し、次のカードからも有効。スワイプ・初回案内とは独立。
+   */
+  private setPosterZoom(on: boolean): void {
+    this.posterZoom = on;
+    writePosterZoom(defaultPrefStorage(), on);
+    if (!on) {
+      this.posterPushStarted.clear();
+      for (const img of this.root.querySelectorAll<HTMLElement>('img.poster-push')) {
+        img.classList.remove('poster-push');
+        img.style.removeProperty('--push-elapsed');
+      }
+      return;
+    }
+    const cur = this.posterPushCurrent;
+    if (cur && cur.poster.isConnected) this.posterPush(cur.key, cur.poster);
   }
 
   private renderCard(work: Work): HTMLElement {

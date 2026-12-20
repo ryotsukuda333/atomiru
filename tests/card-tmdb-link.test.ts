@@ -5,6 +5,8 @@ import appSource from '../src/ui/app.ts?raw';
 import { INTERACTIVE_SELECTOR } from '../src/gestures/swipe';
 import { tmdbUrl } from '../src/ui/format';
 import iconsSource from '../src/ui/icons.ts?raw';
+import settingsSource from '../src/ui/settings.ts?raw';
+import { POSTER_ZOOM_KEY, readPosterZoom, writePosterZoom } from '../src/ui/action-pref';
 
 // vitestではCSSの?rawが空になるため、ファイルを直接読む。
 const stylesCss = readFileSync(fileURLToPath(new URL('../src/styles.css', import.meta.url)), 'utf8');
@@ -91,14 +93,16 @@ describe('探すカードのTMDB作品詳細リンク', () => {
 describe('探すカードのポスター「寄る」', () => {
   it('現在カード（renderCard）だけで開始し、背面カード・一覧・詳細では呼ばない', () => {
     expect(fnBody('renderCard')).toContain('this.posterPush(work.key, poster);');
-    expect(appSource.match(/this\.posterPush\(/g)).toHaveLength(1);
+    // renderCardと、設定の再オン時（setPosterZoom）の現在カードだけ。
+    expect(appSource.match(/this\.posterPush\(/g)).toHaveLength(2);
+    expect(fnBody('setPosterZoom')).toContain('this.posterPush(cur.key, cur.poster)');
     expect(fnBody('posterEl')).not.toContain('poster-push');
   });
 
-  it('読み込み成功から開始、欠損・reduced-motionは動かさず、初回案内中は待つ', () => {
+  it('読み込み成功から開始、欠損・reduced-motion・設定オフは動かさず、初回案内中は待つ', () => {
     const body = fnBody('posterPush');
     expect(body).toContain("poster.querySelector('img')");
-    expect(body).toContain('if (!img || prefersReducedMotion()) return;');
+    expect(body).toContain('if (!img || !this.posterZoom || prefersReducedMotion()) return;');
     expect(body).toContain("img.addEventListener('load', begin, { once: true })");
     expect(body).toContain('img.complete && img.naturalWidth > 0');
     expect(body).toMatch(/if \(this\.firstHint\.active\) \{\s*setTimeout\(begin, POSTER_PUSH_WAIT_MS\)/);
@@ -119,5 +123,63 @@ describe('探すカードのポスター「寄る」', () => {
     expect(stylesCss).toMatch(
       /@media \(prefers-reduced-motion: reduce\) \{\s*\.ticket:not\(\.ticket-peek\) \.card-poster img\.poster-push \{\s*animation: none;/,
     );
+  });
+});
+
+describe('「寄る」のオン・オフ設定', () => {
+  it('標準オン、オフだけ"0"で保存し再訪時に復元、読み書き不可でも例外にしない', () => {
+    const data = new Map<string, string>();
+    const s = {
+      getItem: (k: string) => data.get(k) ?? null,
+      setItem: (k: string, v: string) => void data.set(k, v),
+      removeItem: (k: string) => void data.delete(k),
+    };
+    expect(readPosterZoom(s)).toBe(true);
+    writePosterZoom(s, false);
+    expect(data.get(POSTER_ZOOM_KEY)).toBe('0');
+    expect(readPosterZoom(s)).toBe(false);
+    writePosterZoom(s, true);
+    expect(data.has(POSTER_ZOOM_KEY)).toBe(false);
+    expect(readPosterZoom(s)).toBe(true);
+    const broken = {
+      getItem: () => {
+        throw new Error('denied');
+      },
+      setItem: () => {
+        throw new Error('denied');
+      },
+      removeItem: () => {
+        throw new Error('denied');
+      },
+    };
+    expect(readPosterZoom(broken)).toBe(true);
+    expect(() => writePosterZoom(broken, false)).not.toThrow();
+    expect(readPosterZoom(null)).toBe(true);
+    expect(() => writePosterZoom(null, false)).not.toThrow();
+  });
+
+  it('切替はページ内の状態を先に変え（保存失敗でも有効）、オフは表示中も即座に静止して開始時刻を捨てる', () => {
+    const body = fnBody('setPosterZoom');
+    expect(body.indexOf('this.posterZoom = on;')).toBeLessThan(body.indexOf('writePosterZoom(defaultPrefStorage(), on);'));
+    expect(body).toContain('this.posterPushStarted.clear();');
+    expect(body).toContain("querySelectorAll<HTMLElement>('img.poster-push')");
+    expect(body).toContain("img.classList.remove('poster-push');");
+    expect(body).toContain("img.style.removeProperty('--push-elapsed');");
+    expect(appSource).toContain('private posterZoom = readPosterZoom(defaultPrefStorage());');
+  });
+
+  it('オフ中は初回案内の待機タイマー・読み込み待ちから勝手に再開しない', () => {
+    const body = fnBody('posterPush');
+    const begin = body.slice(body.indexOf('const begin = (): void => {'));
+    expect(begin).toMatch(/if \(!this\.posterZoom \|\| !img\.isConnected/);
+    expect(begin.indexOf('!this.posterZoom')).toBeLessThan(begin.indexOf('setTimeout(begin, POSTER_PUSH_WAIT_MS)'));
+  });
+
+  it('メニューに常時表示の近くで「ポスターをゆっくり拡大する」（reduced-motion優先の注記つき）', () => {
+    expect(settingsSource).toContain("id: 'poster-zoom'");
+    expect(settingsSource).toContain('ポスターをゆっくり拡大する');
+    expect(settingsSource).toContain('動きを減らす');
+    expect(settingsSource).toMatch(/actionPref\(ctx\),\s*posterZoomPref\(ctx\),/);
+    expect(appSource).toContain('posterZoom: {');
   });
 });

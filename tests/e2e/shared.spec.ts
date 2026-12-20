@@ -748,10 +748,28 @@ test('shared: 現在カードの題名直上右寄せにTMDB作品詳細リン�
   expect(Math.abs(l.height - 46)).toBeLessThan(1);
   const look = await link.evaluate((el) => {
     const s = getComputedStyle(el);
-    return { radius: s.borderTopLeftRadius, border: s.borderTopWidth, borderColor: s.borderTopColor, bg: s.backgroundColor };
+    // 指定値1.5pxは単体テストで保持。ブラウザでは実機のCSSピクセル丸め（DPR=1 Chromeでは1px等）に合わせるため、
+    // 同一環境・同一文書で同じ1.5px指定の一時要素を測定し、その計算値と比較する。
+    const probe = document.createElement('div');
+    probe.style.cssText = 'position:absolute;visibility:hidden;border:1.5px solid rgba(255,255,255,0.9);';
+    el.parentElement!.appendChild(probe);
+    const expectedBorder = getComputedStyle(probe).borderTopWidth;
+    probe.remove();
+    return {
+      radius: s.borderTopLeftRadius,
+      border: s.borderTopWidth,
+      expectedBorder,
+      borderStyle: s.borderTopStyle,
+      borderColor: s.borderTopColor,
+      bg: s.backgroundColor,
+    };
   });
   expect(look.radius).toBe('50%');
-  expect(look.border).toBe('1.5px');
+  // 回帰: 細枠は1.5px指定の丸め結果と一致し、消えず（>0）太くもならない（<=1.5px）。
+  expect(look.border).toBe(look.expectedBorder);
+  expect(parseFloat(look.border)).toBeGreaterThan(0);
+  expect(parseFloat(look.border)).toBeLessThanOrEqual(1.5);
+  expect(look.borderStyle).toBe('solid');
   expect(look.borderColor).toBe('rgba(255, 255, 255, 0.9)');
   expect(look.bg).toBe('rgba(0, 0, 0, 0.45)');
   // アイコンは丸の中央。

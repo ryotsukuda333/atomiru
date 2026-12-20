@@ -28,6 +28,8 @@ export interface SettingsContext {
   readonly initial?: 'menu' | 'data';
   /** スマホでも「スキップ」「あとで観る」ボタンを常に表示する設定（未指定なら項目を出さない）。 */
   readonly actionButtons?: { readonly get: () => boolean; readonly set: (on: boolean) => void };
+  /** 探すのポスターをゆっくり拡大する（寄る）設定（未指定なら項目を出さない）。 */
+  readonly posterZoom?: { readonly get: () => boolean; readonly set: (on: boolean) => void };
 }
 
 const INFO_PAGES: readonly InfoPage[] = ['notices', 'credits', 'terms', 'privacy'];
@@ -60,6 +62,19 @@ function actionPref(ctx: SettingsContext): HTMLElement | null {
   return h('div', { class: 'settings-pref' },
     h('label', { for: 'show-actions', class: 'settings-check' }, input, h('span', {}, 'スキップ・あとで観るボタンを常に表示')),
     h('p', { class: 'note', id: 'show-actions-note' }, 'スマホでは通常、カードを広く見せるためボタンを隠し、スワイプで選びます。'),
+  );
+}
+
+/** 探すのポスターの「寄る」アニメをオフにするチェックボックス（標準オン）。 */
+function posterZoomPref(ctx: SettingsContext): HTMLElement | null {
+  const pref = ctx.posterZoom;
+  if (!pref) return null;
+  const input = h('input', { type: 'checkbox', id: 'poster-zoom', 'aria-describedby': 'poster-zoom-note' }) as HTMLInputElement;
+  input.checked = pref.get();
+  input.addEventListener('change', () => pref.set(input.checked));
+  return h('div', { class: 'settings-pref' },
+    h('label', { for: 'poster-zoom', class: 'settings-check' }, input, h('span', {}, 'ポスターをゆっくり拡大する')),
+    h('p', { class: 'note', id: 'poster-zoom-note' }, '端末の「動きを減らす」設定がオンの時は、こちらに関わらず動きません。'),
   );
 }
 
@@ -260,6 +275,7 @@ export function openSettings(ctx: SettingsContext): void {
       }),
     ),
     actionPref(ctx),
+    posterZoomPref(ctx),
   );
   const backBtn = h('button', { type: 'button', class: 'btn data-back', 'data-dlock': true }, '← メニューに戻る');
   const dataTitle = h('h3', { id: 'data-title', tabindex: -1 }, 'データ管理');
