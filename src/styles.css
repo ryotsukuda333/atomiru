@@ -2251,6 +2251,37 @@ a.settings-contact {
   accent-color: var(--vermilion);
 }
 
+/* 予告編の自動再生（ラベルとセレクトを1行に。狭い幅では折り返す）。 */
+.settings-pref-select {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.settings-select-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.settings-select {
+  flex: none;
+  min-height: 44px;
+  max-width: 100%;
+  padding: 0 8px;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  accent-color: var(--vermilion);
+}
+
+.settings-pref-select .note {
+  flex-basis: 100%;
+  margin: 0;
+}
+
 /* ---------- 案内dialog（お知らせ・クレジット・規約・ポリシー） ---------- */
 dialog.info {
   /* モバイルでも本文を縦スクロールで最後まで読める（背後のページはスクロールさせない）。 */

@@ -27,7 +27,13 @@ const LINKS = {
   tmdb: 'https://www.themoviedb.org/',
   justwatch: 'https://www.justwatch.com/',
   netflix: 'https://www.netflix.com/jp/',
+  youtubeTerms: 'https://www.youtube.com/t/terms',
+  googlePrivacy: 'https://policies.google.com/privacy',
 } as const;
+
+/** YouTube予告編の帰属。動画・プレーヤーの権利はYouTubeと各権利者にある。 */
+export const YOUTUBE_ATTRIBUTION =
+  '予告編の動画はYouTubeの埋め込みプレーヤーで再生します。動画の権利は各権利者に帰属し、YouTubeはGoogle LLCの商標です。本サービスはYouTube・Googleとは関係がありません。';
 
 // ---------- お知らせ ----------
 
@@ -43,6 +49,14 @@ export interface Notice {
  * 表示は掲載日の新しい順、同じ日付は配列の順。事実だけを書く。
  */
 export const NOTICES: readonly Notice[] = [
+  {
+    date: '2026-12-20',
+    title: 'YouTube予告編の自動再生の設定を追加しました',
+    body: [
+      '予告編がある一部の作品で、YouTubeの公式予告編を表示から3秒後に音声なしで再生する機能のための設定を、右上のメニューに追加しました。「オン」（標準）・「Wi-Fi接続時のみ」・「オフ」から選べ、設定はこの端末のブラウザーに保存します。',
+      '再生するときはYouTube（Google）へ通信します。詳しくはプライバシーポリシーをご覧ください。通信させたくない場合はメニューで「オフ」を選んでください。',
+    ],
+  },
   {
     date: '2026-12-20',
     title: 'アトミルをリリースしました',
@@ -240,7 +254,22 @@ function renderCredits(src: SourceInfo, nowMs: number): HTMLElement[] {
       ),
       h('p', { class: 'info-links' }, externalLink(LINKS.tmdb, 'TMDB'), externalLink(LINKS.justwatch, 'JustWatch')),
     ),
+    section(
+      'YouTube予告編',
+      h('p', { 'data-fid': 'youtube-attribution' }, YOUTUBE_ATTRIBUTION),
+      h('p', {}, '予告編の動画キーは、TMDBに登録された公式のYouTube予告編から一部の作品だけに付けています。本サービスには広告はありませんが、YouTubeの動画に広告が表示される可能性があります。'),
+      youtubeLinks(),
+    ),
   ];
+}
+
+function youtubeLinks(): HTMLElement {
+  return h(
+    'p',
+    { class: 'info-links' },
+    externalLink(LINKS.youtubeTerms, 'YouTube利用規約'),
+    externalLink(LINKS.googlePrivacy, 'Googleプライバシーポリシー'),
+  );
 }
 
 function renderTerms(): HTMLElement[] {
@@ -256,6 +285,8 @@ function renderTerms(): HTMLElement[] {
       h('p', {}, '表示する作品は候補であり、配信の有無・期間・内容は予告なく変わります。視聴前に必ず各配信サービスで確認してください。'),
       h('p', {}, '各配信サービスの全配信作品を網羅するものではなく、独占配信かどうかも判定しません。作品詳細の各社の検索ボタンは作品名で検索するだけで、配信を保証するものではありません。'),
       h('p', {}, '本サービスは、情報の正確性・完全性・最新性や、特定の目的への適合を保証しません。'),
+      h('p', { 'data-fid': 'terms-youtube' }, '一部の作品では、YouTubeの埋め込みプレーヤーで公式予告編を再生します。予告編の視聴にはYouTube利用規約が適用され、動画の内容・公開状況・広告はYouTubeと各権利者によるもので、本サービスは保証しません。自動再生はメニューの「YouTube予告編の自動再生」で「オフ」にできます。'),
+      youtubeLinks(),
     ),
     h(
       'section',
@@ -319,7 +350,8 @@ function renderPrivacy(): HTMLElement[] {
         '種類の絞り込みの選択',
         '候補一覧と、保存した作品の表示用の情報（作品名・画像の場所など）',
       ),
-      h('p', {}, 'ジャンルの選択は保存しません。ログイン、端末間の同期、広告はありません。'),
+      h('p', {}, 'メニューの表示設定（ボタンを常に表示・ポスターの拡大・YouTube予告編の自動再生）は、この端末のブラウザーのローカルストレージだけに保存し、本サービスのサーバーへは送りません。'),
+      h('p', {}, 'ジャンルの選択は保存しません。ログインと端末間の同期はありません。本サービス自体は広告を表示しませんが、YouTubeの予告編には広告が表示される可能性があります（3を参照）。'),
       h('p', {}, '書体のファイルは本サービスと同じサイトから読み込みます。書体について端末に保存する情報はありません。'),
     ),
     section(
@@ -339,6 +371,14 @@ function renderPrivacy(): HTMLElement[] {
         '共有ページ（/share/…）は、共通の候補一覧にある作品名とポスターだけを表示します。ポスター画像はTMDBの画像配信サーバー（image.tmdb.org）から直接読み込まれ、本サービスは画像を保存・中継しません。作品情報を表示できない時はアトミル共通の画像を使います。',
         '架空デモの表示では、作品情報・画像とも端末内のものだけを使い、通信しません。',
       ),
+    ),
+    h(
+      'section',
+      { class: 'info-section', 'data-fid': 'privacy-youtube' },
+      h('h3', {}, '3-2. YouTube予告編'),
+      h('p', {}, '予告編がある作品では、YouTubeの埋め込みプレーヤーをプライバシー強化モード（youtube-nocookie.com）で読み込み、表示から3秒後に音声なしで再生します。このとき端末からYouTube（Google）へ直接通信し、動画ID、本サービスのサイトのオリジン（https://から始まるサイトのアドレス）、IPアドレス、ブラウザーの種類などが送られます。プライバシー強化モードでも、再生や操作に応じてYouTubeが端末に情報を保存したり、広告を表示したりする可能性があります。送られた情報はGoogleのプライバシーポリシーに従って扱われます。'),
+      h('p', {}, '記録・履歴・端末内の設定は送りません。メニューの「YouTube予告編の自動再生」を「オフ」にすると、自動再生のための通信はしません。「Wi-Fi接続時のみ」は、ブラウザーが接続をWi-Fiと判定できた時だけ再生し、判定できない時は再生しません。データセーバーがオンの時は自動再生しません。'),
+      youtubeLinks(),
     ),
     section(
       '4. 本ポリシーの変更',

@@ -55,3 +55,47 @@ export function writePosterZoom(storage: KV | null, on: boolean): void {
     // 保存不可でも切替はこのページ内で有効。
   }
 }
+
+// YouTube予告編の自動再生（既定always）。既定以外の時だけ値を保存する。拡大設定とは独立。
+export type TrailerMode = 'always' | 'wifi' | 'off';
+export const TRAILER_MODE_KEY = 'atomiru:trailer-mode';
+/** メニューで変更した時にdocumentへ通知するCustomEvent名（detail: { mode }）。 */
+export const TRAILER_MODE_EVENT = 'atomiru-trailer-mode';
+
+export function isTrailerMode(v: unknown): v is TrailerMode {
+  return v === 'always' || v === 'wifi' || v === 'off';
+}
+
+export function readTrailerMode(storage: KV | null): TrailerMode {
+  if (!storage) return 'always';
+  try {
+    const v = storage.getItem(TRAILER_MODE_KEY);
+    return isTrailerMode(v) ? v : 'always';
+  } catch {
+    return 'always';
+  }
+}
+
+export function writeTrailerMode(storage: KV | null, mode: TrailerMode): void {
+  if (!storage) return;
+  try {
+    if (mode === 'always') storage.removeItem(TRAILER_MODE_KEY);
+    else storage.setItem(TRAILER_MODE_KEY, mode);
+  } catch {
+    // 保存不可でも切替はこのページ内で有効。
+  }
+}
+
+/**
+ * 自動再生してよいか。off・データセーバー（saveData=true）時は不可。
+ * wifiはNetwork Informationのtype==='wifi'と判定できた時だけ可（不明・非対応は不可）。effectiveTypeは使わない。
+ */
+export function canAutoplayTrailer(
+  mode: TrailerMode,
+  connection?: { readonly type?: string; readonly saveData?: boolean } | null,
+): boolean {
+  if (mode === 'off') return false;
+  if (connection?.saveData === true) return false;
+  if (mode === 'wifi') return connection?.type === 'wifi';
+  return mode === 'always';
+}

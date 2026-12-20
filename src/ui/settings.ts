@@ -10,6 +10,7 @@ import {
   type RestorePreview,
 } from '../backup/index';
 import { MAX_DECISIONS, isStorageError, type MiruStorage, type Snapshot } from '../storage/index';
+import { isTrailerMode, type TrailerMode } from './action-pref';
 import { h } from './dom';
 import { INFO_PAGE_TITLES, type InfoPage } from './info';
 
@@ -30,7 +31,15 @@ export interface SettingsContext {
   readonly actionButtons?: { readonly get: () => boolean; readonly set: (on: boolean) => void };
   /** 探すのポスターをゆっくり拡大する（寄る）設定（未指定なら項目を出さない）。 */
   readonly posterZoom?: { readonly get: () => boolean; readonly set: (on: boolean) => void };
+  /** YouTube予告編の自動再生モード（未指定なら項目を出さない）。拡大設定とは独立。 */
+  readonly trailerMode?: { readonly get: () => TrailerMode; readonly set: (mode: TrailerMode) => void };
 }
+
+export const TRAILER_MODE_LABELS: Record<TrailerMode, string> = {
+  always: 'オン',
+  wifi: 'Wi-Fi接続時のみ',
+  off: 'オフ',
+};
 
 const INFO_PAGES: readonly InfoPage[] = ['notices', 'credits', 'terms', 'privacy'];
 
@@ -75,6 +84,27 @@ function posterZoomPref(ctx: SettingsContext): HTMLElement | null {
   return h('div', { class: 'settings-pref' },
     h('label', { for: 'poster-zoom', class: 'settings-check' }, input, h('span', {}, 'ポスターをゆっくり拡大する')),
     h('p', { class: 'note', id: 'poster-zoom-note' }, '端末の「動きを減らす」設定がオンの時は、こちらに関わらず動きません。'),
+  );
+}
+
+/** YouTube予告編の自動再生のセレクト（オン/Wi-Fi接続時のみ/オフ）。 */
+function trailerModePref(ctx: SettingsContext): HTMLElement | null {
+  const pref = ctx.trailerMode;
+  if (!pref) return null;
+  const current = pref.get();
+  const select = h('select', { id: 'trailer-mode', class: 'settings-select', 'aria-describedby': 'trailer-mode-note' },
+    ...(Object.keys(TRAILER_MODE_LABELS) as TrailerMode[]).map((m) =>
+      h('option', { value: m, selected: m === current }, TRAILER_MODE_LABELS[m])),
+  ) as HTMLSelectElement;
+  select.value = current;
+  select.addEventListener('change', () => {
+    if (isTrailerMode(select.value)) pref.set(select.value);
+  });
+  return h('div', { class: 'settings-pref settings-pref-select' },
+    h('label', { for: 'trailer-mode', class: 'settings-select-label' }, 'YouTube予告編の自動再生'),
+    select,
+    h('p', { class: 'note', id: 'trailer-mode-note' },
+      '予告編がある作品は、表示から3秒後に音声なしで再生し、そのときYouTubeへ通信します。「Wi-Fi接続時のみ」は、接続の種類をブラウザーで判定できない時は再生しません。データセーバーがオンの時も自動再生しません。'),
   );
 }
 
@@ -276,6 +306,7 @@ export function openSettings(ctx: SettingsContext): void {
     ),
     actionPref(ctx),
     posterZoomPref(ctx),
+    trailerModePref(ctx),
   );
   const backBtn = h('button', { type: 'button', class: 'btn data-back', 'data-dlock': true }, '← メニューに戻る');
   const dataTitle = h('h3', { id: 'data-title', tabindex: -1 }, 'データ管理');

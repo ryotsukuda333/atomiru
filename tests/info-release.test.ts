@@ -24,11 +24,13 @@ function zIndex(body: string): number {
 }
 
 describe('お知らせ（本番公開）', () => {
-  it('お知らせは2026-12-20の「アトミルをリリースしました」1件だけ', () => {
+  it('お知らせは2026-12-20のリリースとYouTube予告編設定の2件だけ（予告編が先）', () => {
     const block = infoSource.match(/export const NOTICES: readonly Notice\[\] = \[([\s\S]*?)\n\];/)![1]!;
-    expect(block.match(/\bdate:/g)).toHaveLength(1);
-    expect(block).toContain("date: '2026-12-20'");
+    expect(block.match(/\bdate:/g)).toHaveLength(2);
+    expect(block.match(/date: '2026-12-20'/g)).toHaveLength(2);
     expect(block).toContain("title: 'アトミルをリリースしました'");
+    expect(block.indexOf("title: 'YouTube予告編の自動再生の設定を追加しました'")).toBeGreaterThan(-1);
+    expect(block.indexOf('YouTube予告編の自動再生の設定')).toBeLessThan(block.indexOf('アトミルをリリースしました'));
     for (const old of ['画面をリニューアルしました', '名称を「アトミル」に変更しました', 'ジャンルで絞り込めます', 'カードのスワイプ演出', '種類の分け方と評価の星を変更しました']) {
       expect(infoSource).not.toContain(old);
     }

@@ -35,11 +35,15 @@ import { h, prefersReducedMotion } from './dom';
 import { FirstSwipeHint, firstHintElement } from './first-hint';
 import {
   SHOW_ACTIONS_CLASS,
+  TRAILER_MODE_EVENT,
   defaultPrefStorage,
   readPosterZoom,
   readShowActions,
+  readTrailerMode,
   writePosterZoom,
   writeShowActions,
+  writeTrailerMode,
+  type TrailerMode,
 } from './action-pref';
 import { openDraw } from './draw';
 import { onFontsLoaded } from './fonts';
@@ -190,6 +194,8 @@ export class App {
   private readonly posterPushStarted = new Map<WorkKey, number>();
   /** 「寄る」を使うか（メニューで切替・標準オン）。保存不可でもこのページ内では有効。 */
   private posterZoom = readPosterZoom(defaultPrefStorage());
+  /** YouTube予告編の自動再生モード（メニューで変更。再生側はTRAILER_MODE_EVENTで追従する）。 */
+  private trailerMode: TrailerMode = readTrailerMode(defaultPrefStorage());
   /** 直近に描いた現在カードのポスター（再オン時にその場で開始するため）。 */
   private posterPushCurrent: { readonly key: WorkKey; readonly poster: HTMLElement } | null = null;
   /** 次の1枚だけのポスター先読み（既存のポスターCDNのみ・上流APIは呼ばない）。同じURLは重ねない。 */
@@ -1294,6 +1300,10 @@ export class App {
         get: () => this.posterZoom,
         set: (on) => this.setPosterZoom(on),
       },
+      trailerMode: {
+        get: () => this.trailerMode,
+        set: (mode) => this.setTrailerMode(mode),
+      },
     });
     this.addSettingsContact();
   }
@@ -1801,6 +1811,14 @@ export class App {
    * 「寄る」のオン・オフ（メニュー）。オフは表示中のポスターも即座に100%で静止し、以降も動かさない。
    * 再オンは現在カードを最初から開始し、次のカードからも有効。スワイプ・初回案内とは独立。
    */
+  /** 予告編の自動再生モードを変え、保存（不可でもページ内で有効）してdocumentへ通知する。拡大設定とは独立。 */
+  private setTrailerMode(mode: TrailerMode): void {
+    if (this.trailerMode === mode) return;
+    this.trailerMode = mode;
+    writeTrailerMode(defaultPrefStorage(), mode);
+    document.dispatchEvent(new CustomEvent<{ mode: TrailerMode }>(TRAILER_MODE_EVENT, { detail: { mode } }));
+  }
+
   private setPosterZoom(on: boolean): void {
     this.posterZoom = on;
     writePosterZoom(defaultPrefStorage(), on);
