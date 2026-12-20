@@ -29,6 +29,7 @@ import { keyToDecision } from '../gestures/keyboard';
 import type { SwipeDecision } from '../gestures/swipe';
 import { bindCardGesture } from './card-gesture';
 import { h, prefersReducedMotion } from './dom';
+import { FirstSwipeHint, firstHintElement } from './first-hint';
 import { openDraw } from './draw';
 import { onFontsLoaded } from './fonts';
 import { icon } from './icons';
@@ -170,6 +171,9 @@ export class App {
   /** 件数の近くに出す追加取得の状態（通知欄とは別。再描画でも同じ要素を使う）。 */
   private readonly refillStatusEl: HTMLElement = h('p', { class: 'refill-status', 'data-fid': 'refill-status', 'aria-live': 'polite' });
 
+  /** 初回訪問時だけの短いスワイプ案内（表示専用・モード別に1回）。 */
+  private readonly firstHint: FirstSwipeHint;
+
   private readonly view: HTMLElement;
   private readonly actions: HTMLElement;
   private readonly live: HTMLElement;
@@ -186,6 +190,7 @@ export class App {
     this.mode = options.mode ?? 'demo';
     this.fetchPort = options.fetch ?? ((input, init) => fetch(input, init));
     this.localNotesEnabled = options.localNotes === true;
+    this.firstHint = new FirstSwipeHint({ mode: this.mode });
     // ヘッダー右は線画アイコンだけ（名前はaria-label、タップ領域44px）。
     this.settingsButton = h(
       'button',
@@ -1746,6 +1751,11 @@ export class App {
       isDisabled: () => this.busy || this.limitReached || !this.canExplore(),
       onDecide: (d, offset) => void this.decide(d, card, offset),
     });
+    // 初回だけ、操作できるカードが出たら案内を重ねる（再描画では同じ要素を付け直して続きから）。
+    if (!this.busy && !this.limitReached && this.canExplore() && this.firstHint.offer((this.snap?.counts.total ?? 0) > 0)) {
+      const hint = this.firstHint.element(() => firstHintElement(prefersReducedMotion()));
+      if (hint) stage.append(hint);
+    }
     wrap.append(stage);
     if ((this.snap?.counts.total ?? 0) === 0) {
       wrap.append(h('p', { id: 'card-hint', class: 'visually-hidden' }, 'カードを左右に動かすか、下のボタンで選べます。カードを選んで←→キーでも操作できます。'));

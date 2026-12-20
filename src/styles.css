@@ -719,6 +719,90 @@ select:disabled {
   background: var(--skip);
 }
 
+/* 初回訪問時だけの案内。カードの外側（ステージ）に重ねる表示専用の層で、カードのtransformには触れない。
+   再描画では同じ要素を付け直し、--hint-elapsed（負のdelay）で続きから再生する。 */
+.first-hint {
+  --hint-elapsed: 0ms;
+  position: absolute;
+  inset-inline: 12px;
+  bottom: 18%;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+  user-select: none;
+  animation: first-hint-fade 4200ms ease-out var(--hint-elapsed) both;
+}
+
+.first-hint-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: #fff;
+  color: var(--save);
+  border: 2px solid currentColor;
+  font-size: 1.5rem;
+  line-height: 1;
+  transform-origin: 50% 120%;
+  animation: first-hint-lean 1400ms ease-in-out calc(var(--hint-elapsed) + 300ms) 2 both;
+}
+
+.first-hint-arrow {
+  font-size: 1.125rem;
+}
+
+.first-hint-text {
+  max-width: 22em;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: rgb(20 20 20 / 0.82);
+  color: #fff;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  text-align: center;
+}
+
+@keyframes first-hint-lean {
+  0%,
+  100% {
+    transform: translateX(0) rotate(0deg);
+  }
+  45%,
+  60% {
+    transform: translateX(28px) rotate(10deg);
+  }
+}
+
+@keyframes first-hint-fade {
+  0% {
+    opacity: 0;
+  }
+  8%,
+  88% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* 動きを減らす設定では静止した案内だけ（傾き・フェードなし）。 */
+.first-hint.still,
+.first-hint.still .first-hint-mark {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .first-hint,
+  .first-hint .first-hint-mark {
+    animation: none;
+  }
+}
+
 /* 確定後の送り出し（WAAPIで位置を動かす）。CSS transitionはアニメーションより優先されるため止める。
    送り出し中のカードは操作を受けない（下のカードやページへのpointerを塞がない）。 */
 .swipe-stage > .ticket:not(.ticket-peek) {
