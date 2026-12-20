@@ -2809,3 +2809,28 @@ dialog.draw::backdrop {
     inset: 0;
   }
 }
+
+/* 幅いっぱいのスマホカード（.discover-fit）では、初回案内の実カードの動きを右へ5px・回転なしに抑え、画面右端からはみ出さない。
+   ハート（.first-hint-mark）の矢印に沿った動きは変えない。 */
+@media (hover: none) and (pointer: coarse) and (max-width: 600px) and (prefers-reduced-motion: no-preference) {
+  #app.discover-fit .swipe-stage:has(> .first-hint:not(.still)) > .ticket:not(.ticket-peek):not(.dragging):not(.leaving) {
+    animation: first-hint-fit-nudge 1400ms ease-in-out 300ms 2 both;
+  }
+
+  #app.discover-fit .swipe-stage:has(> .first-hint:not(.still)) > .ticket.enter:not(.ticket-peek):not(.dragging):not(.leaving) {
+    animation: ticket-enter 120ms ease-out, first-hint-fit-nudge 1400ms ease-in-out 300ms 2 both;
+  }
+}
+
+@keyframes first-hint-fit-nudge {
+  0%,
+  100% {
+    translate: 0 0;
+    rotate: 0deg;
+  }
+  45%,
+  60% {
+    translate: 5px 0;
+    rotate: 0deg;
+  }
+}

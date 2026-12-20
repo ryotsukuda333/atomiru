@@ -259,6 +259,13 @@ async function setFilter(p: Page, label: string): Promise<void> {
 }
 
 /** 横はみ出しがないことを実測する。 */
+/** 初回案内の終了（.first-hintが消える＝実カードの変形も解除）とフォント読み込みを待つ。変形中の矩形を寸法判定に使わない。 */
+async function settleFirstHint(p: Page): Promise<void> {
+  await expect(p.locator('.first-hint')).toHaveCount(0, { timeout: 15_000 });
+  await p.evaluate(() => document.fonts.ready);
+  await nextFrames(p);
+}
+
 async function expectNoHorizontalOverflow(p: Page, where: string): Promise<void> {
   const m = await p.evaluate(() => ({
     doc: document.documentElement.scrollWidth,
@@ -1070,14 +1077,17 @@ async function useFixedOrder(p: Page): Promise<void> {
   }, FIXED_RANDOM);
 }
 
-/** 折りたたみの計測（requestAnimationFrame）を待ってから「続きを表示」の有無を見る。 */
-async function skipToExpandable(p: Page, max = LAYOUT_SCAN_MAX_CARDS): Promise<void> {
+/**
+ * 折りたたみの計測（requestAnimationFrame）を待ってから「続きを表示」の有無を見る。
+ * スマホ縦向きなど操作ボタンが非表示の画面では way に 'key' を渡してキー操作で進める。
+ */
+async function skipToExpandable(p: Page, way: Way = 'button', max = LAYOUT_SCAN_MAX_CARDS): Promise<void> {
   const toggle = ticket(p).getByRole('button', { name: '続きを表示' });
   for (let n = 0; n < max; n++) {
     await idle(p);
     await nextFrames(p);
     if ((await toggle.count()) > 0) return;
-    await decide(p, 'skip');
+    await decide(p, 'skip', way);
   }
   throw new Error(`固定順の先頭${max}枚に長いあらすじのカードが無い`);
 }
@@ -1846,7 +1856,7 @@ test.describe('架空デモ: スマホ縦向きの探す画面', () => {
       expect(await page.evaluate(() => matchMedia('(hover: none) and (pointer: coarse)').matches)).toBe(true);
       await expect(appRoot(page)).toHaveClass(/discover-fit/);
       await expect(ticket(page)).toBeVisible();
-      await nextFrames(page);
+      await settleFirstHint(page);
 
       // ボタンは読み上げ・Tab用にDOMへ残し、見た目からは外す。
       await expect(skipButton(page)).toHaveCount(1);
@@ -1882,6 +1892,42 @@ test.describe('架空デモ: スマホ縦向きの探す画面', () => {
     });
   }
 
+  test('360x640: 初回案内中の実カードは右へ5px以内・回転なしで右端を超えない。ハートの矢印の動きは維持', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 640 });
+    await openApp(page);
+    await expect(appRoot(page)).toHaveClass(/discover-fit/);
+    await expect(page.locator('.first-hint')).toHaveCount(1);
+    const css = await page.evaluate(() => {
+      const card = document.querySelector('article.ticket:not(.ticket-peek)')!;
+      const mark = document.querySelector('.first-hint-mark')!;
+      return { card: getComputedStyle(card).animationName, mark: getComputedStyle(mark).animationName };
+    });
+    expect(css.card).toContain('first-hint-fit-nudge');
+    expect(css.card).not.toMatch(/first-hint-card-nudge(,|$)/);
+    expect(css.mark).toBe('first-hint-lean');
+    // 案内の間（約1.7秒×2）を標本化し、右端・回転・移動量を確かめる。
+    const samples = await page.evaluate(async () => {
+      const out: { right: number; rotate: string; tx: number }[] = [];
+      const end = performance.now() + 3_300;
+      while (performance.now() < end && document.querySelector('.first-hint')) {
+        const card = document.querySelector('article.ticket:not(.ticket-peek)')!;
+        const cs = getComputedStyle(card);
+        const tx = cs.translate === 'none' ? 0 : Number.parseFloat(cs.translate);
+        out.push({ right: card.getBoundingClientRect().right, rotate: cs.rotate, tx });
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      return out;
+    });
+    expect(samples.length).toBeGreaterThan(10);
+    expect(Math.max(...samples.map((s) => s.tx)), '右へ動く').toBeGreaterThan(0);
+    for (const s of samples) {
+      expect(s.right, 'カード右端').toBeLessThanOrEqual(360);
+      expect(s.tx).toBeLessThanOrEqual(5);
+      expect(['none', '0deg']).toContain(s.rotate);
+    }
+    await expectNoHorizontalOverflow(page, '初回案内中のスマホ360x640');
+  });
+
   test('スワイプ・キー操作・focus時のボタン表示・展開後の縦スクロール・メニューからの常時表示', async ({ page }) => {
     await useFixedOrder(page);
     await page.setViewportSize({ width: 412, height: 760 });
@@ -1900,7 +1946,9 @@ test.describe('架空デモ: スマホ縦向きの探す画面', () => {
     await decide(page, 'skip', 'key');
 
     // 展開中は従来の流れ（2:3のポスター＋全文、縦スクロール）。閉じると最大化に戻る。
-    await skipToExpandable(page);
+    // 回帰防止: 操作ボタンは非表示のままなので、長いあらすじのカードまではキー操作でスキップする。
+    await expectVisuallyHidden(actions);
+    await skipToExpandable(page, 'key');
     await ticket(page).getByRole('button', { name: '続きを表示' }).focus();
     await page.keyboard.press('Enter');
     await expect(ticket(page).locator('.ticket-body.expanded')).toHaveCount(1);

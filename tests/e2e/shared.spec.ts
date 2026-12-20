@@ -683,10 +683,14 @@ test('shared: 現在カードの題名直上右寄せにTMDB作品詳細リン�
   await page.setViewportSize({ width: 360, height: 800 });
   const origin = new URL(sharedBase).origin;
   const body = JSON.stringify(makeTestCatalog(Date.now() - 60_000));
+  const TMDB_DETAIL = /^https:\/\/www\.themoviedb\.org\/(movie|tv)\/\d+$/;
+  const tmdbStubbed: string[] = [];
+  const externalAborted: string[] = [];
   await context.route(
     () => true,
     async (route) => {
-      const url = new URL(route.request().url());
+      const req = route.request();
+      const url = new URL(req.url());
       if (url.origin === origin && url.pathname === '/api/catalog') {
         await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body });
         return;
@@ -695,7 +699,14 @@ test('shared: 現在カードの題名直上右寄せにTMDB作品詳細リン�
         await route.continue();
         return;
       }
-      await route.abort('blockedbyclient'); // 新規タブのTMDBも実通信しない
+      // 新規タブのTMDB詳細ページ（document）のみローカルの空HTMLで応答し、実通信はしない。
+      if (req.resourceType() === 'document' && TMDB_DETAIL.test(req.url())) {
+        tmdbStubbed.push(req.url());
+        await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<!doctype html><title></title>' });
+        return;
+      }
+      externalAborted.push(req.url());
+      await route.abort('blockedbyclient');
     },
   );
   await page.goto(`${origin}/`);
@@ -709,10 +720,17 @@ test('shared: 現在カードの題名直上右寄せにTMDB作品詳細リン�
   const firstTitle = (await title.textContent()) ?? '';
   await expect(link).toHaveCount(1);
   await expect(page.locator('.ticket-peek .card-tmdb-link')).toHaveCount(0);
-  await expect(link).toHaveAttribute('href', /^https:\/\/www\.themoviedb\.org\/(movie|tv)\/\d+$/);
+  await expect(link).toHaveAttribute('href', TMDB_DETAIL);
+  const href = (await link.getAttribute('href')) ?? '';
   await expect(link).toHaveAttribute('target', '_blank');
   await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
   await expect(link).toHaveAccessibleName(`TMDBで「${firstTitle}」の作品詳細を見る（新しいタブ）`);
+
+  // 初回案内（実カードのtranslate/rotate）の終了とフォント読み込みを待ってから計測する。変形中の矩形はロゴ比率判定に使わない。
+  await expect(page.locator('.first-hint')).toHaveCount(0, { timeout: 15_000 });
+  await page.evaluate(() => document.fonts.ready);
+  await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+  expect(await card.evaluate((el) => getComputedStyle(el).rotate)).toMatch(/^(none|0deg)$/);
 
   const geom = async () => {
     const [c, l, t, img] = await Promise.all([card.boundingBox(), link.boundingBox(), title.boundingBox(), link.locator('img').boundingBox()]);
@@ -744,7 +762,13 @@ test('shared: 現在カードの題名直上右寄せにTMDB作品詳細リン�
   const popup = context.waitForEvent('page');
   await link.click();
   const tab = await popup;
-  expect(tab.url()).toMatch(/themoviedb\.org\/(movie|tv)\/\d+/);
+  // 遷移完了を待ち、元リンクと完全一致（chrome-error://chromewebdata/ ではない）。
+  await tab.waitForURL((u) => u.href === href);
+  expect(tab.url()).toBe(href);
+  expect(tab.url()).not.toMatch(/^chrome-error:/);
+  // 回帰: TMDB詳細documentはスタブ応答の1件のみ、他の外部通信はTMDB詳細を含め一切通さない。
+  expect(tmdbStubbed).toEqual([href]);
+  expect(externalAborted.filter((u) => TMDB_DETAIL.test(u))).toEqual([]);
   await tab.close();
   await idle(page);
   await expect(title).toHaveText(firstTitle);
