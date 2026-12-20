@@ -48,7 +48,12 @@ const CATALOG_FIELDS = [
 const WORK_FIELDS = [
   'key', 'id', 'mediaType', 'title', 'overview', 'posterPath', 'year', 'genreIds', 'isJapaneseAnime',
 ] as const;
-const WORK_OPTIONAL_FIELDS = ['voteAverage', 'voteCount', 'soleJpService'] as const;
+const WORK_OPTIONAL_FIELDS = ['voteAverage', 'voteCount', 'soleJpService', 'youtubeTrailerId'] as const;
+
+/** YouTube動画キー（厳密にASCII英数字・`_`・`-`の11文字。URL・前後空白は不可）。 */
+export function isYoutubeTrailerId(v: unknown): v is string {
+  return typeof v === 'string' && /^[A-Za-z0-9_-]{11}$/.test(v);
+}
 
 /** 既知の配信サービス識別子か（未知値・大文字違い・非文字列は不可）。 */
 export function isSoleJpService(v: unknown): v is SoleJpService {
@@ -227,9 +232,12 @@ function validateWork(ctx: Ctx, path: string, v: unknown): Work | null {
   if (hasCount && !isVoteCount(v['voteCount'])) ctx.add(`${path}.voteCount`, `must be an integer 1..${MAX_VOTE_COUNT}`);
   const hasSole = Object.prototype.hasOwnProperty.call(v, 'soleJpService');
   if (hasSole && !isSoleJpService(v['soleJpService'])) ctx.add(`${path}.soleJpService`, `must be one of ${SOLE_JP_SERVICES.join(', ')}`);
+  const hasTrailer = Object.prototype.hasOwnProperty.call(v, 'youtubeTrailerId');
+  if (hasTrailer && !isYoutubeTrailerId(v['youtubeTrailerId'])) ctx.add(`${path}.youtubeTrailerId`, 'must be an 11-character YouTube video id');
   if (ctx.errors.length !== before || genres === null) return null;
   const rating = hasAvg && hasCount ? { voteAverage: v['voteAverage'] as number, voteCount: v['voteCount'] as number } : {};
   const sole = hasSole ? { soleJpService: v['soleJpService'] as SoleJpService } : {};
+  const trailer = hasTrailer ? { youtubeTrailerId: v['youtubeTrailerId'] as string } : {};
   return {
     key: key as WorkKey,
     id: id as number,
@@ -242,6 +250,7 @@ function validateWork(ctx: Ctx, path: string, v: unknown): Work | null {
     isJapaneseAnime: isJapaneseAnime as boolean,
     ...rating,
     ...sole,
+    ...trailer,
   };
 }
 

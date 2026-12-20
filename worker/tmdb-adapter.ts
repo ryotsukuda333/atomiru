@@ -5,6 +5,7 @@
 // - retryしない。予算・再試行・429の永続化はcoordinator側の責務。
 import { isMediaType, isWorkId } from '../src/domain/key';
 import { SOLE_JP_SERVICES, type MediaType, type SoleJpService } from '../src/domain/types';
+import { isYoutubeTrailerId } from '../src/domain/validate';
 import {
   NOOP_METER,
   type DiscoverItem,
@@ -13,6 +14,7 @@ import {
   type GenreEntry,
   type MeterPort,
   type ProviderEntry,
+  type ProvidersAndTrailer,
   type SearchSummary,
   type TitleDetails,
   type TmdbConfiguration,
@@ -63,6 +65,8 @@ export type TmdbRequest =
     }
   | { readonly kind: 'details'; readonly mediaType: MediaType; readonly id: number }
   | { readonly kind: 'watchProviders'; readonly mediaType: MediaType; readonly id: number }
+  /** Cron専用: 詳細にwatch/providersとvideosを付けた1回の照会（単社判定+公式予告）。 */
+  | { readonly kind: 'providersAndTrailer'; readonly mediaType: MediaType; readonly id: number }
   | { readonly kind: 'negativeSearch'; readonly mediaType: MediaType; readonly query: string };
 
 export type TmdbRequestKind = TmdbRequest['kind'];
@@ -74,6 +78,7 @@ export interface TmdbResponseMap {
   discover: DiscoverPage;
   details: TitleDetails;
   watchProviders: WatchProvidersJp;
+  providersAndTrailer: ProvidersAndTrailer;
   negativeSearch: SearchSummary;
 }
 
@@ -176,6 +181,13 @@ export function buildTmdbUrl(req: TmdbRequest): URL {
       assertMediaType(req.mediaType);
       assertId(req.id, 'id');
       url.pathname = `/3/${req.mediaType}/${req.id}/watch/providers`;
+      break;
+    case 'providersAndTrailer':
+      assertMediaType(req.mediaType);
+      assertId(req.id, 'id');
+      url.pathname = `/3/${req.mediaType}/${req.id}`;
+      q.set('language', 'ja-JP');
+      q.set('append_to_response', 'watch/providers,videos');
       break;
     case 'negativeSearch': {
       assertMediaType(req.mediaType);
@@ -528,7 +540,13 @@ function parseDetails(mediaType: MediaType, id: number, v: unknown): TitleDetail
 }
 
 function parseWatchProviders(mediaType: MediaType, id: number, v: unknown): WatchProvidersJp | null {
-  if (!isObj(v) || v['id'] !== id || !isObj(v['results'])) return null;
+  if (!isObj(v) || v['id'] !== id) return null;
+  return parseJpFlatrate(mediaType, id, v);
+}
+
+/** watch/providersの本体（`results`）からJP定額欄を全項目で読む。不正は部全体をnull。 */
+function parseJpFlatrate(mediaType: MediaType, id: number, v: Obj): WatchProvidersJp | null {
+  if (!isObj(v['results'])) return null;
   const jp = v['results']['JP'];
   if (jp === undefined) return { mediaType, id, jpFlatrateProviderIds: [], jpFlatrateProviders: [] };
   if (!isObj(jp)) return null;
@@ -544,6 +562,38 @@ function parseWatchProviders(mediaType: MediaType, id: number, v: unknown): Watc
     entries.push({ id: p['provider_id'], name: typeof name === 'string' ? name : null });
   }
   return { mediaType, id, jpFlatrateProviderIds: ids, jpFlatrateProviders: entries };
+}
+
+/** videos部の上限件数（越える応答は部ごと不正）。 */
+const MAX_VIDEOS = 500;
+
+/**
+ * videos部から公式YouTube予告のキーを1つ選ぶ（日本語優先、次に応答順の先頭）。
+ * 部の形が不正・サブid不一致はundefined（部ごと無効）。該当なしはnull。個々の不正項目は候補にしない。
+ */
+function pickOfficialYoutubeTrailer(id: number, v: unknown): string | null | undefined {
+  if (!isObj(v)) return undefined;
+  if (v['id'] !== undefined && v['id'] !== id) return undefined;
+  const results = v['results'];
+  if (!Array.isArray(results) || results.length > MAX_VIDEOS) return undefined;
+  let fallback: string | null = null;
+  for (const r of results as unknown[]) {
+    if (!isObj(r) || r['site'] !== 'YouTube' || r['type'] !== 'Trailer' || r['official'] !== true) continue;
+    const key = r['key'];
+    if (!isYoutubeTrailerId(key)) continue;
+    if (r['iso_639_1'] === 'ja') return key;
+    fallback ??= key;
+  }
+  return fallback;
+}
+
+function parseProvidersAndTrailer(mediaType: MediaType, id: number, v: unknown): ProvidersAndTrailer | null {
+  if (!isObj(v) || v['id'] !== id) return null;
+  const wpRaw = v['watch/providers'];
+  let watchProviders: WatchProvidersJp | null = null;
+  if (isObj(wpRaw) && (wpRaw['id'] === undefined || wpRaw['id'] === id)) watchProviders = parseJpFlatrate(mediaType, id, wpRaw);
+  const trailer = pickOfficialYoutubeTrailer(id, v['videos']);
+  return { mediaType, id, watchProviders, youtubeTrailerId: trailer ?? null };
 }
 
 function parseSearch(mediaType: MediaType, v: unknown): SearchSummary | null {
@@ -570,6 +620,8 @@ function parseResponse(req: TmdbRequest, json: unknown): unknown {
       return parseDetails(req.mediaType, req.id, json);
     case 'watchProviders':
       return parseWatchProviders(req.mediaType, req.id, json);
+    case 'providersAndTrailer':
+      return parseProvidersAndTrailer(req.mediaType, req.id, json);
     case 'negativeSearch':
       return parseSearch(req.mediaType, json);
   }

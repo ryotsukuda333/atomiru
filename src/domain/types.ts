@@ -49,6 +49,11 @@ export interface Work {
    * 独占契約や現在の配信を保証しない。旧カタログ・該当なしは省略。
    */
   readonly soleJpService?: SoleJpService;
+  /**
+   * TMDB公式のYouTube予告（site=YouTube・type=Trailer・official=true）の動画キー（11文字）。
+   * URLではない。旧カタログ・該当なしは省略。
+   */
+  readonly youtubeTrailerId?: string;
 }
 
 /** 「見放題は◯◯のみ」表示に使う配信サービス識別子（列挙のみ）。 */

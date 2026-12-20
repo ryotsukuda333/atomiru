@@ -5,9 +5,10 @@
 // 各Discoverの直前にtransactionで予約する（返却なし・自動再試行なし）。
 // 直列化・同一version要求の合流はこのクラスのインスタンス（=単一DO）内で行う。
 // 毎時Cronだけは通常枠の内で1日SOLE_LOOKUP_DAILY_LIMIT回まで、Discoverを2回にして新規先頭1作品の
-// 作品別watchProvidersを同じ予約で照会し「見放題は◯◯のみ」（soleJpService）を付ける（DayRecord.soleで集計）。
+// 詳細+watch/providers+videosを同じ予約の1回で照会し「見放題は◯◯のみ」（soleJpService）と
+// 公式YouTube予告（youtubeTrailerId）を独立に付ける（DayRecord.soleで集計）。
 import { toJstDate } from '../src/domain/time';
-import type { Catalog, Filter, SoleJpService, Work } from '../src/domain/types';
+import type { Catalog, Filter, Work } from '../src/domain/types';
 import { MAX_CATALOG_BYTES, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
 import {
   DAILY_LIMIT,
@@ -36,6 +37,7 @@ import {
   MAX_DISCOVER_PER_REFILL,
   type RefillCursors,
   type RefillDiscoverOutcome,
+  type SoleLookup,
 } from './refill';
 import { candidateKeys, checkKvMetadata } from './read-catalog';
 import { soleJpServiceFromWatchProviders, type TmdbAdapter } from './tmdb-adapter';
@@ -433,19 +435,23 @@ export class CloudRefill {
         const day = tx.get(KEYS.day(toJstDate(this.deps.now()))) as DayRecord | undefined;
         return day === undefined || soleUsed(day) < SOLE_LOOKUP_DAILY_LIMIT;
       });
-    const lookupSole = async (w: Pick<Work, 'mediaType' | 'id'>, providerIds: readonly number[]): Promise<SoleJpService | null> => {
+    // 1回の複合照会（詳細+watch/providers+videos）で単社判定と公式予告を独立に得る。
+    const lookupSole = async (w: Pick<Work, 'mediaType' | 'id'>, providerIds: readonly number[]): Promise<SoleLookup | null> => {
       await pace();
       if (reserveSend(true) !== null) return null;
       let out;
       try {
         adapter ??= this.deps.createAdapter();
-        out = await adapter.execute({ kind: 'watchProviders', mediaType: w.mediaType, id: w.id });
+        out = await adapter.execute({ kind: 'providersAndTrailer', mediaType: w.mediaType, id: w.id });
       } catch {
         return null;
       }
       if (out.ok) {
-        if (out.value.id !== w.id || out.value.mediaType !== w.mediaType) return null;
-        return soleJpServiceFromWatchProviders(out.value, providerIds);
+        const v = out.value;
+        if (v.id !== w.id || v.mediaType !== w.mediaType) return null;
+        const wp = v.watchProviders;
+        const sole = wp !== null && wp.id === w.id && wp.mediaType === w.mediaType ? soleJpServiceFromWatchProviders(wp, providerIds) : null;
+        return { soleJpService: sole, youtubeTrailerId: v.youtubeTrailerId };
       }
       if (out.error.kind === 'rate_limited') backoff(out.error.retryAt);
       return null;

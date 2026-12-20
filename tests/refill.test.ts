@@ -233,6 +233,28 @@ describe('refillCatalog: 任意の単社照会（Cron振替）', () => {
     expect(called).toBe(0);
   });
 
+  it('複合結果は単社と予告を独立に付与し、不正な欄だけ落とす', async () => {
+    const base = baseCatalog();
+    const cases = [
+      [{ soleJpService: 'hulu', youtubeTrailerId: 'dQw4w9WgXcQ' }, { soleJpService: 'hulu', youtubeTrailerId: 'dQw4w9WgXcQ' }],
+      [{ soleJpService: null, youtubeTrailerId: 'dQw4w9WgXcQ' }, { youtubeTrailerId: 'dQw4w9WgXcQ' }],
+      [{ soleJpService: 'disney', youtubeTrailerId: 'dQw4w9WgXcQ' }, { youtubeTrailerId: 'dQw4w9WgXcQ' }],
+      [{ soleJpService: 'netflix', youtubeTrailerId: null }, { soleJpService: 'netflix' }],
+      [{ soleJpService: 'netflix', youtubeTrailerId: 'https://youtu.be/x' }, { soleJpService: 'netflix' }],
+    ] as const;
+    for (const [found, want] of cases) {
+      const r = await run(mockDiscover().discover, { base, maxDiscover: 2, lookupSole: async () => found as never });
+      expect(r.kind).toBe('catalog');
+      if (r.kind !== 'catalog') continue;
+      const w = r.catalog.items[base.items.length]!;
+      expect({ soleJpService: w.soleJpService, youtubeTrailerId: w.youtubeTrailerId }).toEqual({ soleJpService: undefined, youtubeTrailerId: undefined, ...want });
+      expect(r.catalog.items.filter((x) => x.youtubeTrailerId !== undefined).length).toBeLessThanOrEqual(1);
+      expect(parseCatalogJson(r.body).ok).toBe(true);
+    }
+    const none = await run(mockDiscover().discover, { base, maxDiscover: 2, lookupSole: async () => ({ soleJpService: null, youtubeTrailerId: null }) });
+    expect(none.kind === 'catalog' && none.catalog.items.some((w) => w.youtubeTrailerId !== undefined || w.soleJpService !== undefined)).toBe(false);
+  });
+
   it('付与で1MiBを越えるなら付けずに通常補充（1MiB維持）', async () => {
     const filler = (id: number): Work => ({ ...work(id), overview: 'あ'.repeat(4000) });
     const fb = new TextEncoder().encode(JSON.stringify(filler(1))).length + 1;

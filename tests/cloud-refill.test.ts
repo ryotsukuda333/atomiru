@@ -44,9 +44,15 @@ const SEED: RefillSeed = {
 };
 
 type WpEntries = readonly { readonly id: number; readonly name: string | null }[];
-/** 作品別watchProvidersの擬似応答（既定はNetflixだけ）。 */
-function wpOk(req: Extract<TmdbRequest, { kind: 'watchProviders' }>, entries: WpEntries = [{ id: 8, name: 'Netflix' }]) {
-  return { ok: true, value: { mediaType: req.mediaType, id: req.id, jpFlatrateProviderIds: entries.map((e) => e.id), jpFlatrateProviders: entries } };
+/** 複合照会（watch/providers+videos）の擬似応答（既定はNetflixだけ・予告なし）。 */
+function wpOk(
+  req: Extract<TmdbRequest, { kind: 'providersAndTrailer' }>,
+  entries: WpEntries | null = [{ id: 8, name: 'Netflix' }],
+  youtubeTrailerId: string | null = null,
+) {
+  const watchProviders =
+    entries === null ? null : { mediaType: req.mediaType, id: req.id, jpFlatrateProviderIds: entries.map((e) => e.id), jpFlatrateProviders: entries };
+  return { ok: true, value: { mediaType: req.mediaType, id: req.id, watchProviders, youtubeTrailerId } };
 }
 
 function setup(
@@ -56,7 +62,7 @@ function setup(
     fail?: (n: number) => unknown;
     kvBody?: string | null;
     probe?: KvProbe | 'throw';
-    wp?: (req: Extract<TmdbRequest, { kind: 'watchProviders' }>) => unknown;
+    wp?: (req: Extract<TmdbRequest, { kind: 'providersAndTrailer' }>) => unknown;
   } = {},
 ) {
   const store = createMemoryStore();
@@ -69,7 +75,7 @@ function setup(
       clock += 1500;
       const f = opts.fail?.(calls.length);
       if (f) return f;
-      if (req.kind === 'watchProviders') return opts.wp ? opts.wp(req) : wpOk(req);
+      if (req.kind === 'providersAndTrailer') return opts.wp ? opts.wp(req) : wpOk(req);
       if (req.kind !== 'discover') throw new Error('unexpected');
       const page: DiscoverPage = {
         mediaType: req.mediaType, page: req.page, totalPages: 50, totalResults: 100, beyondLastPage: false,
@@ -348,7 +354,7 @@ describe('CloudRefill Cron（scheduled）', () => {
     expect(out.reply.status).toBe(200);
     expect(JSON.parse(out.reply.body!).version).toBe(`${BASE}.r1`);
     // 振替枠が残る間はDiscover2回+作品別watchProviders1回（合計は従来どおり3回）。
-    expect(s.calls.map((c) => c.kind)).toEqual(['discover', 'discover', 'watchProviders']);
+    expect(s.calls.map((c) => c.kind)).toEqual(['discover', 'discover', 'providersAndTrailer']);
     expect(day(s)).toMatchObject({ normal: 3, total: 3, sole: 1 });
     expect(s.puts).toHaveLength(1);
   });
@@ -522,9 +528,9 @@ describe('CloudRefill Cron: 作品別watchProvidersへの振替（単社判定�
   it('成功: 新規の先頭1作品だけにsoleJpServiceを付け、既存作品は判定し直さない', async () => {
     const s = setup({ now: JST('13:35') });
     const cat = bodyOf(await s.r.scheduled());
-    expect(kinds(s)).toEqual(['discover', 'discover', 'watchProviders']);
+    expect(kinds(s)).toEqual(['discover', 'discover', 'providersAndTrailer']);
     const first = cat.items[2]!;
-    const wp = s.calls[2] as Extract<TmdbRequest, { kind: 'watchProviders' }>;
+    const wp = s.calls[2] as Extract<TmdbRequest, { kind: 'providersAndTrailer' }>;
     expect([wp.mediaType, wp.id]).toEqual([first.mediaType, first.id]);
     expect(first.soleJpService).toBe('netflix');
     expect(cat.items.filter((w) => w.soleJpService !== undefined)).toHaveLength(1);
@@ -533,7 +539,7 @@ describe('CloudRefill Cron: 作品別watchProvidersへの振替（単社判定�
     expect(JSON.parse(s.puts[0]!.value).items[2].soleJpService).toBe('netflix');
     // 次のCronでも前回の作品は照会しない（新規の先頭だけ）。
     const next = bodyOf(await s.r.scheduled());
-    const wp2 = s.calls[5] as Extract<TmdbRequest, { kind: 'watchProviders' }>;
+    const wp2 = s.calls[5] as Extract<TmdbRequest, { kind: 'providersAndTrailer' }>;
     expect(wp2.id).toBe(next.items[cat.items.length]!.id);
     expect(next.items.slice(0, cat.items.length)).toEqual(cat.items);
   });
@@ -541,7 +547,7 @@ describe('CloudRefill Cron: 作品別watchProvidersへの振替（単社判定�
   it('JST22時以降（取り置き0）のCronも識別して振替える', async () => {
     const s = setup({ now: JST('22:35') });
     bodyOf(await s.r.scheduled());
-    expect(kinds(s)).toEqual(['discover', 'discover', 'watchProviders']);
+    expect(kinds(s)).toEqual(['discover', 'discover', 'providersAndTrailer']);
   });
 
   it('手動・ジャンル指定（閲覧）は照会ゼロでDiscover3回', async () => {
@@ -573,11 +579,54 @@ describe('CloudRefill Cron: 作品別watchProvidersへの振替（単社判定�
     }
   });
 
+  it('複合照会1回で単社と公式予告を独立に付与（片方なし・不正でも他方は保持）', async () => {
+    const both = setup({ now: JST('13:35'), wp: (req) => wpOk(req, [{ id: 8, name: 'Netflix' }], 'dQw4w9WgXcQ') });
+    const c1 = bodyOf(await both.r.scheduled());
+    expect(c1.items[2]).toMatchObject({ soleJpService: 'netflix', youtubeTrailerId: 'dQw4w9WgXcQ' });
+    expect(c1.items.filter((w) => w.youtubeTrailerId !== undefined)).toHaveLength(1);
+    expect(kinds(both)).toEqual(['discover', 'discover', 'providersAndTrailer']);
+    expect(day(both)).toMatchObject({ normal: 3, total: 3, sole: 1 });
+
+    // watch/providers部が欠落・不正（null）や複数社でも予告は付ける。
+    for (const entries of [null, [{ id: 8, name: 'Netflix' }, { id: 9, name: 'Amazon Prime Video' }]] as const) {
+      const s = setup({ now: JST('13:35'), wp: (req) => wpOk(req, entries, 'abc_DEF-123') });
+      const it2 = bodyOf(await s.r.scheduled()).items[2]!;
+      expect(it2.youtubeTrailerId).toBe('abc_DEF-123');
+      expect(it2.soleJpService).toBeUndefined();
+    }
+    // 予告なし・不正キーでも単社は付ける（不正キーは付けない）。
+    for (const key of [null, 'https://youtu.be/dQw4w9WgXcQ', 'short', 'dQw4w9WgXc!']) {
+      const s = setup({ now: JST('13:35'), wp: (req) => wpOk(req, [{ id: 8, name: 'Netflix' }], key) });
+      const it3 = bodyOf(await s.r.scheduled()).items[2]!;
+      expect(it3.soleJpService).toBe('netflix');
+      expect(Object.prototype.hasOwnProperty.call(it3, 'youtubeTrailerId')).toBe(false);
+    }
+    // サブのwatchProvidersが別作品を指すなら単社は付けない。
+    const mism = setup({
+      now: JST('13:35'),
+      wp: (req) => {
+        const r = wpOk(req, [{ id: 8, name: 'Netflix' }], 'dQw4w9WgXcQ');
+        return { ok: true, value: { ...r.value, watchProviders: { ...r.value.watchProviders!, id: req.id + 1 } } };
+      },
+    });
+    const it4 = bodyOf(await mism.r.scheduled()).items[2]!;
+    expect(it4.soleJpService).toBeUndefined();
+    expect(it4.youtubeTrailerId).toBe('dQw4w9WgXcQ');
+  });
+
+  it('手動・ジャンル指定では予告も取得しない（スワイプ由来の追加ゼロ）', async () => {
+    const s = setup({ now: JST('13:35'), wp: (req) => wpOk(req, [{ id: 8, name: 'Netflix' }], 'dQw4w9WgXcQ') });
+    const r = await s.r.handle(BASE, 'all');
+    expect(r.status).toBe(200);
+    expect(JSON.parse(r.body!).items.some((w: Work) => w.youtubeTrailerId !== undefined)).toBe(false);
+    expect(kinds(s)).toEqual(Array(3).fill('discover'));
+  });
+
   it('日次上限3: 3回消化後のCronはDiscover3回に戻り、照会しない（旧記録はsole省略=0）', async () => {
     const s = setup({ now: JST('09:35') });
     for (let i = 0; i < 3; i++) bodyOf(await s.r.scheduled());
     expect(day(s)).toMatchObject({ normal: 9, sole: 3 });
-    expect(kinds(s).filter((k) => k === 'watchProviders')).toHaveLength(3);
+    expect(kinds(s).filter((k) => k === 'providersAndTrailer')).toHaveLength(3);
     const before = s.calls.length;
     bodyOf(await s.r.scheduled());
     expect(s.calls.slice(before).map((c) => c.kind)).toEqual(['discover', 'discover', 'discover']);
@@ -586,7 +635,7 @@ describe('CloudRefill Cron: 作品別watchProvidersへの振替（単社判定�
     s.setClock(Date.parse('2026-12-18T09:35:00+09:00'));
     const n = s.calls.length;
     bodyOf(await s.r.scheduled());
-    expect(s.calls.slice(n).map((c) => c.kind)).toEqual(['discover', 'discover', 'watchProviders']);
+    expect(s.calls.slice(n).map((c) => c.kind)).toEqual(['discover', 'discover', 'providersAndTrailer']);
     expect(s.store.dump()[KEYS.day('2026-12-18')]).toMatchObject({ normal: 3, sole: 1 });
   });
 
@@ -609,7 +658,7 @@ describe('CloudRefill Cron: 作品別watchProvidersへの振替（単社判定�
       const s = setup({ now: JST('13:35'), wp });
       const cat = bodyOf(await s.r.scheduled());
       expect(cat.items).toHaveLength(6);
-      expect(kinds(s)).toEqual(['discover', 'discover', 'watchProviders']);
+      expect(kinds(s)).toEqual(['discover', 'discover', 'providersAndTrailer']);
       expect(day(s)).toMatchObject({ normal: 3, sole: 1 });
     }
   });
@@ -642,7 +691,7 @@ describe('CloudRefill Cron: 作品別watchProvidersへの振替（単社判定�
     expect(cron).not.toBe(manual);
     expect(JSON.parse(cron.body!).items[2].soleJpService).toBe('netflix');
     expect(manual.status).toBe(200); // behind → 最新版（上流なし）
-    expect(kinds(s)).toEqual(['discover', 'discover', 'watchProviders']);
+    expect(kinds(s)).toEqual(['discover', 'discover', 'providersAndTrailer']);
   });
 });
 

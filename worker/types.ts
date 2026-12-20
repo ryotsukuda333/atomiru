@@ -154,6 +154,19 @@ export interface WatchProvidersJp {
   readonly jpFlatrateProviders: readonly { readonly id: number; readonly name: string | null }[];
 }
 
+/**
+ * Cron専用の複合照会（詳細+append_to_response=watch/providers,videos）の結果。
+ * トップidは照合済み。2部は独立に検証し、片方が欠落・不正ならその部だけnull。
+ */
+export interface ProvidersAndTrailer {
+  readonly mediaType: MediaType;
+  readonly id: number;
+  /** watch/providers部（JP定額欄）。欠落・不正・サブid不一致はnull。 */
+  readonly watchProviders: WatchProvidersJp | null;
+  /** 公式YouTube予告の動画キー（日本語優先）。該当なし・videos部不正はnull。 */
+  readonly youtubeTrailerId: string | null;
+}
+
 export interface SearchSummary {
   readonly mediaType: MediaType;
   readonly totalResults: number;

@@ -4,7 +4,7 @@
 import { buildCatalog, SLOT_MEDIA_TYPE, type SlotName } from './catalog-builder';
 import type { Catalog, Filter, SoleJpService, Work, WorkKey } from '../src/domain/types';
 import { FILTERS } from '../src/domain/types';
-import { MAX_CATALOG_BYTES, MAX_ITEMS, isSoleJpService, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
+import { MAX_CATALOG_BYTES, MAX_ITEMS, isSoleJpService, isYoutubeTrailerId, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
 import type { DiscoverPage } from './types';
 import type { MediaType } from '../src/domain/types';
 
@@ -188,8 +188,15 @@ export interface RefillInput {
   /**
    * 任意。Discoverが全て成功し新規追加があったとき、新規の先頭1作品だけに1回呼ぶ（予約は呼出し側）。
    * 単社ならそのキー、それ以外（省略・失敗・予約不可）はnull。例外もnull扱い。既存作品には呼ばない。
+   * 複合照会では単社判定と公式予告を独立に返せる（片方null・不正でも他方は付与）。
    */
-  readonly lookupSole?: (work: Work, providerIds: readonly number[]) => Promise<SoleJpService | null>;
+  readonly lookupSole?: (work: Work, providerIds: readonly number[]) => Promise<SoleJpService | SoleLookup | null>;
+}
+
+/** 複合照会の結果（各欄は独立。null/省略=付けない）。 */
+export interface SoleLookup {
+  readonly soleJpService?: SoleJpService | null;
+  readonly youtubeTrailerId?: string | null;
 }
 
 export type RefillResult =
@@ -340,15 +347,23 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
   // 4) 任意: 新規の先頭1作品だけ単社判定（失敗・省略でも通常補充はそのまま返す）。
   if (input.lookupSole === undefined || failure !== null) return plain;
   const first = items[base.items.length] as Work;
-  let sole: SoleJpService | null = null;
+  let found: unknown = null;
   try {
-    sole = await input.lookupSole(first, first.mediaType === 'movie' ? movieProviders : tvProviders);
+    found = await input.lookupSole(first, first.mediaType === 'movie' ? movieProviders : tvProviders);
   } catch {
-    sole = null;
+    found = null;
   }
-  if (sole === null || !isSoleJpService(sole)) return plain;
+  const extras: { soleJpService?: SoleJpService; youtubeTrailerId?: string } = {};
+  if (typeof found === 'string') {
+    if (isSoleJpService(found)) extras.soleJpService = found;
+  } else if (found !== null && typeof found === 'object') {
+    const f = found as Record<string, unknown>;
+    if (isSoleJpService(f['soleJpService'])) extras.soleJpService = f['soleJpService'];
+    if (isYoutubeTrailerId(f['youtubeTrailerId'])) extras.youtubeTrailerId = f['youtubeTrailerId'];
+  }
+  if (extras.soleJpService === undefined && extras.youtubeTrailerId === undefined) return plain;
   const tagged: Work[] = [...items];
-  tagged[base.items.length] = { ...first, soleJpService: sole };
+  tagged[base.items.length] = { ...first, ...extras };
   const body2 = JSON.stringify({ ...catalog, items: tagged } satisfies Catalog);
   const check2 = parseCatalogJson(body2);
   if (!check2.ok || utf8ByteLength(body2) > MAX_CATALOG_BYTES) return plain;
