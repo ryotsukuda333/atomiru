@@ -185,7 +185,7 @@ test('shared: 残り21→20で POST /api/refill を1回だけ送り、互換.r1�
   await expect(ticket(page)).toBeVisible();
   await idle(page);
   const countLead = page.locator('section.discover p.discover-count');
-  await expect(countLead).toHaveText('計21作品 · 残り21件（今回読み込んだ候補の一部。Netflix全体の作品数ではありません）');
+  await expect(countLead).toHaveText('計21作品 · 残り21件（今回読み込んだ候補の一部。各配信サービス全体の作品数ではありません）');
   // 残り21（閾値20より多い）では送らない。
   await page.waitForTimeout(500);
   expect(refills, '残り21での追加取得').toHaveLength(0);
@@ -199,7 +199,7 @@ test('shared: 残り21→20で POST /api/refill を1回だけ送り、互換.r1�
   // 残り20で1回だけ。版・種類のheader付きPOST。
   await expect.poll(() => refills.length).toBe(1);
   expect(refills[0]).toEqual({ method: 'POST', version: baseVersion, filter: 'all' });
-  await expect(countLead).toHaveText('計65作品 · 残り64件（今回読み込んだ候補の一部。Netflix全体の作品数ではありません）');
+  await expect(countLead).toHaveText('計65作品 · 残り64件（今回読み込んだ候補の一部。各配信サービス全体の作品数ではありません）');
   await idle(page);
   // 追加成功は件数の更新だけで伝え、メッセージも表示領域も出さない。
   const refillStatus = page.locator('section.discover .refill-status');
@@ -217,7 +217,7 @@ test('shared: 残り21→20で POST /api/refill を1回だけ送り、互換.r1�
   await idle(page);
   await expect(statusLine(page)).toHaveText('前の作品に戻りました');
   await expect(ticket(page).getByRole('heading', { level: 3 })).toHaveText(firstTitle);
-  await expect(countLead).toHaveText('計65作品 · 残り65件（今回読み込んだ候補の一部。Netflix全体の作品数ではありません）');
+  await expect(countLead).toHaveText('計65作品 · 残り65件（今回読み込んだ候補の一部。各配信サービス全体の作品数ではありません）');
   expect(refills).toHaveLength(1);
   expect(external).toEqual([]);
 });
@@ -499,7 +499,7 @@ test('shared: ヘッダーはアトミル＋お知らせ＋メニューの1行�
   await expect(privacy).not.toContainText(/ドラフト|草案|プレビュー版/);
   await expect(privacy.locator('.draft-badge')).toHaveCount(0);
   await expect(privacy.locator('[data-fid="contact"]')).toHaveAttribute('href', 'https://x.com/tsukuda_ryo');
-  for (const t of ['IndexedDB', 'バックアップ', 'ログイン', '広告', '同一オリジン', '版', '種類', 'IPアドレス', 'image.tmdb.org', 'Netflix', 'お知らせで告知']) {
+  for (const t of ['IndexedDB', 'バックアップ', 'ログイン', '広告', '同一オリジン', '版', '種類', 'IPアドレス', 'image.tmdb.org', '各配信サービス', 'お知らせで告知']) {
     await expect(privacy).toContainText(t);
   }
   await expectDialogScrollable(privacy, 'プライバシーポリシー');
@@ -576,7 +576,7 @@ test('shared: ヘッダーはアトミル＋お知らせ＋メニューの1行�
   await expect(terms).not.toContainText(/ドラフト|草案|プレビュー版/);
   await expect(terms.locator('.draft-badge')).toHaveCount(0);
   await expect(terms.locator('[data-fid="contact"]')).toHaveAttribute('target', '_blank');
-  for (const t of ['非公式', '非商用', '日本のNetflix', '候補', 'Netflixで確認', '保証しません', '自動化された手段', '転載', 'お知らせで告知', '© 2026 アトミル']) {
+  for (const t of ['非公式', '非商用', 'Netflix・Prime Video・U-NEXT・Hulu・ABEMA', '候補', '各配信サービスで確認', '独占配信', '配信を保証するものではありません', '保証しません', '自動化された手段', '転載', 'お知らせで告知', '© 2026 アトミル']) {
     await expect(terms).toContainText(t);
   }
   await expectDialogScrollable(terms, '利用規約');

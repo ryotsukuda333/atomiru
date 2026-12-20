@@ -313,7 +313,7 @@ test.describe('架空デモ: 判断と棚', () => {
     // 架空デモは件数を固定値にしない。読み込んだ一覧の件数で、未判断なら残り＝総数。
     expect(loadedTotal).toBeGreaterThan(0);
     expect(first.remaining).toBe(loadedTotal);
-    await expect(discoverCount(page)).toHaveAttribute('title', /Netflixの全作品数ではありません/);
+    await expect(discoverCount(page)).toHaveAttribute('title', /各配信サービスの全作品数ではありません/);
     const expectCounts = async (saved: number, skipped: number, filter: string): Promise<void> => {
       const c = await discoverCounts(page);
       expect(c.total, '今回の一覧の総数は判断・戻る・絞り込みで変わらない').toBe(loadedTotal);

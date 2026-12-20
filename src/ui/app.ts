@@ -683,13 +683,13 @@ export class App {
       {
         class: 'lead discover-count',
         'data-fid': 'discover-count',
-        title: `今回読み込んだ候補一覧の作品数です（Netflixの全作品数ではありません）。残りは選択中の種類${scope}で未判断の作品数で、表示中の1枚を含みます。`,
+        title: `今回読み込んだ候補一覧の作品数です（各配信サービスの全作品数ではありません）。残りは選択中の種類${scope}で未判断の作品数で、表示中の1枚を含みます。`,
       },
       `計${fmt(total)}作品 · 残り${fmt(remaining)}件`,
       h(
         'span',
         { class: 'visually-hidden' },
-        `${scope ? `（絞り込み${scope}）` : ''}（今回読み込んだ候補の一部。Netflix全体の作品数ではありません）`,
+        `${scope ? `（絞り込み${scope}）` : ''}（今回読み込んだ候補の一部。各配信サービス全体の作品数ではありません）`,
       ),
     );
   }

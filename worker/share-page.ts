@@ -152,7 +152,7 @@ export function renderSharePage(origin: string, target: SharePageTarget, work: S
   const fallbackImage = `${origin}${SHARE_IMAGE_PATH}`;
   const title = work ? `『${work.title}』｜アトミル` : SITE_TITLE;
   const description = work
-    ? `『${work.title}』（${kindLabel(work)}）をアトミルで見つけました。日本のNetflixで観られるかもしれない作品をスワイプで探せる非公式サービスです。`
+    ? `『${work.title}』（${kindLabel(work)}）をアトミルで見つけました。日本のNetflix・Prime Video・U-NEXT・Hulu・ABEMAのいずれかで観られるかもしれない作品をスワイプで探せる非公式サービスです。`
     : SITE_DESCRIPTION;
   const poster = work?.posterUrl ?? null;
   const image = poster ?? fallbackImage;
@@ -215,7 +215,7 @@ export function renderSharePage(origin: string, target: SharePageTarget, work: S
     '<footer>',
     `<p>作品情報・画像の提供: <a href="${e(TMDB_SITE)}" rel="noopener noreferrer">TMDB</a></p>`,
     `<p lang="en">${e(TMDB_NOTICE)}</p>`,
-    '<p>アトミルは非公式サービスです。Netflix、TMDBとは関係がなく、各社の承認を受けたものではありません。</p>',
+    '<p>アトミルは非公式サービスです。Netflix・Prime Video・U-NEXT・Hulu・ABEMAの各配信サービスやTMDBとは関係がなく、各社の承認を受けたものではありません。配信を保証するものではありません。</p>',
     '</footer>',
     '</main>',
     '</body>',

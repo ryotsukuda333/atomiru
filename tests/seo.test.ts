@@ -25,10 +25,12 @@ describe('index.html のtitle・description・OGP・X', () => {
   const title = indexHtml.match(/<title>([^<]*)<\/title>/)![1]!;
   const description = meta(indexHtml, 'name', 'description');
 
-  it('titleにアトミル・Netflix・映画/ドラマ/アニメ・スワイプが入る', () => {
-    expect(title).toBe('アトミル｜Netflixの映画・ドラマ・アニメをスワイプで探す');
-    for (const w of ['アトミル', 'Netflix', '映画', 'ドラマ', 'アニメ', 'スワイプ']) expect(title).toContain(w);
-    expect(description).toMatch(/アトミル.*Netflix.*映画・ドラマ・アニメ.*スワイプ/);
+  it('titleにアトミル・映画/ドラマ/アニメ・スワイプが入り、Netflix限定と読めない', () => {
+    expect(title).toBe('アトミル｜動画配信の映画・ドラマ・アニメをスワイプで探す');
+    for (const w of ['アトミル', '映画', 'ドラマ', 'アニメ', 'スワイプ']) expect(title).toContain(w);
+    expect(title).not.toContain('Netflix');
+    expect(description).toMatch(/アトミル.*Netflix・Prime Video・U-NEXT・Hulu・ABEMAのいずれか.*映画・ドラマ・アニメ.*スワイプ/);
+    expect(description).toContain('端末内');
     expect(description).toContain('非公式');
     expect(description.length).toBeLessThanOrEqual(120);
   });

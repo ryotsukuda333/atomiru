@@ -236,11 +236,11 @@ describe('評価: 利用規約の星の基準と実判定（取得値→normaliz
     expect(stars(8, null)).toBeNull();
     expect(stars(Number.NaN, 100)).toBeNull();
   });
-  it('利用規約に目立つ小見出しと4段階の説明、Netflixの評価ではない旨を載せる', () => {
+  it('利用規約に目立つ小見出しと4段階の説明、各配信サービスの評価ではない旨を載せる', () => {
     expect(infoSource).toContain("h('h3', { class: 'rating-criteria-title' }, '3. 星の評価基準')");
     for (const s of [
       'アトミル独自の目安',
-      'Netflixの評価ではありません',
+      '各配信サービスの評価ではありません',
       '10点満点。小数第2位を四捨五入して小数1桁',
       '★★★ 金: 投票数30票以上で、平均点8.5以上',
       '★★ 銀: 投票数30票以上で、平均点7.5以上8.5未満',

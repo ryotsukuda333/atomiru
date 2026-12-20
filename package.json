@@ -2,7 +2,7 @@
   "name": "miru-swipe",
   "version": "0.0.0",
   "private": true,
-  "description": "アトミル：日本のNetflixで観られるかもしれない作品をスワイプで探す非公式・非商用のWebアプリ",
+  "description": "アトミル：日本のNetflix・Prime Video・U-NEXT・Hulu・ABEMAのいずれかで観られるかもしれない作品をスワイプで探す非公式・非商用のWebアプリ",
   "license": "MIT",
   "type": "module",
   "engines": {

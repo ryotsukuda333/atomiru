@@ -246,7 +246,7 @@ export function openSettings(ctx: SettingsContext): void {
   const dataBtn = h('button', { type: 'button', class: 'btn settings-link', 'data-dlock': true, 'data-menu-item': 'data' }, 'データ管理');
   const menuScreen = h('section', { class: 'menu-screen', 'data-screen': 'menu', 'aria-labelledby': 'about-title' },
     h('h3', { id: 'about-title' }, 'このアプリについて'),
-    h('p', {}, '非公式・非商用のアプリです。Netflix・TMDB・JustWatchとは関係がなく、Netflixのマイリストとも連携しません。'),
+    h('p', {}, '非公式・非商用のアプリです。Netflix・Prime Video・U-NEXT・Hulu・ABEMAの各配信サービスやTMDB・JustWatchとは関係がなく、各サービスのアカウントやマイリストとも連携しません。'),
     ctx.isDemo ? h('p', { class: 'warn' }, '現在は架空デモデータだけを表示しています。作品名・あらすじ・画像は実在の作品や配信情報ではありません。') : null,
     h('ul', { class: 'settings-links' },
       h('li', {}, dataBtn),

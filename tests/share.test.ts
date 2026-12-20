@@ -173,7 +173,7 @@ describe('Xでシェアのintent URL', () => {
 
 describe('index.html のhead', () => {
   it('日本語title・description・OGP・twitter:cardを静的に持ち、未設定時は相対画像でcanonical等なし', () => {
-    expect(indexHtml).toContain('<title>アトミル｜Netflixの映画・ドラマ・アニメをスワイプで探す</title>');
+    expect(indexHtml).toContain('<title>アトミル｜動画配信の映画・ドラマ・アニメをスワイプで探す</title>');
     for (const needle of [
       '<meta name="description"',
       '<meta property="og:title"',
