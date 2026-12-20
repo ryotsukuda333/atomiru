@@ -2,20 +2,21 @@
 //   200=新しい累積版（またはbehind要求への最新版）、204=追加なし、409=version不一致、
 //   429=日次上限/上流429（Retry-After）、503=準備中・無効・上流失敗。
 // 予算は既存coordinatorの KEYS.day(今日JST).normal/total・KEYS.notBefore・KEYS.lastSendAt を共有し、
-// 各Discoverの直前にtransactionで予約する（返却なし・自動再試行なし）。
+// 各Discoverの直前にtransactionで予約する（返却なし・自動再試行なし）。通常枠は全ユーザー共通で
+// NORMAL_DAILY_LIMIT（90/JST日）。カタログの期限当日は初回ジョブ用に未使用NORMAL_JOB_LIMIT（18）だけ残す。
 // 直列化・同一version要求の合流はこのクラスのインスタンス（=単一DO）内で行う。
-// 毎時Cronだけは通常枠の内で1日SOLE_LOOKUP_DAILY_LIMIT回まで、Discoverを2回にして新規先頭1作品の
-// 詳細+watch/providers+videosを同じ予約の1回で照会し「見放題は◯◯のみ」（soleJpService）と
-// 公式YouTube予告（youtubeTrailerId）を独立に付ける（DayRecord.soleで集計）。
+// 毎時CronはDiscover最大3回だけ。旧Cronの新規先頭1作品の複合照会（単社+予告）は廃止し、
+// 照会ロジック（createSoleLookup）とDayRecord.soleの互換は次の別処理のために保持する。
 import { toJstDate } from '../src/domain/time';
 import type { Catalog, Filter, Work } from '../src/domain/types';
-import { MAX_CATALOG_BYTES, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
+import { MAX_CATALOG_BYTES, MAX_ITEMS, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
 import {
   DAILY_LIMIT,
   KEYS,
   MAX_CURSOR_PAGE,
   MIN_KV_EXPIRATION_REMAINING_MS,
   MIN_SEND_INTERVAL_MS,
+  NORMAL_DAILY_LIMIT,
   NORMAL_JOB_LIMIT,
   SLOT_ORDER,
   SOLE_LOOKUP_DAILY_LIMIT,
@@ -34,7 +35,6 @@ import {
   isValidCursors,
   parseRefillVersion,
   refillCatalog,
-  MAX_DISCOVER_PER_REFILL,
   type RefillCursors,
   type RefillDiscoverOutcome,
   type SoleLookup,
@@ -154,24 +154,34 @@ function untilNextJstMidnight(now: number): number {
   return Date.parse(`${toJstDate(now)}T00:00:00+09:00`) + DAY_MS - now;
 }
 
-/** 版が今日（JST）中に期限切れになるか。そうなら次の初回取得（最大18回）のため今日の枠を使わない。 */
+/** 版が今日（JST）中に期限切れになるか。そうなら次の初回取得（最大18回）の分を今日の枠に残す。 */
 export function expiresBeforeNextJstMidnight(expiresAtMs: number, now: number): boolean {
   return expiresAtMs < now + untilNextJstMidnight(now);
 }
 
-/** 期限当日の追加を断る429。期限が来て新しい版が出るまで待たせる。 */
+/** 期限当日に初回ジョブ用として残す未使用の通常枠。 */
+export const INITIAL_JOB_RESERVE_NORMAL = NORMAL_JOB_LIMIT;
+
+/** 期限当日の取り置きで断る429。期限が来て新しい版が出るまで待たせる。 */
 function expiringReply(expiresAtMs: number, now: number): RefillReply {
   return { status: 429, error: 'catalog_expiring', retryAfterSec: secs(expiresAtMs - now) };
 }
 
-/** 当日の振替消化数（旧記録・不正値は0）。 */
+/** 当日の振替消化数（旧記録・不正値は0）。次の別処理用に保持。 */
 function soleUsed(day: DayRecord): number {
   const v = day.sole;
   return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0;
 }
 
-function normalCap(reserve: number): number {
-  return NORMAL_JOB_LIMIT - reserve;
+/** 補充が使える通常枠の上限（手動/Cronの取り置きを除く。期限当日は初回用18も除く）。 */
+export function normalCap(reserve: number, expiringToday = false): number {
+  return NORMAL_DAILY_LIMIT - reserve - (expiringToday ? INITIAL_JOB_RESERVE_NORMAL : 0);
+}
+
+/** カタログが件数上限に達していれば追加取得しない。 */
+function catalogFull(body: string): boolean {
+  const p = parseCatalogJson(body);
+  return p.ok && p.catalog.items.length >= MAX_ITEMS;
 }
 
 type Resolved =
@@ -232,8 +242,8 @@ export class CloudRefill {
     if (genreId != null && !isRefillGenreFor(genreId, filter)) return Promise.resolve({ status: 400, error: 'invalid_genre' });
     const genre = genreId ?? undefined;
     const r = opts.reserveNormal;
-    const reserve = typeof r === 'number' && Number.isSafeInteger(r) ? Math.min(Math.max(r, 0), NORMAL_JOB_LIMIT) : 0;
-    // Cron由来（22時以降の取り置き0も含む）か。作品別watchProvidersへの振替はCronだけ。
+    const reserve = typeof r === 'number' && Number.isSafeInteger(r) ? Math.min(Math.max(r, 0), NORMAL_DAILY_LIMIT) : 0;
+    // Cron由来（22時以降の取り置き0も含む）か。合流の可否だけに使う（Cronも照会はしない）。
     const cron = opts.cron === true;
     const existing = cron ? undefined : this.inflight.get(version);
     if (existing !== undefined) return existing;
@@ -313,16 +323,21 @@ export class CloudRefill {
     }
 
     const reserve = scheduledReserve(now);
-    const hasBudget = store.transaction((tx) => {
+    const usedNormal = store.transaction((tx): number | null => {
       const day = tx.get(KEYS.day(toJstDate(now))) as DayRecord | undefined;
-      return day === undefined || (day.normal < normalCap(reserve) && day.total < DAILY_LIMIT);
+      if (day === undefined) return 0;
+      return day.normal < normalCap(reserve) && day.total < DAILY_LIMIT ? day.normal : null;
     });
-    if (!hasBudget) return { kind: 'skip', reason: 'budget' };
+    if (usedNormal === null) return { kind: 'skip', reason: 'budget' };
 
     const resolved = await this.resolveLatest();
     if (resolved.kind !== 'ok' || resolved.latest === null) return { kind: 'skip', reason: 'no_latest' };
-    // 今日（JST）中に期限が来る版なら、次の初回バッチ用に今日の通常枠を残す。
-    if (expiresBeforeNextJstMidnight(resolved.latest.expiresAtMs, now)) return { kind: 'skip', reason: 'expiring_today' };
+    // 今日（JST）中に期限が来る版なら、次の初回バッチ用に未使用18回だけ残して続ける。
+    if (expiresBeforeNextJstMidnight(resolved.latest.expiresAtMs, now) && usedNormal >= normalCap(reserve, true)) {
+      return { kind: 'skip', reason: 'expiring_reserve' };
+    }
+    // カタログ満杯なら上流を使わない。
+    if (catalogFull(resolved.latest.body)) return { kind: 'skip', reason: 'catalog_full' };
     const reply = await this.handle(resolved.latest.version, 'all', null, { reserveNormal: reserve, cron: true });
     return { kind: 'refill', reply };
   }
@@ -350,17 +365,21 @@ export class CloudRefill {
     if (!parsedLatest.ok) return { status: 503, error: 'refill_unavailable', retryAfterSec: 60 };
     const base: Catalog = parsedLatest.catalog;
     if (!this.deps.gate.enabled) return { status: 503, error: 'upstream_disabled' };
+    // 満杯なら上流・予算を使わず追加なし。
+    if (base.items.length >= MAX_ITEMS) return { status: 204 };
 
     const pre = store.transaction((tx): RefillReply | null => {
       const now = this.deps.now();
       if (jobRunning(tx)) return { status: 503, error: 'busy', retryAfterSec: 30 };
-      // 今日中に期限切れになる版には上流を使わない（期限後の初回取得に今日の18回を残す。behind要求は上で最新を返済み）。
-      if (expiresBeforeNextJstMidnight(latest.expiresAtMs, now)) return expiringReply(latest.expiresAtMs, now);
       const nb = num(tx, KEYS.notBefore);
       if (now < nb) return { status: 429, error: 'rate_limited', retryAfterSec: secs(nb - now) };
       const day = tx.get(KEYS.day(toJstDate(now))) as DayRecord | undefined;
       if (day !== undefined && (day.normal >= normalCap(reserve) || day.total >= DAILY_LIMIT)) {
         return { status: 429, error: 'daily_limit', retryAfterSec: secs(untilNextJstMidnight(now)) };
+      }
+      // 今日中に期限切れになる版は、期限後の初回取得用に未使用18回を残した範囲だけ使う（behind要求は上で最新を返済み）。
+      if (expiresBeforeNextJstMidnight(latest.expiresAtMs, now) && (day?.normal ?? 0) >= normalCap(reserve, true)) {
+        return expiringReply(latest.expiresAtMs, now);
       }
       return null;
     });
@@ -381,14 +400,14 @@ export class CloudRefill {
         const nb = num(tx, KEYS.notBefore);
         if (now < nb) return { ok: false, reason: 'rate_limited', retryAt: nb };
         if (now < num(tx, KEYS.lastSendAt) + MIN_SEND_INTERVAL_MS) return { ok: false, reason: 'budget' };
-        // 処理中にJST日付を跨いで期限当日になった場合も予約時点で止める。
-        if (expiresBeforeNextJstMidnight(latest.expiresAtMs, now)) {
-          expiringAt = now;
-          return { ok: false, reason: 'budget' };
-        }
         const date = toJstDate(now);
         const day = (tx.get(KEYS.day(date)) as DayRecord | undefined) ?? { date, total: 0, normal: 0, verify: 0 };
         if (day.normal + 1 > normalCap(reserve) || day.total + 1 > DAILY_LIMIT) return { ok: false, reason: 'budget' };
+        // 期限当日（処理中にJST日付を跨いだ場合も予約時点で判定）は初回用の未使用18回に手を付けない。
+        if (expiresBeforeNextJstMidnight(latest.expiresAtMs, now) && day.normal + 1 > normalCap(reserve, true)) {
+          expiringAt = now;
+          return { ok: false, reason: 'budget' };
+        }
         if (sole && soleUsed(day) + 1 > SOLE_LOOKUP_DAILY_LIMIT) return { ok: false, reason: 'budget' };
         day.normal += 1;
         day.total += 1;
@@ -426,36 +445,8 @@ export class CloudRefill {
       return { ok: false, reason: 'upstream' };
     };
 
-    // 毎時Cron（ジャンルなし）で振替枠が残っていれば、Discoverを2回にして3枠目を新規先頭1作品の照会に使う。
-    // 手動・閲覧（cron=false）は常にゼロ。3回消化後のCronはDiscover3回に戻る。
-    const soleTarget =
-      cron &&
-      genre === undefined &&
-      store.transaction((tx) => {
-        const day = tx.get(KEYS.day(toJstDate(this.deps.now()))) as DayRecord | undefined;
-        return day === undefined || soleUsed(day) < SOLE_LOOKUP_DAILY_LIMIT;
-      });
-    // 1回の複合照会（詳細+watch/providers+videos）で単社判定と公式予告を独立に得る。
-    const lookupSole = async (w: Pick<Work, 'mediaType' | 'id'>, providerIds: readonly number[]): Promise<SoleLookup | null> => {
-      await pace();
-      if (reserveSend(true) !== null) return null;
-      let out;
-      try {
-        adapter ??= this.deps.createAdapter();
-        out = await adapter.execute({ kind: 'providersAndTrailer', mediaType: w.mediaType, id: w.id });
-      } catch {
-        return null;
-      }
-      if (out.ok) {
-        const v = out.value;
-        if (v.id !== w.id || v.mediaType !== w.mediaType) return null;
-        const wp = v.watchProviders;
-        const sole = wp !== null && wp.id === w.id && wp.mediaType === w.mediaType ? soleJpServiceFromWatchProviders(wp, providerIds) : null;
-        return { soleJpService: sole, youtubeTrailerId: v.youtubeTrailerId };
-      }
-      if (out.error.kind === 'rate_limited') backoff(out.error.retryAt);
-      return null;
-    };
+    // 旧Cronの新規先頭1作品の複合照会は廃止（Cron・手動・閲覧ともDiscoverのみ、最大3回）。
+    // 照会ロジックはcreateSoleLookupに保持（次の別処理用。ここでは渡さない）。
 
     // ジャンル指定時は版系列+種類+genre別の永続カーソル（無ければ1ページ目から）。通常カーソルは使わない。
     const latestBase = parseRefillVersion(latest.version)?.base ?? '';
@@ -477,7 +468,6 @@ export class CloudRefill {
       animationGenreId: latest.animationGenreId,
       now: this.deps.now(),
       discover,
-      ...(soleTarget ? { maxDiscover: MAX_DISCOVER_PER_REFILL - 1, lookupSole } : {}),
     });
 
     const cur = latest;
@@ -527,6 +517,39 @@ export class CloudRefill {
       default:
         return { status: 503, error: 'refill_unavailable', retryAfterSec: 60 };
     }
+  }
+
+  /**
+   * 作品別の複合照会（詳細+watch/providers+videos）1回で単社判定と公式予告を独立に得る関数を作る。
+   * 予約はDayRecord.sole（日次SOLE_LOOKUP_DAILY_LIMIT）と通常枠を同時に消費する。
+   * 現在はどの経路からも呼ばない（旧Cronの照会は廃止）。次の別処理で使うために保持する。
+   */
+  createSoleLookup(io: {
+    readonly pace: () => Promise<void>;
+    /** null=予約済み。 */
+    readonly reserve: () => RefillDiscoverOutcome | null;
+    readonly adapter: () => TmdbAdapter;
+    readonly backoff: (retryAt: number | undefined) => number;
+  }): (w: Pick<Work, 'mediaType' | 'id'>, providerIds: readonly number[]) => Promise<SoleLookup | null> {
+    return async (w, providerIds) => {
+      await io.pace();
+      if (io.reserve() !== null) return null;
+      let out;
+      try {
+        out = await io.adapter().execute({ kind: 'providersAndTrailer', mediaType: w.mediaType, id: w.id });
+      } catch {
+        return null;
+      }
+      if (out.ok) {
+        const v = out.value;
+        if (v.id !== w.id || v.mediaType !== w.mediaType) return null;
+        const wp = v.watchProviders;
+        const sole = wp !== null && wp.id === w.id && wp.mediaType === w.mediaType ? soleJpServiceFromWatchProviders(wp, providerIds) : null;
+        return { soleJpService: sole, youtubeTrailerId: v.youtubeTrailerId };
+      }
+      if (out.error.kind === 'rate_limited') io.backoff(out.error.retryAt);
+      return null;
+    };
   }
 
   /** 累積版をKVにも反映（同じ系列でKVの方が古いときだけ。期限・metadataの時刻は変えない）。失敗は無視。 */

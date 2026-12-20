@@ -23,13 +23,19 @@ import { MAX_KV_METADATA_BYTES, catalogKvKey, type CatalogKvMetadata, type Disco
 // ---- 定数 ----
 
 export const COORDINATOR_NAME = 'jp-netflix-catalog' as const;
+/** 初回（通常）ジョブ1件あたりの試行上限（再試行込み）。 */
 export const NORMAL_JOB_LIMIT = 18;
+/**
+ * 全ユーザー共通の通常枠の日次上限（JST日）。初回ジョブ18＋毎時Cron 3×24（手動補充を含む）を想定。
+ * 旧記録（DayRecord.normalに旧sole振替分を含む）もそのまま同じ枠として数える。
+ */
+export const NORMAL_DAILY_LIMIT = 90;
 export const NORMAL_RETRY_LIMIT = 3;
 export const VERIFY_JOB_LIMIT = 80;
 export const VERIFY_RETRY_LIMIT = 6;
 /** 検証の基本（再試行を除く）試行の上限。 */
 export const VERIFY_BASE_LIMIT = VERIFY_JOB_LIMIT - VERIFY_RETRY_LIMIT;
-export const DAILY_LIMIT = NORMAL_JOB_LIMIT + VERIFY_JOB_LIMIT; // 98
+export const DAILY_LIMIT = NORMAL_DAILY_LIMIT + VERIFY_JOB_LIMIT; // 170
 export const JOB_TTL_MS = 15 * 60 * 1000;
 export const MIN_SEND_INTERVAL_MS = 1000;
 export const RETRY_DELAY_MS = 2000;
@@ -150,13 +156,13 @@ export interface DayRecord {
   normal: number;
   verify: number;
   /**
-   * 毎時Cronの補充で通常枠から振り替えた作品別watchProviders（単社判定）の送信予約数（失敗含む）。
-   * normal/totalにも同時に数える。旧記録は省略（=0）。
+   * 旧毎時Cronの補充で通常枠から振り替えた作品別watchProviders（単社判定）の送信予約数（失敗含む）。
+   * normal/totalにも同時に数えてある。旧記録は省略（=0）。現在のCronは照会しないため増やさない。
    */
   sole?: number;
 }
 
-/** 毎時Cronが作品別watchProvidersへ振り替えてよい通常枠の日次上限（JST）。 */
+/** 作品別watchProviders照会の日次上限（JST）。現在のCronは使わない（次の別処理用に保持）。 */
 export const SOLE_LOOKUP_DAILY_LIMIT = 3;
 
 export interface PublishRecord {
@@ -296,6 +302,10 @@ function readCursor(tx: StoreTx, slot: SlotName): number {
 
 function jobLimit(kind: JobKind): number {
   return kind === 'normal' ? NORMAL_JOB_LIMIT : VERIFY_JOB_LIMIT;
+}
+/** 日次の種類別上限。通常は全ユーザー共通枠、検証は別枠。 */
+function dailyKindLimit(kind: JobKind): number {
+  return kind === 'normal' ? NORMAL_DAILY_LIMIT : VERIFY_JOB_LIMIT;
 }
 function retryLimit(kind: JobKind): number {
   return kind === 'normal' ? NORMAL_RETRY_LIMIT : VERIFY_RETRY_LIMIT;
@@ -560,7 +570,7 @@ export class Coordinator {
         endJob(tx, job, 'failed', 'job_budget_exhausted', consumedAt);
         return null;
       }
-      if (day.total + 1 > DAILY_LIMIT || day[kind] + 1 > jobLimit(kind)) {
+      if (day.total + 1 > DAILY_LIMIT || day[kind] + 1 > dailyKindLimit(kind)) {
         endJob(tx, job, 'failed', 'daily_budget_exhausted', consumedAt);
         return null;
       }

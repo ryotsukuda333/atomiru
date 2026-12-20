@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CloudRefill,
   GENRE_CURSOR_PREFIX,
+  INITIAL_JOB_RESERVE_NORMAL,
   MANUAL_RESERVE_NORMAL,
   genreCursorKey,
   jstHour,
@@ -14,7 +15,7 @@ import {
   type KvProbe,
   type RefillState,
 } from '../worker/cloud-refill';
-import { KEYS, NORMAL_JOB_LIMIT, createMemoryStore, type RefillSeed } from '../worker/coordinator';
+import { KEYS, NORMAL_DAILY_LIMIT, NORMAL_JOB_LIMIT, createMemoryStore, type RefillSeed } from '../worker/coordinator';
 import type { TmdbAdapter, TmdbRequest } from '../worker/tmdb-adapter';
 import type { Catalog, Work } from '../src/domain/types';
 import type { DiscoverPage } from '../worker/types';
@@ -183,16 +184,35 @@ describe('CloudRefill', () => {
     expect(d.calls).toHaveLength(0);
   });
 
-  it('日次上限18はbootstrapと共有、上限で0回・429', async () => {
+  it('通常枠は全ユーザー共通で90/JST日（初回と共有）、上限で0回・429', async () => {
+    expect(NORMAL_DAILY_LIMIT).toBe(90);
+    expect(NORMAL_JOB_LIMIT).toBe(18);
     const s = setup();
-    s.store.transaction((tx) => tx.put(KEYS.day('2026-12-17'), { date: '2026-12-17', total: NORMAL_JOB_LIMIT - 1, normal: NORMAL_JOB_LIMIT - 1, verify: 0 }));
+    s.store.transaction((tx) => tx.put(KEYS.day('2026-12-17'), { date: '2026-12-17', total: NORMAL_DAILY_LIMIT - 1, normal: NORMAL_DAILY_LIMIT - 1, verify: 0 }));
     const out = await s.r.handle(BASE, 'all');
     expect(s.calls).toHaveLength(1);
     expect(out.status).toBe(200);
-    expect(s.store.dump()[KEYS.day('2026-12-17')]).toMatchObject({ normal: NORMAL_JOB_LIMIT });
+    expect(s.store.dump()[KEYS.day('2026-12-17')]).toMatchObject({ normal: NORMAL_DAILY_LIMIT });
     const out2 = await s.r.handle(`${BASE}.r1`, 'all');
-    expect(out2.status).toBe(429);
+    expect(out2).toMatchObject({ status: 429, error: 'daily_limit' });
     expect(s.calls).toHaveLength(1);
+  });
+
+  it('旧18枠を超えても90までは補充でき、旧sole記録はnormalに含めたまま数える', async () => {
+    const s = setup();
+    s.store.transaction((tx) => tx.put(KEYS.day('2026-12-17'), { date: '2026-12-17', total: 30, normal: 30, verify: 0, sole: 3 }));
+    expect((await s.r.handle(BASE, 'all')).status).toBe(200);
+    expect(s.calls).toHaveLength(3);
+    expect(s.store.dump()[KEYS.day('2026-12-17')]).toEqual({ date: '2026-12-17', total: 33, normal: 33, verify: 0, sole: 3 });
+  });
+
+  it('カタログ満杯なら上流・予算を使わず204', async () => {
+    const full = { ...catalog(), items: Array.from({ length: 1000 }, (_, i) => work(i + 1)) };
+    const s = setup({ kvBody: JSON.stringify(full) });
+    expect(await s.r.handle(BASE, 'all')).toEqual({ status: 204 });
+    expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'catalog_full' });
+    expect(s.calls).toHaveLength(0);
+    expect(s.store.dump()[KEYS.day('2026-12-17')]).toBeUndefined();
   });
 
   it('429は共有notBeforeを設定し再試行しない', async () => {
@@ -291,7 +311,7 @@ describe('CloudRefill', () => {
 
   it('ジャンル指定でも日次上限・429は共有', async () => {
     const s = setup();
-    s.store.transaction((tx) => tx.put(KEYS.day('2026-12-17'), { date: '2026-12-17', total: NORMAL_JOB_LIMIT, normal: NORMAL_JOB_LIMIT, verify: 0 }));
+    s.store.transaction((tx) => tx.put(KEYS.day('2026-12-17'), { date: '2026-12-17', total: NORMAL_DAILY_LIMIT, normal: NORMAL_DAILY_LIMIT, verify: 0 }));
     expect((await s.r.handle(BASE, 'movie', 28)).status).toBe(429);
     const r = setup({ fail: () => ({ ok: false, error: { kind: 'rate_limited', retryAt: T0 + 7200e3 } }) });
     expect((await r.r.handle(BASE, 'movie', 28)).status).toBe(429);
@@ -353,9 +373,9 @@ describe('CloudRefill Cron（scheduled）', () => {
     if (out.kind !== 'refill') return;
     expect(out.reply.status).toBe(200);
     expect(JSON.parse(out.reply.body!).version).toBe(`${BASE}.r1`);
-    // 振替枠が残る間はDiscover2回+作品別watchProviders1回（合計は従来どおり3回）。
-    expect(s.calls.map((c) => c.kind)).toEqual(['discover', 'discover', 'providersAndTrailer']);
-    expect(day(s)).toMatchObject({ normal: 3, total: 3, sole: 1 });
+    // 旧Cronの作品別照会は廃止。Discoverのみ最大3回、soleは数えない。
+    expect(s.calls.map((c) => c.kind)).toEqual(['discover', 'discover', 'discover']);
+    expect(day(s)).toEqual({ date: DAY, normal: 3, total: 3, verify: 0 });
     expect(s.puts).toHaveLength(1);
   });
 
@@ -369,40 +389,52 @@ describe('CloudRefill Cron（scheduled）', () => {
 
   it('日中は残り3回を手動用に残す（残り5なら2回だけ使い、手動はその後3回使える）', async () => {
     const s = setup({ now: JST('13:35') });
-    setDay(s, NORMAL_JOB_LIMIT - 5);
+    setDay(s, NORMAL_DAILY_LIMIT - 5);
     const out = await s.r.scheduled();
     expect(out.kind === 'refill' && out.reply.status).toBe(200); // 2回分の部分追記
-    expect(s.calls.map((c) => c.kind)).toEqual(['discover', 'discover']); // 3枠目の照会は予約できず省略
-    expect(day(s)!.normal).toBe(NORMAL_JOB_LIMIT - MANUAL_RESERVE_NORMAL);
+    expect(s.calls.map((c) => c.kind)).toEqual(['discover', 'discover']);
+    expect(day(s)!.normal).toBe(NORMAL_DAILY_LIMIT - MANUAL_RESERVE_NORMAL);
     const manual = await s.r.handle(`${BASE}.r1`, 'all');
     expect(manual.status).toBe(200);
     expect(s.calls).toHaveLength(5);
-    expect(s.calls.slice(2).every((c) => c.kind === 'discover')).toBe(true); // 手動は照会ゼロ
-    expect(day(s)!.normal).toBe(NORMAL_JOB_LIMIT);
+    expect(s.calls.every((c) => c.kind === 'discover')).toBe(true);
+    expect(day(s)!.normal).toBe(NORMAL_DAILY_LIMIT);
   });
 
   it('日中で残り3回以下なら上流0でskip', async () => {
     const s = setup({ now: JST('21:35') });
-    setDay(s, NORMAL_JOB_LIMIT - 3);
+    setDay(s, NORMAL_DAILY_LIMIT - 3);
     expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'budget' });
     expect(s.calls).toHaveLength(0);
   });
 
-  it('JST22/23時は余り（1〜2回でも）を使い切り、上限18を越えない', async () => {
+  it('JST22/23時は余り（1〜2回でも）を使い切り、上限90を越えない', async () => {
     const s = setup({ now: JST('22:35') });
-    setDay(s, NORMAL_JOB_LIMIT - 2);
+    setDay(s, NORMAL_DAILY_LIMIT - 2);
     const a = await s.r.scheduled();
     expect(a.kind === 'refill' && a.reply.status).toBe(200);
     expect(s.calls).toHaveLength(2);
-    expect(day(s)!.normal).toBe(NORMAL_JOB_LIMIT);
+    expect(day(s)!.normal).toBe(NORMAL_DAILY_LIMIT);
     s.setClock(JST('23:35'));
     expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'budget' });
     const t = setup({ now: JST('23:35') });
-    setDay(t, NORMAL_JOB_LIMIT - 1);
+    setDay(t, NORMAL_DAILY_LIMIT - 1);
     const b = await t.r.scheduled();
     expect(b.kind === 'refill' && b.reply.status).toBe(200);
     expect(t.calls).toHaveLength(1);
-    expect(day(t)!.normal).toBe(NORMAL_JOB_LIMIT);
+    expect(day(t)!.normal).toBe(NORMAL_DAILY_LIMIT);
+  });
+
+  it('初回18+毎時3×24で90: 1日24回のCronで72回まで使い、手動分も含め90を越えない', async () => {
+    const s = setup({ now: JST('00:05') });
+    setDay(s, NORMAL_JOB_LIMIT); // 初回ジョブで18回消化済み
+    for (let h = 0; h < 24; h++) {
+      s.setClock(Date.parse(`${DAY}T${String(h).padStart(2, '0')}:05:00+09:00`));
+      await s.r.scheduled();
+    }
+    expect(s.calls.every((c) => c.kind === 'discover')).toBe(true);
+    expect(s.calls).toHaveLength(NORMAL_DAILY_LIMIT - NORMAL_JOB_LIMIT);
+    expect(day(s)!.normal).toBe(NORMAL_DAILY_LIMIT);
   });
 
   it('通常ジョブ中・notBefore（429）中・KV不明は上流0でskip', async () => {
@@ -440,24 +472,56 @@ describe('CloudRefill Cron（scheduled）', () => {
     expect(live.calls.length + gone.calls.length + expired.calls.length).toBe(0);
   });
 
-  it('今日中に期限が来る版では通常枠を次の初回バッチ用に残す', async () => {
-    const s = setup({ now: EXP - 2 * 3600e3 });
-    expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'expiring_today' });
-    expect(s.calls).toHaveLength(0);
-  });
-
   // EXP = JST 2026-12-20 12:00。期限当日=12-20、前日=12-19。
   const at = (d: string, hms: string) => Date.parse(`${d}T${hms}+09:00`);
   const dayOf = (s: ReturnType<typeof setup>, d: string) => s.store.dump()[KEYS.day(d)] as { normal: number } | undefined;
+  const setDayOf = (s: ReturnType<typeof setup>, d: string, normal: number) =>
+    s.store.transaction((tx) => tx.put(KEYS.day(d), { date: d, total: normal, normal, verify: 0 }));
 
-  it('期限当日: 通常・ジャンルの追加は上流0で429（Retry-Afterは期限まで）、当日18回を温存', async () => {
+  it('期限当日のCron: 全停止せず、初回用の未使用18回だけ残して補充する', async () => {
+    expect(INITIAL_JOB_RESERVE_NORMAL).toBe(NORMAL_JOB_LIMIT);
+    const s = setup({ now: at('2026-12-20', '09:35:00') });
+    const out = await s.r.scheduled();
+    expect(out.kind === 'refill' && out.reply.status).toBe(200);
+    expect(s.calls).toHaveLength(3);
+    // 日中: 手動3+初回18を残す → 90-21=69で止まる。
+    const t = setup({ now: at('2026-12-20', '09:35:00') });
+    setDayOf(t, '2026-12-20', NORMAL_DAILY_LIMIT - MANUAL_RESERVE_NORMAL - INITIAL_JOB_RESERVE_NORMAL - 2);
+    const b = await t.r.scheduled();
+    expect(b.kind === 'refill' && b.reply.status).toBe(200);
+    expect(t.calls).toHaveLength(2);
+    expect(dayOf(t, '2026-12-20')!.normal).toBe(NORMAL_DAILY_LIMIT - MANUAL_RESERVE_NORMAL - INITIAL_JOB_RESERVE_NORMAL);
+    expect(await t.r.scheduled()).toEqual({ kind: 'skip', reason: 'expiring_reserve' });
+    expect(t.calls).toHaveLength(2);
+    // 手動分の取り置きが0（22時以降のCron相当）でも初回用18は残す。
+    const u = setup({ now: at('2026-12-20', '09:35:00') });
+    setDayOf(u, '2026-12-20', NORMAL_DAILY_LIMIT - INITIAL_JOB_RESERVE_NORMAL - 1);
+    const c = await u.r.handle(BASE, 'all', null, { reserveNormal: 0, cron: true });
+    expect(c.status).toBe(200);
+    expect(u.calls).toHaveLength(1);
+    expect(dayOf(u, '2026-12-20')!.normal).toBe(NORMAL_DAILY_LIMIT - INITIAL_JOB_RESERVE_NORMAL);
+    expect(await u.r.handle(`${BASE}.r1`, 'all', null, { reserveNormal: 0, cron: true })).toMatchObject({ status: 429, error: 'catalog_expiring' });
+    expect(u.calls).toHaveLength(1);
+  });
+
+  it('期限当日の手動・ジャンル: 初回用18回を残すまでは補充し、以降は上流0で429（Retry-Afterは期限まで）', async () => {
     const now = at('2026-12-20', '00:00:00');
     const s = setup({ now });
-    for (const out of [await s.r.handle(BASE, 'all'), await s.r.handle(BASE, 'tv', 80)]) {
-      expect(out).toEqual({ status: 429, error: 'catalog_expiring', retryAfterSec: Math.ceil((EXP - now) / 1000) });
+    expect((await s.r.handle(BASE, 'all')).status).toBe(200);
+    expect(s.calls).toHaveLength(3);
+    expect(dayOf(s, '2026-12-20')).toMatchObject({ normal: 3 });
+    // 残り19回: 1回だけ使って18回を温存。
+    setDayOf(s, '2026-12-20', NORMAL_DAILY_LIMIT - INITIAL_JOB_RESERVE_NORMAL - 1);
+    expect((await s.r.handle(`${BASE}.r1`, 'all')).status).toBe(200);
+    expect(s.calls).toHaveLength(4);
+    expect(dayOf(s, '2026-12-20')!.normal).toBe(NORMAL_DAILY_LIMIT - INITIAL_JOB_RESERVE_NORMAL);
+    const t = at('2026-12-20', '00:00:30');
+    s.setClock(t);
+    for (const out of [await s.r.handle(`${BASE}.r2`, 'all'), await s.r.handle(`${BASE}.r2`, 'tv', 80)]) {
+      expect(out).toEqual({ status: 429, error: 'catalog_expiring', retryAfterSec: Math.ceil((EXP - t) / 1000) });
     }
-    expect(s.calls).toHaveLength(0);
-    expect(dayOf(s, '2026-12-20')).toBeUndefined();
+    expect(s.calls).toHaveLength(4);
+    expect(dayOf(s, '2026-12-20')!.normal).toBe(NORMAL_DAILY_LIMIT - INITIAL_JOB_RESERVE_NORMAL);
     expect(s.store.dump()[KEYS.refillSeed]).toEqual(SEED); // 既存版は期限まで閲覧可
   });
 
@@ -473,47 +537,55 @@ describe('CloudRefill Cron（scheduled）', () => {
     const s = setup({ now: at('2026-12-19', '20:00:00') });
     await s.r.handle(BASE, 'all');
     s.setClock(at('2026-12-20', '09:00:00'));
+    setDayOf(s, '2026-12-20', NORMAL_DAILY_LIMIT - INITIAL_JOB_RESERVE_NORMAL);
     const behind = await s.r.handle(BASE, 'all');
     expect(behind.status).toBe(200);
     expect(JSON.parse(behind.body!).version).toBe(`${BASE}.r1`);
     expect((await s.r.handle(`${BASE}.r1`, 'all')).status).toBe(429);
     expect(s.calls).toHaveLength(3);
-    expect(dayOf(s, '2026-12-20')).toBeUndefined();
+    expect(dayOf(s, '2026-12-20')!.normal).toBe(NORMAL_DAILY_LIMIT - INITIAL_JOB_RESERVE_NORMAL);
   });
 
-  it('処理中にJST日付を跨いだら予約時点で止め、期限当日の枠を使わない', async () => {
-    // 1回目の予約は前日、2回目は当日になる（上流応答で+1.5秒）。
+  it('処理中にJST日付を跨いだら予約時点で期限当日の取り置きを判定し、初回用18回を使わない', async () => {
+    // 1回目の予約は前日、2回目は当日になる（上流応答で+1.5秒）。当日は既に72回消化済み。
     const a = setup({ now: at('2026-12-19', '23:59:59') });
+    setDayOf(a, '2026-12-20', NORMAL_DAILY_LIMIT - INITIAL_JOB_RESERVE_NORMAL);
     const out = await a.r.handle(BASE, 'all');
     expect(out.status).toBe(200); // 前日分の1ページだけで部分追記
     expect(a.calls).toHaveLength(1);
     expect(dayOf(a, '2026-12-19')).toMatchObject({ normal: 1 });
-    expect(dayOf(a, '2026-12-20')).toBeUndefined();
+    expect(dayOf(a, '2026-12-20')!.normal).toBe(NORMAL_DAILY_LIMIT - INITIAL_JOB_RESERVE_NORMAL);
     // 送信間隔待ちで最初の予約が当日になる場合は上流0で429。
     const startB = at('2026-12-19', '23:59:59.500');
     const b = setup({ now: startB });
+    setDayOf(b, '2026-12-20', NORMAL_DAILY_LIMIT - INITIAL_JOB_RESERVE_NORMAL);
     b.store.transaction((tx) => tx.put(KEYS.lastSendAt, startB));
     const outB = await b.r.handle(BASE, 'all');
     expect(outB).toMatchObject({ status: 429, error: 'catalog_expiring' });
     expect(outB.retryAfterSec).toBeGreaterThan(11 * 3600);
     expect(b.calls).toHaveLength(0);
-    expect(dayOf(b, '2026-12-20')).toBeUndefined();
+    // 当日に余りがあれば、日付を跨いでも続けて補充する（全停止しない）。
+    const c = setup({ now: at('2026-12-19', '23:59:59') });
+    expect((await c.r.handle(BASE, 'all')).status).toBe(200);
+    expect(c.calls).toHaveLength(3);
+    expect(dayOf(c, '2026-12-19')).toMatchObject({ normal: 1 });
+    expect(dayOf(c, '2026-12-20')).toMatchObject({ normal: 2 });
   });
 
   it('取り置き付きの処理に手動要求は合流しない（手動は直列化後に最新版を受け取る）', async () => {
     const s = setup();
-    setDay(s, NORMAL_JOB_LIMIT - 4);
+    setDay(s, NORMAL_DAILY_LIMIT - 4);
     const [cron, manual] = await Promise.all([s.r.handle(BASE, 'all', null, { reserveNormal: 3 }), s.r.handle(BASE, 'all')]);
     expect(cron).not.toBe(manual);
     expect(JSON.parse(cron.body!).version).toBe(`${BASE}.r1`);
     expect(manual.status).toBe(200); // behind → 最新版（上流なし）
     expect(JSON.parse(manual.body!).version).toBe(`${BASE}.r1`);
     expect(s.calls).toHaveLength(1);
-    expect(day(s)!.normal).toBe(NORMAL_JOB_LIMIT - 3);
+    expect(day(s)!.normal).toBe(NORMAL_DAILY_LIMIT - 3);
   });
 });
 
-describe('CloudRefill Cron: 作品別watchProvidersへの振替（単社判定）', () => {
+describe('CloudRefill: 旧Cronの作品別照会（単社+予告）は廃止、照会ロジックは保持', () => {
   const DAY = '2026-12-17';
   const JST = (hhmm: string) => Date.parse(`${DAY}T${hhmm}:00+09:00`);
   const day = (s: ReturnType<typeof setup>) => s.store.dump()[KEYS.day(DAY)] as { normal: number; total: number; sole?: number } | undefined;
@@ -525,32 +597,28 @@ describe('CloudRefill Cron: 作品別watchProvidersへの振替（単社判定�
     return JSON.parse(out.reply.body!) as Catalog;
   };
 
-  it('成功: 新規の先頭1作品だけにsoleJpServiceを付け、既存作品は判定し直さない', async () => {
-    const s = setup({ now: JST('13:35') });
-    const cat = bodyOf(await s.r.scheduled());
-    expect(kinds(s)).toEqual(['discover', 'discover', 'providersAndTrailer']);
-    const first = cat.items[2]!;
-    const wp = s.calls[2] as Extract<TmdbRequest, { kind: 'providersAndTrailer' }>;
-    expect([wp.mediaType, wp.id]).toEqual([first.mediaType, first.id]);
-    expect(first.soleJpService).toBe('netflix');
-    expect(cat.items.filter((w) => w.soleJpService !== undefined)).toHaveLength(1);
-    expect(cat.items.slice(0, 2)).toEqual([work(1), work(2)]);
-    expect(day(s)).toMatchObject({ normal: 3, total: 3, sole: 1 });
-    expect(JSON.parse(s.puts[0]!.value).items[2].soleJpService).toBe('netflix');
-    // 次のCronでも前回の作品は照会しない（新規の先頭だけ）。
-    const next = bodyOf(await s.r.scheduled());
-    const wp2 = s.calls[5] as Extract<TmdbRequest, { kind: 'providersAndTrailer' }>;
-    expect(wp2.id).toBe(next.items[cat.items.length]!.id);
-    expect(next.items.slice(0, cat.items.length)).toEqual(cat.items);
+  it('毎時Cronは日中・22時以降ともDiscover最大3回のみ。照会せずsoleも数えない', async () => {
+    for (const hhmm of ['09:35', '13:35', '22:35']) {
+      const s = setup({ now: JST(hhmm), wp: (req) => wpOk(req, [{ id: 8, name: 'Netflix' }], 'dQw4w9WgXcQ') });
+      const cat = bodyOf(await s.r.scheduled());
+      expect(kinds(s)).toEqual(['discover', 'discover', 'discover']);
+      expect(cat.items.some((w) => w.soleJpService !== undefined || w.youtubeTrailerId !== undefined)).toBe(false);
+      expect(day(s)).toEqual({ date: DAY, normal: 3, total: 3, verify: 0 });
+    }
   });
 
-  it('JST22時以降（取り置き0）のCronも識別して振替える', async () => {
-    const s = setup({ now: JST('22:35') });
-    bodyOf(await s.r.scheduled());
-    expect(kinds(s)).toEqual(['discover', 'discover', 'providersAndTrailer']);
+  it('旧DayRecord.sole（照会済み・未満とも）を保持し、Cronは照会を再開しない', async () => {
+    for (const sole of [1, 3]) {
+      const s = setup({ now: JST('13:35') });
+      s.store.transaction((tx) => tx.put(KEYS.day(DAY), { date: DAY, total: 3 * sole, normal: 3 * sole, verify: 0, sole }));
+      bodyOf(await s.r.scheduled());
+      bodyOf(await s.r.scheduled());
+      expect(kinds(s)).toEqual(Array(6).fill('discover'));
+      expect(day(s)).toEqual({ date: DAY, total: 3 * sole + 6, normal: 3 * sole + 6, verify: 0, sole });
+    }
   });
 
-  it('手動・ジャンル指定（閲覧）は照会ゼロでDiscover3回', async () => {
+  it('手動・ジャンル指定（閲覧）も照会ゼロでDiscover3回', async () => {
     const s = setup({ now: JST('13:35') });
     expect((await s.r.handle(BASE, 'all')).status).toBe(200);
     expect((await s.r.handle(`${BASE}.r1`, 'movie', 28)).status).toBe(200);
@@ -558,120 +626,67 @@ describe('CloudRefill Cron: 作品別watchProvidersへの振替（単社判定�
     expect(day(s)!.sole).toBeUndefined();
   });
 
-  it('他社/不明/複数/名称不一致/元種別に無いID/空は省略（照会は消化）', async () => {
-    const cases: WpEntries[] = [
-      [{ id: 8, name: 'Netflix' }, { id: 9, name: 'Amazon Prime Video' }],
-      [{ id: 8, name: 'Netflix' }, { id: 999, name: 'Some Other' }],
-      [{ id: 8, name: 'Netflix' }, { id: 1796, name: null }],
-      [{ id: 8, name: null }],
-      [{ id: 8, name: 'Netflix basic with Ads' }],
-      [{ id: 8, name: 'netflix' }],
-      [{ id: 8, name: 'Netflix' }, { id: 8, name: 'Hulu' }],
-      [{ id: 77, name: 'Netflix' }],
-      [],
-    ];
-    for (const entries of cases) {
-      const s = setup({ now: JST('13:35'), wp: (req) => wpOk(req, entries) });
-      const cat = bodyOf(await s.r.scheduled());
-      expect(cat.items.some((w) => w.soleJpService !== undefined)).toBe(false);
-      expect(cat.items).toHaveLength(2 + 4);
-      expect(day(s)).toMatchObject({ normal: 3, sole: 1 });
-    }
-  });
-
-  it('複合照会1回で単社と公式予告を独立に付与（片方なし・不正でも他方は保持）', async () => {
-    const both = setup({ now: JST('13:35'), wp: (req) => wpOk(req, [{ id: 8, name: 'Netflix' }], 'dQw4w9WgXcQ') });
-    const c1 = bodyOf(await both.r.scheduled());
-    expect(c1.items[2]).toMatchObject({ soleJpService: 'netflix', youtubeTrailerId: 'dQw4w9WgXcQ' });
-    expect(c1.items.filter((w) => w.youtubeTrailerId !== undefined)).toHaveLength(1);
-    expect(kinds(both)).toEqual(['discover', 'discover', 'providersAndTrailer']);
-    expect(day(both)).toMatchObject({ normal: 3, total: 3, sole: 1 });
-
-    // watch/providers部が欠落・不正（null）や複数社でも予告は付ける。
-    for (const entries of [null, [{ id: 8, name: 'Netflix' }, { id: 9, name: 'Amazon Prime Video' }]] as const) {
-      const s = setup({ now: JST('13:35'), wp: (req) => wpOk(req, entries, 'abc_DEF-123') });
-      const it2 = bodyOf(await s.r.scheduled()).items[2]!;
-      expect(it2.youtubeTrailerId).toBe('abc_DEF-123');
-      expect(it2.soleJpService).toBeUndefined();
-    }
-    // 予告なし・不正キーでも単社は付ける（不正キーは付けない）。
-    for (const key of [null, 'https://youtu.be/dQw4w9WgXcQ', 'short', 'dQw4w9WgXc!']) {
-      const s = setup({ now: JST('13:35'), wp: (req) => wpOk(req, [{ id: 8, name: 'Netflix' }], key) });
-      const it3 = bodyOf(await s.r.scheduled()).items[2]!;
-      expect(it3.soleJpService).toBe('netflix');
-      expect(Object.prototype.hasOwnProperty.call(it3, 'youtubeTrailerId')).toBe(false);
-    }
-    // サブのwatchProvidersが別作品を指すなら単社は付けない。
-    const mism = setup({
-      now: JST('13:35'),
-      wp: (req) => {
-        const r = wpOk(req, [{ id: 8, name: 'Netflix' }], 'dQw4w9WgXcQ');
-        return { ok: true, value: { ...r.value, watchProviders: { ...r.value.watchProviders!, id: req.id + 1 } } };
-      },
+  // 保持した照会ロジック（次の別処理用）を直接試す。
+  const lookupWith = (wp: (req: Extract<TmdbRequest, { kind: 'providersAndTrailer' }>) => unknown, reserveOk = true) => {
+    const s = setup({ wp });
+    const calls: TmdbRequest[] = [];
+    let backoffAt: number | undefined;
+    const fn = s.r.createSoleLookup({
+      pace: async () => {},
+      reserve: () => (reserveOk ? null : { ok: false, reason: 'budget' }),
+      adapter: () => ({
+        execute: (async (req: TmdbRequest) => {
+          calls.push(req);
+          if (req.kind !== 'providersAndTrailer') throw new Error('unexpected');
+          return wp(req);
+        }) as TmdbAdapter['execute'],
+      }),
+      backoff: (at) => (backoffAt = at ?? 0),
     });
-    const it4 = bodyOf(await mism.r.scheduled()).items[2]!;
-    expect(it4.soleJpService).toBeUndefined();
-    expect(it4.youtubeTrailerId).toBe('dQw4w9WgXcQ');
+    return { fn, calls, backoff: () => backoffAt };
+  };
+  const W = { mediaType: 'movie' as const, id: 42 };
+
+  it('照会ロジック: 複合照会1回で単社と公式予告を独立に得る', async () => {
+    const a = lookupWith((req) => wpOk(req, [{ id: 8, name: 'Netflix' }], 'dQw4w9WgXcQ'));
+    expect(await a.fn(W, [8])).toEqual({ soleJpService: 'netflix', youtubeTrailerId: 'dQw4w9WgXcQ' });
+    expect(a.calls).toEqual([{ kind: 'providersAndTrailer', mediaType: 'movie', id: 42 }]);
+    const b = lookupWith((req) => wpOk(req, null, 'abc_DEF-123'));
+    expect(await b.fn(W, [8])).toEqual({ soleJpService: null, youtubeTrailerId: 'abc_DEF-123' });
+    const c = lookupWith((req) => {
+      const r = wpOk(req, [{ id: 8, name: 'Netflix' }], null);
+      return { ok: true, value: { ...r.value, watchProviders: { ...r.value.watchProviders!, id: req.id + 1 } } };
+    });
+    expect(await c.fn(W, [8])).toEqual({ soleJpService: null, youtubeTrailerId: null });
   });
 
-  it('手動・ジャンル指定では予告も取得しない（スワイプ由来の追加ゼロ）', async () => {
-    const s = setup({ now: JST('13:35'), wp: (req) => wpOk(req, [{ id: 8, name: 'Netflix' }], 'dQw4w9WgXcQ') });
-    const r = await s.r.handle(BASE, 'all');
-    expect(r.status).toBe(200);
-    expect(JSON.parse(r.body!).items.some((w: Work) => w.youtubeTrailerId !== undefined)).toBe(false);
-    expect(kinds(s)).toEqual(Array(3).fill('discover'));
+  it('照会ロジック: 予約不可は送らず、429は共有バックオフ、失敗・例外はnull', async () => {
+    const no = lookupWith((req) => wpOk(req), false);
+    expect(await no.fn(W, [8])).toBeNull();
+    expect(no.calls).toHaveLength(0);
+    const rl = lookupWith(() => ({ ok: false, error: { kind: 'rate_limited', retryAt: JST('15:00') } }));
+    expect(await rl.fn(W, [8])).toBeNull();
+    expect(rl.backoff()).toBe(JST('15:00'));
+    const boom = lookupWith(() => {
+      throw new Error('boom');
+    });
+    expect(await boom.fn(W, [8])).toBeNull();
+  });
+});
+
+describe('CloudRefill Cron: 合流・共有待機', () => {
+  const JST = (hhmm: string) => Date.parse(`2026-12-17T${hhmm}:00+09:00`);
+
+  it('Cron処理に手動要求は合流しない（22時以降の取り置き0でも）', async () => {
+    const s = setup({ now: JST('22:35') });
+    const [cron, manual] = await Promise.all([s.r.handle(BASE, 'all', null, { reserveNormal: 0, cron: true }), s.r.handle(BASE, 'all')]);
+    expect(cron).not.toBe(manual);
+    expect(cron.status).toBe(200);
+    expect(manual.status).toBe(200); // behind → 最新版（上流なし）
+    expect(s.calls.map((c) => c.kind)).toEqual(['discover', 'discover', 'discover']);
   });
 
-  it('日次上限3: 3回消化後のCronはDiscover3回に戻り、照会しない（旧記録はsole省略=0）', async () => {
-    const s = setup({ now: JST('09:35') });
-    for (let i = 0; i < 3; i++) bodyOf(await s.r.scheduled());
-    expect(day(s)).toMatchObject({ normal: 9, sole: 3 });
-    expect(kinds(s).filter((k) => k === 'providersAndTrailer')).toHaveLength(3);
-    const before = s.calls.length;
-    bodyOf(await s.r.scheduled());
-    expect(s.calls.slice(before).map((c) => c.kind)).toEqual(['discover', 'discover', 'discover']);
-    expect(day(s)).toMatchObject({ normal: 12, sole: 3 });
-    // 翌日（JST）は改めて3回まで。
-    s.setClock(Date.parse('2026-12-18T09:35:00+09:00'));
-    const n = s.calls.length;
-    bodyOf(await s.r.scheduled());
-    expect(s.calls.slice(n).map((c) => c.kind)).toEqual(['discover', 'discover', 'providersAndTrailer']);
-    expect(s.store.dump()[KEYS.day('2026-12-18')]).toMatchObject({ normal: 3, sole: 1 });
-  });
-
-  it('照会の429: 補充分は保存・KV反映し、共有notBeforeで次のCronは上流0', async () => {
-    const s = setup({ now: JST('13:35'), wp: () => ({ ok: false, error: { kind: 'rate_limited', retryAt: JST('15:00') } }) });
-    const cat = bodyOf(await s.r.scheduled());
-    expect(cat.items).toHaveLength(6);
-    expect(cat.items.some((w) => w.soleJpService !== undefined)).toBe(false);
-    expect((s.store.dump()[KEYS.refillState] as RefillState).version).toBe(`${BASE}.r1`);
-    expect(s.puts).toHaveLength(1);
-    expect(s.store.dump()[KEYS.notBefore]).toBe(JST('15:00'));
-    expect(day(s)).toMatchObject({ normal: 3, sole: 1 });
-    expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'rate_limited' });
-    expect((await s.r.handle(`${BASE}.r1`, 'all')).status).toBe(429);
-    expect(s.calls).toHaveLength(3);
-  });
-
-  it('照会の失敗・例外も補充はそのまま保存（再試行しない）', async () => {
-    for (const wp of [() => ({ ok: false, error: { kind: 'server', status: 500 } }), () => { throw new Error('boom'); }]) {
-      const s = setup({ now: JST('13:35'), wp });
-      const cat = bodyOf(await s.r.scheduled());
-      expect(cat.items).toHaveLength(6);
-      expect(kinds(s)).toEqual(['discover', 'discover', 'providersAndTrailer']);
-      expect(day(s)).toMatchObject({ normal: 3, sole: 1 });
-    }
-  });
-
-  it('Discoverが失敗・新規0件なら照会しない', async () => {
-    const s = setup({ now: JST('13:35'), fail: (n) => (n === 2 ? { ok: false, error: { kind: 'server', status: 500 } } : undefined) });
-    bodyOf(await s.r.scheduled()); // 1ページ目だけで部分追記
-    expect(kinds(s)).toEqual(['discover', 'discover']);
-    expect(day(s)!.sole).toBeUndefined();
-  });
-
-  it('照会も共有notBefore・上流有効を守る（予約不可なら送らない）', async () => {
-    // 2回目のDiscover応答の間に共有notBeforeが立った場合、照会は送らない。
+  it('Discover途中で共有notBeforeが立てば以降は送らない', async () => {
     const t = setup({
       now: JST('13:35'),
       fail: (n) => {
@@ -679,19 +694,10 @@ describe('CloudRefill Cron: 作品別watchProvidersへの振替（単社判定�
         return undefined;
       },
     });
-    bodyOf(await t.r.scheduled());
-    expect(kinds(t)).toEqual(['discover', 'discover']);
-    expect(day(t)!.sole).toBeUndefined();
-    expect(day(t)!.normal).toBe(2);
-  });
-
-  it('Cron処理に手動要求は合流しない（22時以降の取り置き0でも）', async () => {
-    const s = setup({ now: JST('22:35') });
-    const [cron, manual] = await Promise.all([s.r.handle(BASE, 'all', null, { reserveNormal: 0, cron: true }), s.r.handle(BASE, 'all')]);
-    expect(cron).not.toBe(manual);
-    expect(JSON.parse(cron.body!).items[2].soleJpService).toBe('netflix');
-    expect(manual.status).toBe(200); // behind → 最新版（上流なし）
-    expect(kinds(s)).toEqual(['discover', 'discover', 'providersAndTrailer']);
+    const out = await t.r.scheduled();
+    expect(out.kind === 'refill' && out.reply.status).toBe(200);
+    expect(t.calls).toHaveLength(2);
+    expect(await t.r.scheduled()).toEqual({ kind: 'skip', reason: 'rate_limited' });
   });
 });
 

@@ -4,6 +4,7 @@ import {
   Coordinator,
   DAILY_LIMIT,
   KEYS,
+  NORMAL_DAILY_LIMIT,
   NORMAL_JOB_LIMIT,
   VERIFY_BASE_LIMIT,
   VERIFY_JOB_LIMIT,
@@ -660,7 +661,7 @@ describe('検証ジョブ', () => {
     expect(() => env.make({ verifyPlan: { id: 'x', requests: reqs } })).toThrow(RangeError);
   });
 
-  it('通常18+検証80=98を越えない。検証は公開しない。成功/検証済みとしない', async () => {
+  it('初回ジョブは18試行以内・検証は別枠80。検証は公開しない。成功/検証済みとしない', async () => {
     // 通常: providers×2・genre movieを1回ずつ失敗させる
     let normalFails = 0;
     let verifyFails = 0;
@@ -685,15 +686,41 @@ describe('検証ジョブ', () => {
     const d = day(env2, D1)!;
     expect(d.normal).toBe(NORMAL_JOB_LIMIT);
     expect(d.verify).toBe(VERIFY_JOB_LIMIT);
-    expect(d.total).toBe(DAILY_LIMIT);
-    expect(env2.up.calls).toHaveLength(DAILY_LIMIT);
+    expect(d.total).toBe(NORMAL_JOB_LIMIT + VERIFY_JOB_LIMIT);
+    expect(env2.up.calls).toHaveLength(NORMAL_JOB_LIMIT + VERIFY_JOB_LIMIT);
     expect(env2.kv.puts).toEqual([`catalog:jp:${D1}`]); // 通常の1putだけ
     expect(job(env2, D1, 'verify')).toMatchObject({ status: 'ran_unverified', reason: 'sample_output_not_implemented' });
     // 何度alarm/再登録しても増えない
     const c2 = env2.make({ verifyDate: D1, verifyPlan: plan });
     await drain(env2, c2, c2.register());
     await c2.onAlarm();
-    expect(env2.up.calls).toHaveLength(DAILY_LIMIT);
+    expect(env2.up.calls).toHaveLength(NORMAL_JOB_LIMIT + VERIFY_JOB_LIMIT);
+  });
+
+  it('通常の日次共通枠は90、合計は90+検証80', () => {
+    expect(NORMAL_DAILY_LIMIT).toBe(90);
+    expect(DAILY_LIMIT).toBe(NORMAL_DAILY_LIMIT + VERIFY_JOB_LIMIT);
+  });
+
+  it('初回ジョブは同日の補充で旧18を超えていても通常枠90の残りで走る（旧sole記録も互換）', async () => {
+    const env = setup();
+    env.store.transaction((tx) => tx.put(KEYS.day(D1), { date: D1, total: 72, normal: 72, verify: 0, sole: 3 }));
+    const c = env.make();
+    await drain(env, c, c.register());
+    expect(job(env, D1, 'normal')?.status).toBe('succeeded');
+    const d = day(env, D1)!;
+    expect(d.normal).toBe(72 + env.up.calls.length);
+    expect(d.normal).toBeLessThanOrEqual(NORMAL_DAILY_LIMIT);
+    expect((d as { sole?: number }).sole).toBe(3);
+  });
+
+  it('通常の日次共通枠90の残りが無ければ送信しない（検証枠は別）', async () => {
+    const env = setup();
+    env.store.transaction((tx) => tx.put(KEYS.day(D1), { date: D1, total: NORMAL_DAILY_LIMIT - 1, normal: NORMAL_DAILY_LIMIT - 1, verify: 0 }));
+    const c = env.make();
+    await drain(env, c, c.register());
+    expect(env.up.calls).toHaveLength(1);
+    expect(job(env, D1, 'normal')?.reason).toBe('daily_budget_exhausted');
   });
 
   it('日次合計の残りが無ければ送信しない', async () => {
