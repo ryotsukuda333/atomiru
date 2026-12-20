@@ -51,8 +51,10 @@ export type TmdbRequest =
   | {
       readonly kind: 'discover';
       readonly mediaType: MediaType;
-      /** provider一覧で確認したNetflix JP ID。 */
-      readonly providerId: number;
+      /** provider一覧で確認したJP定額provider ID群（OR結合）。 */
+      readonly providerIds?: readonly number[];
+      /** 旧形式（単一ID）。providerIdsがあればそちらを優先。 */
+      readonly providerId?: number;
       readonly page: number;
       /** 日本アニメ枠のみ指定。with_genres+with_origin_country=JPを付ける。 */
       readonly japaneseAnime?: JapaneseAnimeCondition;
@@ -87,6 +89,28 @@ function assertId(v: unknown, name: string): asserts v is number {
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001F\u007F-\u009F]/u;
 
+/** Discoverで一度に指定できるprovider数（カタログのproviderIds上限と同じ）。 */
+export const MAX_DISCOVER_PROVIDERS = 10;
+
+/** Discoverのprovider ID群を検証して返す（1〜MAX_DISCOVER_PROVIDERS個・正の整数・重複なし）。 */
+function discoverProviderIds(req: { readonly providerIds?: unknown; readonly providerId?: unknown }): number[] {
+  if (req.providerIds !== undefined) {
+    const v: unknown = req.providerIds;
+    if (!Array.isArray(v) || v.length < 1 || v.length > MAX_DISCOVER_PROVIDERS) {
+      throw new TmdbRequestError(`providerIds must have 1..${MAX_DISCOVER_PROVIDERS} ids`);
+    }
+    const out: number[] = [];
+    for (const id of v as unknown[]) {
+      assertId(id, 'providerIds');
+      if (out.includes(id)) throw new TmdbRequestError('providerIds must not repeat');
+      out.push(id);
+    }
+    return out;
+  }
+  assertId(req.providerId, 'providerId');
+  return [req.providerId];
+}
+
 /** 固定origin・固定path・固定queryからURLを組む。不正な入力は例外（送信前）。 */
 export function buildTmdbUrl(req: TmdbRequest): URL {
   const url = new URL(TMDB_API_ORIGIN);
@@ -108,7 +132,7 @@ export function buildTmdbUrl(req: TmdbRequest): URL {
       break;
     case 'discover': {
       assertMediaType(req.mediaType);
-      assertId(req.providerId, 'providerId');
+      const providerIds = discoverProviderIds(req);
       if (!Number.isSafeInteger(req.page) || req.page < 1 || req.page > MAX_DISCOVER_PAGE) {
         throw new TmdbRequestError(`page must be 1..${MAX_DISCOVER_PAGE}`);
       }
@@ -119,7 +143,8 @@ export function buildTmdbUrl(req: TmdbRequest): URL {
       q.set('sort_by', 'popularity.desc');
       q.set('watch_region', 'JP');
       q.set('with_watch_monetization_types', 'flatrate');
-      q.set('with_watch_providers', String(req.providerId));
+      // パイプ区切り=OR。
+      q.set('with_watch_providers', providerIds.join('|'));
       const genres: number[] = [];
       if (req.japaneseAnime !== undefined) {
         assertId(req.japaneseAnime.animationGenreId, 'animationGenreId');
@@ -562,6 +587,48 @@ export function resolveNetflixProviderId(providers: readonly ProviderEntry[]): R
   if (ids.length === 0) return { ok: false, reason: 'not_found' };
   if (ids.length > 1) return { ok: false, reason: 'ambiguous' };
   return { ok: true, id: ids[0] as number };
+}
+
+/**
+ * JPの定額サービス許可リスト。名称は前後空白除去後の完全一致のみ（部分一致・大小無視はしない）。
+ * 広告付きプラン・チャンネル追加型（例: `Netflix basic with Ads`、`Amazon Prime Video with Ads`、
+ * `U-NEXT Amazon Channel`）は含めない。
+ */
+export const JP_FLATRATE_SERVICES: readonly { readonly key: string; readonly names: readonly string[] }[] = [
+  { key: 'netflix', names: ['Netflix'] },
+  { key: 'primeVideo', names: ['Amazon Prime Video', 'Prime Video'] },
+  { key: 'unext', names: ['U-NEXT', 'U-Next', 'U NEXT', 'UNEXT'] },
+  { key: 'hulu', names: ['Hulu'] },
+  { key: 'abema', names: ['ABEMA', 'Abema', 'AbemaTV', 'ABEMA TV', 'ABEMA Premium', 'Abema Premium', 'ABEMAプレミアム'] },
+];
+
+/** 1サービスあたりに許すID数。超えたら曖昧としてそのサービスだけ省く（合計はMAX_DISCOVER_PROVIDERS以下）。 */
+const MAX_IDS_PER_SERVICE = 2;
+
+export type ResolveProvidersResult =
+  | { readonly ok: true; readonly ids: readonly number[]; readonly services: readonly string[] }
+  | { readonly ok: false; readonly reason: 'not_found' };
+
+/**
+ * JP provider一覧から許可リストのサービスIDを種類毎に解決する（追加リクエストなし）。
+ * 未掲載・曖昧なサービスは省き（単社欠落可）、1社も解決できなければnot_found（閉じる）。
+ */
+export function resolveJpProviderIds(providers: readonly ProviderEntry[]): ResolveProvidersResult {
+  const list: readonly unknown[] = Array.isArray(providers) ? providers : [];
+  const valid = list.filter(
+    (p): p is ProviderEntry =>
+      p !== null && typeof p === 'object' && typeof (p as ProviderEntry).name === 'string' && isWorkId((p as ProviderEntry).id),
+  );
+  const ids: number[] = [];
+  const services: string[] = [];
+  for (const svc of JP_FLATRATE_SERVICES) {
+    const hit = [...new Set(valid.filter((p) => svc.names.includes(p.name.trim())).map((p) => p.id))];
+    if (hit.length === 0 || hit.length > MAX_IDS_PER_SERVICE || hit.some((id) => ids.includes(id))) continue;
+    ids.push(...hit);
+    services.push(svc.key);
+  }
+  if (ids.length === 0) return { ok: false, reason: 'not_found' };
+  return { ok: true, ids, services };
 }
 
 /** 確認候補の名称（ja-JP一覧は`アニメーション`の想定。実API未検証）。 */

@@ -157,7 +157,8 @@ export function isValidCursors(v: unknown): v is RefillCursors {
 export interface RefillDiscoverRequest {
   readonly slot: SlotName;
   readonly mediaType: MediaType;
-  readonly providerId: number;
+  /** カタログに格納済みの有効なprovider ID全て（OR）。旧カタログは単一ID。 */
+  readonly providerIds: readonly number[];
   readonly page: number;
   readonly japaneseAnime?: { readonly animationGenreId: number };
   /** ジャンル指定時のwith_genres（AND）。 */
@@ -203,6 +204,17 @@ export type RefillResult =
       readonly retryAt?: number;
     };
 
+/** 1〜10個・正の安全整数・重複なしのときだけ配列を返す。 */
+function validProviderIds(v: unknown): readonly number[] | null {
+  if (!Array.isArray(v) || v.length < 1 || v.length > 10) return null;
+  const seen = new Set<number>();
+  for (const id of v as unknown[]) {
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || seen.has(id)) return null;
+    seen.add(id);
+  }
+  return [...seen];
+}
+
 function pickSlot(cursors: Record<SlotName, SlotCursor>, slots: readonly SlotName[], used: ReadonlyMap<SlotName, number>): SlotName | null {
   let best: SlotName | null = null;
   for (const s of slots) {
@@ -235,9 +247,9 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
   const expiresAt = Date.parse(base.expiresAt);
   if (!(input.now < expiresAt)) return err('expired');
   if (base.items.length >= MAX_ITEMS) return { kind: 'exhausted', cursors: snapshot(), calls };
-  const movieProvider = base.providerIds.movie[0];
-  const tvProvider = base.providerIds.tv[0];
-  if (movieProvider === undefined || tvProvider === undefined) return err('invalid_base');
+  const movieProviders = validProviderIds(base.providerIds.movie);
+  const tvProviders = validProviderIds(base.providerIds.tv);
+  if (movieProviders === null || tvProviders === null) return err('invalid_base');
 
   // 1) Discover（最大3回、各回の前にコールバックが予算を予約）。失敗したら以降は呼ばない（自動再試行なし）。
   const pages = new Map<SlotName, DiscoverPage[]>();
@@ -252,7 +264,7 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
     const out = await input.discover({
       slot,
       mediaType,
-      providerId: mediaType === 'movie' ? movieProvider : tvProvider,
+      providerIds: mediaType === 'movie' ? movieProviders : tvProviders,
       page: cur.nextPage,
       ...(anime ? { japaneseAnime: { animationGenreId: input.animationGenreId } } : {}),
       ...(withGenres.has(slot) ? { withGenres: withGenres.get(slot) as readonly number[] } : {}),

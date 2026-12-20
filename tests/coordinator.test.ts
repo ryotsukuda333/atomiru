@@ -289,12 +289,77 @@ describe('通常ジョブ', () => {
     expect(env.kv.puts).toHaveLength(0);
   });
 
-  it('Netflix名が一覧に無ければ停止', async () => {
+  it('許可リストの社名が1社も無ければ停止（全滅は閉じる）', async () => {
     const env = setup(tmdbHandler({ providerName: 'Netflix Japan' }));
     const c = env.make();
     await drain(env, c, c.register());
     expect(env.up.calls).toHaveLength(1);
-    expect(job(env, D1, 'normal')?.reason).toBe('netflix_provider_not_found_movie');
+    expect(job(env, D1, 'normal')?.reason).toBe('jp_provider_not_found_movie');
+    expect(env.kv.puts).toHaveLength(0);
+  });
+
+  const multi = (url: URL) =>
+    url.pathname.startsWith('/3/watch/providers/')
+      ? json({
+          results: [
+            { provider_id: 9, provider_name: 'Amazon Prime Video' },
+            { provider_id: 84, provider_name: 'U-NEXT' },
+            { provider_id: 1796, provider_name: 'Netflix basic with Ads' },
+            { provider_id: 15, provider_name: 'Hulu' },
+            { provider_id: 1860, provider_name: 'ABEMA' },
+            { provider_id: 8, provider_name: 'Netflix' },
+            { provider_id: 2100, provider_name: 'Amazon Prime Video with Ads' },
+          ],
+        })
+      : null;
+
+  it('複数社を追加リクエストなしでOR指定し、catalog.providerIdsに全て格納', async () => {
+    const base = tmdbHandler();
+    const env = setup((u, n) => multi(u) ?? base(u, n));
+    const c = env.make();
+    await drain(env, c, c.register());
+    expect(env.up.calls).toHaveLength(15);
+    const disc = env.up.calls.filter((u) => u.pathname.startsWith('/3/discover/'));
+    expect(disc).toHaveLength(10);
+    for (const u of disc) {
+      expect(u.searchParams.get('with_watch_providers')).toBe('8|9|84|15|1860');
+      expect(u.searchParams.get('watch_region')).toBe('JP');
+      expect(u.searchParams.get('with_watch_monetization_types')).toBe('flatrate');
+      expect(u.searchParams.get('language')).toBe('ja-JP');
+    }
+    const cat = JSON.parse(env.kv.data.get(`catalog:jp:${D1}`)!.value) as { providerIds: unknown };
+    expect(cat.providerIds).toEqual({ movie: [8, 9, 84, 15, 1860], tv: [8, 9, 84, 15, 1860] });
+  });
+
+  it('Netflixが無くても他社で継続', async () => {
+    const base = tmdbHandler();
+    const env = setup((u, n) =>
+      u.pathname.startsWith('/3/watch/providers/') ? json({ results: [{ provider_id: 15, provider_name: 'Hulu' }] }) : base(u, n),
+    );
+    const c = env.make();
+    await drain(env, c, c.register());
+    expect(job(env, D1, 'normal')?.status).toBe('succeeded');
+    const disc = env.up.calls.filter((u) => u.pathname.startsWith('/3/discover/'));
+    expect(disc.every((u) => u.searchParams.get('with_watch_providers') === '15')).toBe(true);
+  });
+
+  it('旧形式（単一number）で保存された進行中jobもそのまま継続できる', async () => {
+    const env = setup();
+    const c = env.make();
+    c.register();
+    await c.onAlarm(); // providers:movie
+    env.clock.t += 1000;
+    await c.onAlarm(); // providers:tv
+    env.store.transaction((tx) => {
+      const w = tx.get(KEYS.work(D1, 'normal')) as { providers: unknown };
+      tx.put(KEYS.work(D1, 'normal'), { ...w, providers: { movie: 8, tv: 8 } });
+    });
+    env.clock.t += 1000;
+    await drain(env, c, { kind: 'set', at: env.clock.t });
+    expect(job(env, D1, 'normal')?.status).toBe('succeeded');
+    expect(env.up.calls.filter((u) => u.pathname.startsWith('/3/watch/providers/'))).toHaveLength(2);
+    const cat = JSON.parse(env.kv.data.get(`catalog:jp:${D1}`)!.value) as { providerIds: unknown };
+    expect(cat.providerIds).toEqual({ movie: [8], tv: [8] });
   });
 });
 

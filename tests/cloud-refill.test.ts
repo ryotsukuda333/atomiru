@@ -29,10 +29,10 @@ function work(id: number): Work {
     year: 2020, genreIds: [18], isJapaneseAnime: false, voteAverage: 7.5, voteCount: 10,
   };
 }
-function catalog(version = BASE): Catalog {
+function catalog(version = BASE, providerIds: Catalog['providerIds'] = { movie: [8], tv: [8] }): Catalog {
   return {
     schemaVersion: 1, version, jobDateJst: '2026-12-17', region: 'JP', language: 'ja-JP',
-    providerIds: { movie: [8], tv: [8] },
+    providerIds,
     sourceFetchedAt: new Date(T0).toISOString(), publishPreparedAt: new Date(T0 + 1000).toISOString(),
     freshUntil: new Date(T0 + 24 * 3600e3).toISOString(), expiresAt: new Date(EXP).toISOString(),
     imageConfig: null, items: [work(1), work(2)],
@@ -112,6 +112,22 @@ describe('CloudRefill', () => {
     expect(s.puts).toHaveLength(1);
     expect(s.puts[0]!.options.expiration).toBe(Math.floor(EXP / 1000));
     expect(s.puts[0]!.options.metadata.version).toBe(`${BASE}.r1`);
+  });
+
+  it('複数社カタログは格納済みprovider全てをDiscoverにOR指定（旧単一IDはその1つ）', async () => {
+    const s = setup({ kvBody: JSON.stringify(catalog(BASE, { movie: [8, 9, 84], tv: [15, 1860] })) });
+    const out = await s.r.handle(BASE, 'all');
+    expect(out.status).toBe(200);
+    const disc = s.calls.filter((c): c is Extract<TmdbRequest, { kind: 'discover' }> => c.kind === 'discover');
+    expect(disc.map((c) => [c.mediaType, c.providerIds])).toEqual([
+      ['movie', [8, 9, 84]],
+      ['tv', [15, 1860]],
+      ['movie', [8, 9, 84]],
+    ]);
+    expect(JSON.parse(out.body!).providerIds).toEqual({ movie: [8, 9, 84], tv: [15, 1860] });
+    const legacy = setup();
+    await legacy.r.handle(BASE, 'all');
+    expect(legacy.calls.every((c) => c.kind === 'discover' && c.providerIds?.join('|') === '8')).toBe(true);
   });
 
   it('同一versionの同時要求は1回に合流し、behind要求は上流なしで最新を返す', async () => {

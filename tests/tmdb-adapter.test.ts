@@ -7,6 +7,7 @@ import {
   createTmdbAdapter,
   parseRetryAfter,
   resolveAnimationGenreId,
+  resolveJpProviderIds,
   resolveNetflixProviderId,
   type TmdbRequest,
 } from '../worker/tmdb-adapter';
@@ -74,6 +75,20 @@ describe('buildTmdbUrl: 固定JP条件', () => {
     expect(anime.searchParams.get('with_origin_country')).toBe('JP');
   });
 
+  it('複数providerはパイプ（OR）で結合し、JP/flatrate/ja-JPを保つ', () => {
+    const url = buildTmdbUrl({ kind: 'discover', mediaType: 'tv', providerIds: [8, 9, 84], page: 1, withGenres: [18] });
+    expect(url.searchParams.get('with_watch_providers')).toBe('8|9|84');
+    expect(url.searchParams.get('watch_region')).toBe('JP');
+    expect(url.searchParams.get('with_watch_monetization_types')).toBe('flatrate');
+    expect(url.searchParams.get('language')).toBe('ja-JP');
+    expect(url.searchParams.get('with_genres')).toBe('18');
+    expect(buildTmdbUrl({ kind: 'discover', mediaType: 'movie', providerIds: [15], page: 1 }).searchParams.get('with_watch_providers')).toBe('15');
+    // providerIdsがあれば旧providerIdより優先
+    expect(
+      buildTmdbUrl({ kind: 'discover', mediaType: 'movie', providerIds: [9], providerId: 8, page: 1 }).searchParams.get('with_watch_providers'),
+    ).toBe('9');
+  });
+
   it('provider/genre/configuration/details/watchProviders/陰性検索の固定path', () => {
     expect(buildTmdbUrl({ kind: 'providers', mediaType: 'tv' }).toString()).toBe(
       'https://api.themoviedb.org/3/watch/providers/tv?language=ja-JP&watch_region=JP',
@@ -97,6 +112,13 @@ describe('buildTmdbUrl: 固定JP条件', () => {
       { kind: 'proxy', url: 'https://evil.example/' },
       { kind: 'providers', mediaType: '../../evil' },
       { kind: 'discover', mediaType: 'movie', providerId: 0, page: 1 },
+      { kind: 'discover', mediaType: 'movie', page: 1 },
+      { kind: 'discover', mediaType: 'movie', providerIds: [], page: 1 },
+      { kind: 'discover', mediaType: 'movie', providerIds: [8, 8], page: 1 },
+      { kind: 'discover', mediaType: 'movie', providerIds: [8, 0], page: 1 },
+      { kind: 'discover', mediaType: 'movie', providerIds: ['8|9'], page: 1 },
+      { kind: 'discover', mediaType: 'movie', providerIds: '8|9', page: 1 },
+      { kind: 'discover', mediaType: 'movie', providerIds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], page: 1 },
       { kind: 'discover', mediaType: 'movie', providerId: 8, page: 0 },
       { kind: 'discover', mediaType: 'movie', providerId: 8, page: 501 },
       { kind: 'discover', mediaType: 'movie', providerId: 8, page: 1, japaneseAnime: { animationGenreId: -1 } },
@@ -348,6 +370,65 @@ describe('一覧照合: IDを決め打ちしない', () => {
     expect(resolveNetflixProviderId([{ id: 8, name: 'Netflix' }, { id: 1796, name: 'Netflix basic with Ads' }])).toEqual({ ok: true, id: 8 });
     expect(resolveNetflixProviderId([{ id: 1796, name: 'Netflix basic with Ads' }])).toEqual({ ok: false, reason: 'not_found' });
     expect(resolveNetflixProviderId([{ id: 8, name: 'Netflix' }, { id: 9, name: 'Netflix' }])).toEqual({ ok: false, reason: 'ambiguous' });
+  });
+
+  it('JP定額: 許可リスト完全一致で種類毎に解決（表記揺れ可・広告付き/チャンネル型は除外）', () => {
+    const list = [
+      { id: 1796, name: 'Netflix basic with Ads' },
+      { id: 9, name: 'Prime Video' },
+      { id: 2100, name: 'Amazon Prime Video with Ads' },
+      { id: 84, name: 'U-Next' },
+      { id: 2101, name: 'U-NEXT Amazon Channel' },
+      { id: 15, name: ' Hulu ' },
+      { id: 1860, name: 'Abema Premium' },
+      { id: 8, name: 'Netflix' },
+      { id: 337, name: 'Disney Plus' },
+    ];
+    expect(resolveJpProviderIds(list)).toEqual({
+      ok: true,
+      ids: [8, 9, 84, 15, 1860],
+      services: ['netflix', 'primeVideo', 'unext', 'hulu', 'abema'],
+    });
+  });
+
+  it('JP定額: 1社のみ・Netflixなし・単社欠落は可、全滅/不正IDはnot_found', () => {
+    expect(resolveJpProviderIds([{ id: 8, name: 'Netflix' }])).toEqual({ ok: true, ids: [8], services: ['netflix'] });
+    expect(resolveJpProviderIds([{ id: 15, name: 'Hulu' }, { id: 1860, name: 'ABEMA' }])).toEqual({
+      ok: true,
+      ids: [15, 1860],
+      services: ['hulu', 'abema'],
+    });
+    expect(resolveJpProviderIds([])).toEqual({ ok: false, reason: 'not_found' });
+    expect(resolveJpProviderIds([{ id: 1796, name: 'Netflix basic with Ads' }, { id: 1, name: 'netflix' }])).toEqual({
+      ok: false,
+      reason: 'not_found',
+    });
+    const bad = [
+      { id: 0, name: 'Netflix' },
+      { id: -1, name: 'Hulu' },
+      { id: 1.5, name: 'ABEMA' },
+      { id: '9', name: 'Prime Video' },
+      { id: 84, name: null },
+      null,
+    ] as unknown as Parameters<typeof resolveJpProviderIds>[0];
+    expect(resolveJpProviderIds(bad)).toEqual({ ok: false, reason: 'not_found' });
+    // 不正IDは捨て、正しい社だけ残す
+    expect(resolveJpProviderIds([...(bad as unknown[]), { id: 15, name: 'Hulu' }] as Parameters<typeof resolveJpProviderIds>[0])).toEqual({
+      ok: true,
+      ids: [15],
+      services: ['hulu'],
+    });
+  });
+
+  it('JP定額: 1社に3ID以上（曖昧）や他社と同じIDならその社だけ省く', () => {
+    const r = resolveJpProviderIds([
+      { id: 8, name: 'Netflix' },
+      { id: 1860, name: 'ABEMA' },
+      { id: 1861, name: 'Abema' },
+      { id: 1862, name: 'AbemaTV' },
+      { id: 8, name: 'Hulu' },
+    ]);
+    expect(r).toEqual({ ok: true, ids: [8], services: ['netflix'] });
   });
 
   it('Animationはgenre一覧の名称から確認', () => {

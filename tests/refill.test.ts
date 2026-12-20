@@ -141,6 +141,35 @@ describe('refillCatalog', () => {
     expect(r.cursors.tv).toEqual(INITIAL_REFILL_CURSORS.tv);
   });
 
+  it('passes every stored provider ID (not just [0]) per media type; old single-ID catalogs keep their one ID', async () => {
+    const multi = { ...baseCatalog(), providerIds: { movie: [8, 9, 84], tv: [15, 1860] } };
+    const m = mockDiscover();
+    const r = await run(m.discover, { base: multi });
+    expect(r.kind).toBe('catalog');
+    expect(m.reqs.map((q) => [q.mediaType, q.providerIds])).toEqual([
+      ['movie', [8, 9, 84]],
+      ['tv', [15, 1860]],
+      ['movie', [8, 9, 84]],
+    ]);
+    if (r.kind === 'catalog') expect(r.catalog.providerIds).toEqual(multi.providerIds);
+    const g = mockDiscover();
+    await run(g.discover, { base: multi, filter: 'tv', genreId: 80 });
+    expect(g.reqs.length).toBeGreaterThan(0);
+    expect(g.reqs.every((q) => q.withGenres !== undefined && q.providerIds.join('|') === '15|1860')).toBe(true);
+    const legacy = mockDiscover();
+    await run(legacy.discover);
+    expect(legacy.reqs.every((q) => q.providerIds.length === 1 && q.providerIds[0] === 8)).toBe(true);
+  });
+
+  it('rejects bases with empty or invalid provider IDs without calling discover', async () => {
+    for (const providerIds of [{ movie: [], tv: [8] }, { movie: [8], tv: [0] }, { movie: [8, 8], tv: [8] }]) {
+      const m = mockDiscover();
+      const base = { ...baseCatalog(), providerIds } as Catalog;
+      expect(await run(m.discover, { base })).toMatchObject({ kind: 'error', reason: 'invalid_base' });
+      expect(m.reqs).toHaveLength(0);
+    }
+  });
+
   it('refuses expired catalogs, bad versions, and caps at MAX_ITEMS', async () => {
     const m = mockDiscover();
     expect(await run(m.discover, { now: T0 + 73 * 3600e3 })).toMatchObject({ kind: 'error', reason: 'expired' });

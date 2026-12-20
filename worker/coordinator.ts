@@ -14,7 +14,7 @@ import type { ImageConfig } from '../src/domain/types';
 import { buildCatalog, toImageConfig, SLOT_MEDIA_TYPE, type SlotName } from './catalog-builder';
 import {
   resolveAnimationGenreId,
-  resolveNetflixProviderId,
+  resolveJpProviderIds,
   type TmdbAdapter,
   type TmdbRequest,
 } from './tmdb-adapter';
@@ -166,11 +166,26 @@ interface SlotWork {
   nextCursor: number;
 }
 
+type StoredProviders = number | readonly number[] | null;
+
+/** 保存形式（旧: 単一number / 新: 配列）を検証済みID配列へ。未解決・不正はnull。 */
+export function providerList(v: unknown): number[] | null {
+  if (typeof v === 'number') return Number.isSafeInteger(v) && v > 0 ? [v] : null;
+  if (!Array.isArray(v) || v.length === 0) return null;
+  const out: number[] = [];
+  for (const id of v as unknown[]) {
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || out.includes(id)) return null;
+    out.push(id);
+  }
+  return out;
+}
+
 interface NormalWork {
   kind: 'normal';
   createdAt: number;
   retried: string[];
-  providers: { movie: number | null; tv: number | null };
+  /** 解決済みJP定額provider ID群。旧作業状態（進行中job）は単一IDのnumberで保存されている。 */
+  providers: { movie: StoredProviders; tv: StoredProviders };
   genres: { movie: number | null; tv: number | null };
   configDone: boolean;
   imageConfig: ImageConfig | null;
@@ -291,7 +306,7 @@ type Step = { readonly logical: string; readonly req: TmdbRequest } | { readonly
 
 function nextNormalStep(w: NormalWork): Step {
   for (const mt of ['movie', 'tv'] as const) {
-    if (w.providers[mt] === null) return { logical: `providers:${mt}`, req: { kind: 'providers', mediaType: mt } };
+    if (providerList(w.providers[mt]) === null) return { logical: `providers:${mt}`, req: { kind: 'providers', mediaType: mt } };
   }
   for (const mt of ['movie', 'tv'] as const) {
     if (w.genres[mt] === null) return { logical: `genres:${mt}`, req: { kind: 'genres', mediaType: mt } };
@@ -301,8 +316,8 @@ function nextNormalStep(w: NormalWork): Step {
     const s = w.slots[slot];
     if (s.next === null) continue;
     const mt = SLOT_MEDIA_TYPE[slot];
-    const providerId = w.providers[mt] as number;
-    const base = { kind: 'discover', mediaType: mt, providerId, page: s.next } as const;
+    const providerIds = providerList(w.providers[mt]) as number[];
+    const base = { kind: 'discover', mediaType: mt, providerIds, page: s.next } as const;
     const req: TmdbRequest =
       slot === 'animeMovie' || slot === 'animeTv'
         ? { ...base, japaneseAnime: { animationGenreId: w.genres.movie as number } }
@@ -682,9 +697,9 @@ export class Coordinator {
   private applyNormal(w: NormalWork, logical: string, value: unknown, now: number): string | null {
     const [kind, a, b] = logical.split(':') as [string, string | undefined, string | undefined];
     if (kind === 'providers' && (a === 'movie' || a === 'tv')) {
-      const r = resolveNetflixProviderId(value as Parameters<typeof resolveNetflixProviderId>[0]);
-      if (!r.ok) return `netflix_provider_${r.reason}_${a}`;
-      w.providers[a] = r.id;
+      const r = resolveJpProviderIds(value as Parameters<typeof resolveJpProviderIds>[0]);
+      if (!r.ok) return `jp_provider_${r.reason}_${a}`;
+      w.providers[a] = [...r.ids];
       return null;
     }
     if (kind === 'genres' && (a === 'movie' || a === 'tv')) {
@@ -743,7 +758,9 @@ export class Coordinator {
     const { job, work } = snap;
     if (job === undefined || job.status !== 'active' || job.kind !== 'normal' || work?.kind !== 'normal') return;
     const g = work.genres.movie;
-    if (work.providers.movie === null || work.providers.tv === null || g === null || g !== work.genres.tv) {
+    const movieProviders = providerList(work.providers.movie);
+    const tvProviders = providerList(work.providers.tv);
+    if (movieProviders === null || tvProviders === null || g === null || g !== work.genres.tv) {
       store.transaction((tx) => {
         const j = getJob(tx, date, 'normal');
         if (j?.status === 'active') endJob(tx, j, 'failed', 'publish_precondition', this.deps.now());
@@ -754,7 +771,7 @@ export class Coordinator {
       sourceFetchedAt: job.createdAt,
       publishPreparedAt: this.deps.now(),
       jobDateJst: date,
-      providerIds: { movie: [work.providers.movie], tv: [work.providers.tv] },
+      providerIds: { movie: movieProviders, tv: tvProviders },
       animationGenreId: g,
       imageConfig: work.imageConfig,
       slots: SLOT_ORDER.map((slot) => ({ slot, pages: work.slots[slot].pages })),

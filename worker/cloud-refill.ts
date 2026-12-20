@@ -380,7 +380,7 @@ export class CloudRefill {
         out = await adapter.execute({
           kind: 'discover',
           mediaType: r.mediaType,
-          providerId: r.providerId,
+          providerIds: r.providerIds,
           page: r.page,
           ...(r.japaneseAnime ? { japaneseAnime: r.japaneseAnime } : {}),
           ...(r.withGenres ? { withGenres: r.withGenres } : {}),
