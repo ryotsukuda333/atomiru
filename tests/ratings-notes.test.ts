@@ -144,28 +144,33 @@ describe('評価: 表示文字列', () => {
   it('カード用の星ラベルには数値（点数・件数）を含めない', () => {
     for (const [a, n] of [[9.1, 40], [7.8, 1234], [5, 3], [9.9, 5]] as const) {
       const r = ratingView({ voteAverage: a, voteCount: n });
-      expect(r?.starLabel).toMatch(/^TMDB評価 星[123]つ（[銅銀金]）$/);
+      expect(r?.starLabel).toMatch(/^TMDB評価 星[123]つ（[銀金]）$/);
       expect(r?.starLabel).not.toMatch(/\d\.\d|件|\/10/);
     }
   });
 });
 
-describe('評価: 星1〜3（銅/銀/金、空星なし）', () => {
+describe('評価: 星1〜3（★と★★は銀、★★★だけ金、空星なし）', () => {
   const s = (a: number, n: number) => {
     const r = ratingView({ voteAverage: a, voteCount: n });
     return r ? `${r.stars}:${r.medal}` : null;
   };
-  it('既存tierと対応: 8.5以上かつ30件以上=★★★金、7.5以上かつ30件以上=★★銀、それ以外=★銅', () => {
+  it('既存tierと対応: 8.5以上かつ30件以上=★★★金、7.5以上かつ30件以上=★★銀、それ以外=★銀', () => {
     expect(s(8.5, 30)).toBe('3:gold');
     expect(s(10, 100_000)).toBe('3:gold');
     expect(s(8.4, 30)).toBe('2:silver');
     expect(s(7.5, 30)).toBe('2:silver');
-    expect(s(7.4, 1000)).toBe('1:bronze');
-    expect(s(0.5, 1)).toBe('1:bronze');
+    expect(s(7.4, 1000)).toBe('1:silver');
+    expect(s(0.5, 1)).toBe('1:silver');
   });
   it('30票未満は高得点でも★1', () => {
-    expect(s(9.9, 29)).toBe('1:bronze');
-    expect(s(7.5, 1)).toBe('1:bronze');
+    expect(s(9.9, 29)).toBe('1:silver');
+    expect(s(7.5, 1)).toBe('1:silver');
+  });
+  it('★1の読み上げは銀で、銅の表現は使わない', () => {
+    expect(ratingView({ voteAverage: 6, voteCount: 100 })?.starLabel).toBe('TMDB評価 星1つ（銀）');
+    expect(ratingView({ voteAverage: 9, voteCount: 3 })?.starLabel).toBe('TMDB評価 星1つ（銀）');
+    expect(infoSource).not.toMatch(/銅/);
   });
   it('未評価は星を出さない（null）', () => {
     expect(s(Number.NaN, 10)).toBeNull();
@@ -175,7 +180,7 @@ describe('評価: 星1〜3（銅/銀/金、空星なし）', () => {
   it('starMedalは格付けから直接対応する', () => {
     expect(starMedal('gold')).toEqual({ stars: 3, medal: 'gold' });
     expect(starMedal('silver')).toEqual({ stars: 2, medal: 'silver' });
-    expect(starMedal(null)).toEqual({ stars: 1, medal: 'bronze' });
+    expect(starMedal(null)).toEqual({ stars: 1, medal: 'silver' });
   });
 });
 
@@ -211,7 +216,7 @@ describe('評価: 利用規約の星の基準と実判定（取得値→normaliz
     expect(stars(7.5, 30)).toBe(2);
     expect(stars(7.45, 30)).toBe(2);
   });
-  it('銅: 1～29票（点数を問わず）、または30票以上で7.5未満', () => {
+  it('★1（銀）: 1～29票（点数を問わず）、または30票以上で7.5未満', () => {
     expect(stars(10, 29)).toBe(1);
     expect(stars(9.9, 1)).toBe(1);
     expect(stars(0, 1)).toBe(1);
@@ -232,7 +237,7 @@ describe('評価: 利用規約の星の基準と実判定（取得値→normaliz
       '10点満点。小数第2位を四捨五入して小数1桁',
       '★★★ 金: 投票数30票以上で、平均点8.5以上',
       '★★ 銀: 投票数30票以上で、平均点7.5以上8.5未満',
-      '★ 銅: 投票数1～29票（点数は問わない）、または30票以上で平均点7.5未満',
+      '★ 銀: 投票数1～29票（点数は問わない）、または30票以上で平均点7.5未満',
       '星なし: 投票数0票、または評価のデータがない',
     ]) {
       expect(infoSource).toContain(s);

@@ -22,7 +22,19 @@ describe('種類の表示名', () => {
   it('映画はジャンルにドラマがあっても「映画」。日本アニメ映画は映画とアニメの両方', () => {
     expect(mediaLabel('movie', false, [18])).toBe('映画');
     expect(mediaLabel('movie', true, [16])).toBe('映画・アニメ');
-    expect(cardTags('movie', true, 2020, [16]).map((t) => t.label)).toEqual(['映画', '日本アニメ', '2020']);
+    expect(cardTags('movie', true, 2020, [16]).map((t) => t.label)).toEqual(['映画', 'アニメ', '2020']);
+  });
+
+  it('アニメタグは日本アニメだけに付き、見た目（kind）は映画などの媒体タグと同じ', () => {
+    const tags = cardTags('tv', true, 2022, [16]);
+    expect(tags).toEqual([
+      { kind: 'media', label: 'シリーズ' },
+      { kind: 'media', label: 'アニメ' },
+      { kind: 'year', label: '2022' },
+    ]);
+    expect(cardTags('tv', false, null, [16]).map((t) => t.label)).not.toContain('アニメ');
+    expect(cardTags('movie', null, null, [16]).map((t) => t.label)).not.toContain('アニメ');
+    for (const t of [...cardTags('movie', true, 2020), ...cardTags('tv', true, 2020)]) expect(t.label).not.toBe('日本アニメ');
   });
 
   it('カードタグとmeta文字列もドラマ該当ならドラマ', () => {

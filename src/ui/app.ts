@@ -120,6 +120,8 @@ export class App {
    */
   private deck: { readonly catalogVersion: string; readonly keys: readonly WorkKey[] } | null = null;
   private expandedKey: WorkKey | null = null;
+  /** あらすじ展開時の自動スクロール待ち（requestAnimationFrameのID。0=なし）。 */
+  private revealFrame = 0;
   /** 「続きを表示/閉じる」を最後に押したカード。再描画直後もボタンを表示しfocusを保つ。 */
   private toggledKey: WorkKey | null = null;
   /** 表示中のカード（折りたたみ中）のあらすじのはみ出しを測り直す。書体の読み込み完了後に呼ぶ。 */
@@ -875,6 +877,7 @@ export class App {
     } finally {
       this.setBusy(false);
     }
+    if (result.ok) this.keepCardTopVisible();
     this.scheduleRefill();
   }
 
@@ -898,6 +901,7 @@ export class App {
     } finally {
       this.setBusy(false);
     }
+    this.keepCardTopVisible();
     this.focusFid('card');
   }
 
@@ -1173,27 +1177,54 @@ export class App {
     });
   }
 
-  // 展開後は本文の先頭を下部帯より上へ、折りたたみ後はポスターを画面内へ戻す（focusはpreventScrollのため自前で動かす）。
+  /**
+   * 展開時だけ、レイアウト確定後（2フレーム後）に本文冒頭が画面上部2割付近へ来るよう滑らかにスクロールする。
+   * タイトル・タグは可能な限り画面内に残す。減速モーション設定では即時。
+   * 折りたたみ後はカードを画面内へ即時に戻す（focusはpreventScrollのため自前で動かす）。
+   */
   private revealTicket(expanded: boolean): void {
+    cancelAnimationFrame(this.revealFrame);
+    this.revealFrame = 0;
     const card = this.root.querySelector<HTMLElement>('.ticket');
     if (!card) return;
     if (expanded) {
-      const body = card.querySelector<HTMLElement>('.ticket-body');
-      if (!body) return;
-      const dock = this.root.querySelector<HTMLElement>('.dock');
-      const dockTop =
-        dock && getComputedStyle(dock).position === 'sticky' ? dock.getBoundingClientRect().top : window.innerHeight;
-      const top = body.getBoundingClientRect().top;
-      // 本文の先頭＋あらすじ数行が下部帯より上に見えるようにする。
-      if (top < 0 || top + 120 > dockTop) {
-        window.scrollTo({ top: Math.max(0, top + window.scrollY - 8), behavior: 'auto' });
-      }
+      const key = this.expandedKey;
+      this.revealFrame = requestAnimationFrame(() => {
+        this.revealFrame = requestAnimationFrame(() => {
+          this.revealFrame = 0;
+          // 別作品への切替・折りたたみ・再描画で古いカードになっていたら何もしない。
+          if (key === null || this.expandedKey !== key || !card.isConnected) return;
+          const title = card.querySelector<HTMLElement>('.card-title');
+          const overview = card.querySelector<HTMLElement>('.overview');
+          if (!title || !overview) return;
+          const doc = document.scrollingElement ?? document.documentElement;
+          const top = overviewRevealTop({
+            scrollY: window.scrollY,
+            viewportHeight: window.visualViewport?.height ?? window.innerHeight,
+            titleTop: title.getBoundingClientRect().top,
+            overviewTop: overview.getBoundingClientRect().top,
+            maxScroll: Math.max(0, doc.scrollHeight - window.innerHeight),
+          });
+          if (top === null) return;
+          window.scrollTo({ top, behavior: prefersReducedMotion() ? 'instant' : 'smooth' });
+        });
+      });
     } else {
       const top = card.getBoundingClientRect().top;
       if (top < 0 || top > window.innerHeight / 2) {
-        window.scrollTo({ top: Math.max(0, top + window.scrollY - 8), behavior: 'auto' });
+        window.scrollTo({ top: Math.max(0, top + window.scrollY - 8), behavior: 'instant' });
       }
     }
+  }
+
+  /** 次の作品・取り消しで差し替えたカードの先頭が画面上端で切れていれば、カード先頭まで即時に戻す。 */
+  private keepCardTopVisible(): void {
+    cancelAnimationFrame(this.revealFrame);
+    this.revealFrame = 0;
+    const card = this.root.querySelector<HTMLElement>('.ticket');
+    if (!card) return;
+    const top = card.getBoundingClientRect().top;
+    if (top < 0) window.scrollTo({ top: Math.max(0, top + window.scrollY - 8), behavior: 'instant' });
   }
 
   private focusFid(fid: string): void {
@@ -1757,7 +1788,7 @@ export class App {
     return { value: this.notes.get(work.key) ?? '', source: 'local-note' };
   }
 
-  /** CSSで描く1〜3個の星（銅/銀/金。空星なし。装飾で読み上げは親のaria-labelが担う）。 */
+  /** CSSで描く1〜3個の星（★・★★は銀、★★★は金。空星なし。装飾で読み上げは親のaria-labelが担う）。 */
   private starsEl(r: RatingView): HTMLElement {
     return h(
       'span',
@@ -1976,6 +2007,35 @@ export interface FlyOutPlan {
   readonly targetY: number;
   readonly fromRotate: number;
   readonly toRotate: number;
+}
+
+export interface OverviewRevealInput {
+  readonly scrollY: number;
+  /** 見えている高さ（モバイルはvisualViewport）。 */
+  readonly viewportHeight: number;
+  /** タイトル・本文の上端（画面座標。getBoundingClientRect().top）。 */
+  readonly titleTop: number;
+  readonly overviewTop: number;
+  /** 文書の最大スクロール量。 */
+  readonly maxScroll: number;
+}
+
+/** 本文冒頭を置く位置（画面上端からの割合）。 */
+export const OVERVIEW_READ_LINE = 0.2;
+/** タイトルの上に残す余白（px）。 */
+export const OVERVIEW_TITLE_MARGIN = 12;
+
+/**
+ * あらすじ展開時のスクロール先。本文冒頭を画面上部2割付近へ置くが、タイトル（とその下のタグ）は
+ * 上端で切らない側を優先する。文書の範囲内に収め、短い本文で届かない分は届く所まで（少しだけ動く）。
+ * 動かす必要がほぼ無ければnull。
+ */
+export function overviewRevealTop(input: OverviewRevealInput): number | null {
+  const { scrollY, viewportHeight, titleTop, overviewTop, maxScroll } = input;
+  if (![scrollY, viewportHeight, titleTop, overviewTop, maxScroll].every(Number.isFinite) || viewportHeight <= 0) return null;
+  const delta = Math.min(overviewTop - viewportHeight * OVERVIEW_READ_LINE, titleTop - OVERVIEW_TITLE_MARGIN);
+  const top = Math.round(Math.max(0, Math.min(Math.max(0, maxScroll), scrollY + delta)));
+  return Math.abs(top - scrollY) < 2 ? null : top;
 }
 
 export const FLY_OUT_DURATION_MS = 350;

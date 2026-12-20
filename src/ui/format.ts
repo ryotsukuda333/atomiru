@@ -31,11 +31,11 @@ export function mediaLabel(mediaType: MediaType, isJapaneseAnime: boolean | null
 }
 
 export interface CardTag {
-  readonly kind: 'media' | 'anime' | 'year';
+  readonly kind: 'media' | 'year';
   readonly label: string;
 }
 
-/** カードのタグ（映画/ドラマ/シリーズ、日本アニメ、公開年）。 */
+/** カードのタグ（映画/ドラマ/シリーズ、アニメ＝日本アニメのみ、公開年）。 */
 export function cardTags(
   mediaType: MediaType,
   isJapaneseAnime: boolean | null | undefined,
@@ -43,7 +43,8 @@ export function cardTags(
   genreIds?: GenreIds,
 ): CardTag[] {
   const tags: CardTag[] = [{ kind: 'media', label: baseMediaLabel(mediaType, isJapaneseAnime, genreIds) }];
-  if (isJapaneseAnime === true) tags.push({ kind: 'anime', label: '日本アニメ' });
+  // 見た目は媒体タグと同じ（kind: 'media'）。判定・絞り込みは従来どおり日本アニメ限定。
+  if (isJapaneseAnime === true) tags.push({ kind: 'media', label: 'アニメ' });
   if (year !== null) tags.push({ kind: 'year', label: String(year) });
   return tags;
 }
@@ -53,8 +54,8 @@ export const OVERVIEW_UNAVAILABLE = '日本語のあらすじはまだ用意さ�
 
 /** カードの格付け枠。gold=8.5以上、silver=7.5以上（どちらも30件以上）。 */
 export type RatingTier = 'gold' | 'silver' | null;
-/** 星の段階。★=銅（評価あり・30件未満または7.5未満）、★★=銀、★★★=金。 */
-export type StarMedal = 'bronze' | 'silver' | 'gold';
+/** 星の色。★（評価あり・30件未満または7.5未満）と★★は銀、★★★だけ金。星の数（基準）は従来どおり。 */
+export type StarMedal = 'silver' | 'gold';
 export type StarCount = 1 | 2 | 3;
 
 export const TIER_MIN_VOTES = 30;
@@ -76,13 +77,13 @@ export interface RatingView {
   readonly tier: RatingTier;
 }
 
-const MEDAL_NAMES: Record<StarMedal, string> = { bronze: '銅', silver: '銀', gold: '金' };
+const MEDAL_NAMES: Record<StarMedal, string> = { silver: '銀', gold: '金' };
 
-/** 格付けから星の段階へ。評価があれば最低★1（銅）。 */
+/** 格付けから星の段階へ。評価があれば最低★1（銀）。 */
 export function starMedal(tier: RatingTier): { readonly stars: StarCount; readonly medal: StarMedal } {
   if (tier === 'gold') return { stars: 3, medal: 'gold' };
   if (tier === 'silver') return { stars: 2, medal: 'silver' };
-  return { stars: 1, medal: 'bronze' };
+  return { stars: 1, medal: 'silver' };
 }
 
 /** 格付け。件数が少ない評価は枠を付けない。 */

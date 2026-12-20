@@ -2,7 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { buildQueue, reshuffleQueue, resolveCurrentKey, type WorkKey } from '../src/domain/index';
-import { FLY_OUT_DURATION_MS, FLY_OUT_EASING, flyOutPlan } from '../src/ui/app';
+import {
+  FLY_OUT_DURATION_MS,
+  FLY_OUT_EASING,
+  OVERVIEW_READ_LINE,
+  OVERVIEW_TITLE_MARGIN,
+  flyOutPlan,
+  overviewRevealTop,
+} from '../src/ui/app';
 import appSource from '../src/ui/app.ts?raw';
 
 const stylesCss = readFileSync(fileURLToPath(new URL('../src/styles.css', import.meta.url)), 'utf8');
@@ -147,7 +154,7 @@ describe('探す画面の操作ボタン', () => {
     expect(stylesCss).toMatch(/\.act\.skip\s*\{[^}]*justify-content:\s*center/);
   });
 
-  it('右上の評価はD案: 帯・枠・背景なしで星だけを水平に、21px・間隔4px・銅銀金・濃い細い影', () => {
+  it('右上の評価はD案: 帯・枠・背景なしで星だけを水平に、21px・間隔4px・★/★★銀・★★★金・濃い細い影', () => {
     const block = (sel: string): string => stylesCss.match(new RegExp(`\\n${sel.replace(/[.]/g, '\\.')} \\{[^}]*\\}`))![0];
     const ribbon = block('.rating-ribbon');
     expect(ribbon).toMatch(/top: 18px;/);
@@ -158,13 +165,17 @@ describe('探す画面の操作ボタン', () => {
     expect(ribbon).not.toMatch(/rotate|transform|right: -/);
     expect(stylesCss).not.toMatch(/--ribbon-bg|--ribbon-line/);
     const stars = block('.rating-ribbon .stars');
-    expect(stars).toMatch(/--star-color: #e49b73;/);
+    // ★1も★2と同じ銀（#e3eaf1）。銅色は使わない。
+    expect(stars).toMatch(/--star-color: #e3eaf1;/);
+    expect(stylesCss).not.toMatch(/#e49b73|#c07a3e|#9a5a24|bronze/);
+    expect(block('.rating .stars')).toMatch(/--star-color: #6b7079;/);
+    expect(block('.rating .stars-silver')).toMatch(/--star-color: #6b7079;/);
     expect(stars).toMatch(/gap: 4px;/);
     expect(stars).toMatch(/filter: drop-shadow\(0 0 0\.75px rgba\(10, 8, 6, 0\.95\)\)/);
     expect(block('.rating-ribbon .stars-silver')).toMatch(/--star-color: #e3eaf1;/);
     expect(block('.rating-ribbon .stars-gold')).toMatch(/--star-color: #ffce57;/);
     expect(block('.rating-ribbon .star')).toMatch(/width: 21px;\s*height: 21px;/);
-    // 読み上げ（星の数と銅銀金）と詳細の点数・件数は保持。
+    // 読み上げ（星の数と銀・金）と詳細の点数・件数は保持。
     const fn = appSource.slice(appSource.indexOf('private ratingRibbon('), appSource.indexOf('private netflixAnchor('));
     expect(fn).toContain("role: 'img'");
     expect(fn).toContain("'aria-label': r.starLabel");
@@ -186,6 +197,11 @@ describe('探す画面の操作ボタン', () => {
     expect(stylesCss).toContain('.rating-ribbon {');
   });
 
+  it('アニメタグは媒体タグと同じ見た目（専用の色・枠のCSSが無い）', () => {
+    expect(stylesCss).not.toMatch(/\.tag-anime/);
+    expect(appSource).toContain('h(\'li\', { class: `tag tag-${t.kind}` }, t.label)');
+  });
+
   it('送り出しは減速モーション設定では使わず、busy中の再操作を止める', () => {
     expect(appSource).toContain('!prefersReducedMotion()');
     expect(appSource).toMatch(/if \(this\.busy \|\| !storage \|\| !snap \|\| !key/);
@@ -196,5 +212,70 @@ describe('探す画面の操作ボタン', () => {
     expect(filterFn).toMatch(/filter === this\.filter\) return;[\s\S]*this\.reshuffleDeck\(\)/);
     const genreFn = appSource.slice(appSource.indexOf('private changeGenre'), appSource.indexOf('private resetFilters'));
     expect(genreFn).toMatch(/genre === this\.genre\) return;[\s\S]*this\.reshuffleDeck\(\)/);
+  });
+});
+
+describe('あらすじ展開時の自動スクロール（モバイル想定）', () => {
+  // 390x700相当の画面。カードはポスター後に本文が来るので、展開直後は本文がかなり下にある。
+  const base = { scrollY: 0, viewportHeight: 700, titleTop: 520, overviewTop: 600, maxScroll: 2000 };
+
+  it('本文冒頭を画面上部2割付近へ、タイトルとタグは画面内に残す', () => {
+    const top = overviewRevealTop(base)!;
+    expect(top).toBe(600 - 700 * OVERVIEW_READ_LINE);
+    expect(600 - top).toBeCloseTo(140); // 本文冒頭は上から2割
+    expect(520 - top).toBeGreaterThanOrEqual(OVERVIEW_TITLE_MARGIN); // タイトルは切れない
+  });
+
+  it('タイトル＋タグが高いときはタイトルを切らない側を優先する', () => {
+    const top = overviewRevealTop({ ...base, titleTop: 400, overviewTop: 600 })!;
+    expect(top).toBe(400 - OVERVIEW_TITLE_MARGIN);
+    expect(600 - top).toBeGreaterThan(140);
+  });
+
+  it('既にスクロール済みでも絶対位置で計算し、上端で切れたタイトルは戻す', () => {
+    expect(overviewRevealTop({ ...base, scrollY: 300, titleTop: 220, overviewTop: 300 })).toBe(300 + 300 - 140);
+    const up = overviewRevealTop({ ...base, scrollY: 500, titleTop: -40, overviewTop: 40 })!;
+    expect(up).toBe(400); // 本文冒頭を140pxの位置へ戻す
+    expect(-40 + (500 - up)).toBeGreaterThanOrEqual(OVERVIEW_TITLE_MARGIN);
+  });
+
+  it('短い本文（文書が短い）でも届く範囲で少しだけ動き、範囲外へは出さない', () => {
+    expect(overviewRevealTop({ ...base, maxScroll: 120 })).toBe(120);
+    expect(overviewRevealTop({ ...base, maxScroll: 0 })).toBeNull();
+    expect(overviewRevealTop({ ...base, titleTop: 5, overviewTop: 60, scrollY: 0 })).toBeNull();
+  });
+
+  it('ほぼ目標位置なら動かさない。不正な値では動かさない', () => {
+    expect(overviewRevealTop({ ...base, scrollY: 460, titleTop: 60, overviewTop: 141 })).toBeNull();
+    expect(overviewRevealTop({ ...base, viewportHeight: 0 })).toBeNull();
+    expect(overviewRevealTop({ ...base, overviewTop: Number.NaN })).toBeNull();
+  });
+
+  const reveal = appSource.slice(appSource.indexOf('private revealTicket('), appSource.indexOf('private focusFid('));
+
+  it('開く時だけレイアウト確定後（2フレーム後）に滑らかに、reduced-motionでは即時', () => {
+    const open = reveal.slice(reveal.indexOf('if (expanded)'), reveal.indexOf('} else {'));
+    expect(open).toMatch(/requestAnimationFrame\(\(\) => \{\s*this\.revealFrame = requestAnimationFrame/);
+    expect(open).toContain('overviewRevealTop(');
+    expect(open).toContain("behavior: prefersReducedMotion() ? 'instant' : 'smooth'");
+    expect(open).toContain('window.visualViewport?.height');
+    // 別作品への切替・折りたたみ後は古い予約で動かさない。
+    expect(open).toMatch(/this\.expandedKey !== key \|\| !card\.isConnected\) return;/);
+    const close = reveal.slice(reveal.indexOf('} else {'), reveal.indexOf('private keepCardTopVisible('));
+    expect(close).not.toContain('smooth');
+    expect(close).toContain("behavior: 'instant'");
+  });
+
+  it('展開ボタンのfocusはスクロールさせない（focusによるジャンプ防止）', () => {
+    expect(appSource).toMatch(/this\.render\(\);\s*this\.focusFid\('expand'\);\s*this\.revealTicket\(!expanded\);/);
+    expect(appSource).toContain("el?.focus({ preventScroll: fid.startsWith('shelf-') && fid !== 'shelf-heading' ? false : true })");
+  });
+
+  it('次の作品・取り消しで差し替えたカードは先頭が切れないよう戻し、保留中の展開スクロールを取り消す', () => {
+    const keep = reveal.slice(reveal.indexOf('private keepCardTopVisible('));
+    expect(keep).toContain('cancelAnimationFrame(this.revealFrame)');
+    expect(keep).toMatch(/if \(top < 0\) window\.scrollTo/);
+    expect(appSource).toMatch(/if \(result\.ok\) this\.keepCardTopVisible\(\);\s*this\.scheduleRefill\(\);/);
+    expect(appSource).toMatch(/this\.keepCardTopVisible\(\);\s*this\.focusFid\('card'\);/);
   });
 });

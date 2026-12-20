@@ -886,11 +886,6 @@ select:disabled {
   font-size: 0.75rem;
 }
 
-.ticket .tag-anime {
-  border-color: rgb(255 170 150 / 0.6);
-  color: #ffd2c6;
-}
-
 .ticket .tag-year {
   color: #eadfcb;
 }
@@ -986,11 +981,6 @@ select:disabled {
   line-height: 1.4;
   color: var(--ink);
   white-space: nowrap;
-}
-
-.tag-anime {
-  border-color: var(--vermilion);
-  color: var(--vermilion);
 }
 
 .tag-year {
@@ -1240,9 +1230,9 @@ select:disabled {
   }
 }
 
-/* ---------- 描画した星（1〜3個・空星なし。★銅 ★★銀 ★★★金。clip-pathの星形） ---------- */
+/* ---------- 描画した星（1〜3個・空星なし。★と★★は銀、★★★だけ金。clip-pathの星形） ---------- */
 .stars {
-  --star-color: #c07a3e;
+  --star-color: #dfe3e8;
   display: inline-flex;
   gap: 2px;
   flex: none;
@@ -1268,9 +1258,9 @@ select:disabled {
   background: var(--star-color);
 }
 
-/* 詳細の明るい背景では濃いめの色にする。 */
+/* 詳細の明るい背景では濃いめの色にする（★1も★2と同じ銀）。 */
 .rating .stars {
-  --star-color: #9a5a24;
+  --star-color: #6b7079;
   margin-right: 4px;
   filter: none;
 }
@@ -1287,7 +1277,7 @@ select:disabled {
 /*
  * 角から上・右18pxの内側に、21pxの五芒星を間隔4pxで水平に並べる（最大3個で幅71px）。
  * 回転も負のオフセットも使わないので、カードの角丸・overflowで星が切れない。
- * 色は銅・銀・金。淡い画像の上でも形が分かるよう、濃く細い影で縁取る（親のfilterなのでclip-pathに切られない）。
+ * 色は★・★★が銀（#e3eaf1）、★★★だけ金。淡い画像の上でも形が分かるよう、濃く細い影で縁取る（親のfilterなのでclip-pathに切られない）。
  */
 .rating-ribbon {
   position: absolute;
@@ -1308,7 +1298,7 @@ select:disabled {
 }
 
 .rating-ribbon .stars {
-  --star-color: #e49b73;
+  --star-color: #e3eaf1;
   gap: 4px;
   filter: drop-shadow(0 0 0.75px rgba(10, 8, 6, 0.95)) drop-shadow(0 1px 1.5px rgba(10, 8, 6, 0.7));
 }
