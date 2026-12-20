@@ -406,6 +406,60 @@ describe('CloudRefill Cron（scheduled）', () => {
     expect(s.calls).toHaveLength(0);
   });
 
+  // EXP = JST 2026-12-20 12:00。期限当日=12-20、前日=12-19。
+  const at = (d: string, hms: string) => Date.parse(`${d}T${hms}+09:00`);
+  const dayOf = (s: ReturnType<typeof setup>, d: string) => s.store.dump()[KEYS.day(d)] as { normal: number } | undefined;
+
+  it('期限当日: 通常・ジャンルの追加は上流0で429（Retry-Afterは期限まで）、当日18回を温存', async () => {
+    const now = at('2026-12-20', '00:00:00');
+    const s = setup({ now });
+    for (const out of [await s.r.handle(BASE, 'all'), await s.r.handle(BASE, 'tv', 80)]) {
+      expect(out).toEqual({ status: 429, error: 'catalog_expiring', retryAfterSec: Math.ceil((EXP - now) / 1000) });
+    }
+    expect(s.calls).toHaveLength(0);
+    expect(dayOf(s, '2026-12-20')).toBeUndefined();
+    expect(s.store.dump()[KEYS.refillSeed]).toEqual(SEED); // 既存版は期限まで閲覧可
+  });
+
+  it('前日（JST 23:59台）は通常どおり追加できる', async () => {
+    const s = setup({ now: at('2026-12-19', '23:59:00') });
+    const out = await s.r.handle(BASE, 'all');
+    expect(out.status).toBe(200);
+    expect(s.calls).toHaveLength(3);
+    expect(dayOf(s, '2026-12-19')).toMatchObject({ normal: 3 });
+  });
+
+  it('期限当日でも遅れたクライアント（behind）には上流なしで最新版を返す', async () => {
+    const s = setup({ now: at('2026-12-19', '20:00:00') });
+    await s.r.handle(BASE, 'all');
+    s.setClock(at('2026-12-20', '09:00:00'));
+    const behind = await s.r.handle(BASE, 'all');
+    expect(behind.status).toBe(200);
+    expect(JSON.parse(behind.body!).version).toBe(`${BASE}.r1`);
+    expect((await s.r.handle(`${BASE}.r1`, 'all')).status).toBe(429);
+    expect(s.calls).toHaveLength(3);
+    expect(dayOf(s, '2026-12-20')).toBeUndefined();
+  });
+
+  it('処理中にJST日付を跨いだら予約時点で止め、期限当日の枠を使わない', async () => {
+    // 1回目の予約は前日、2回目は当日になる（上流応答で+1.5秒）。
+    const a = setup({ now: at('2026-12-19', '23:59:59') });
+    const out = await a.r.handle(BASE, 'all');
+    expect(out.status).toBe(200); // 前日分の1ページだけで部分追記
+    expect(a.calls).toHaveLength(1);
+    expect(dayOf(a, '2026-12-19')).toMatchObject({ normal: 1 });
+    expect(dayOf(a, '2026-12-20')).toBeUndefined();
+    // 送信間隔待ちで最初の予約が当日になる場合は上流0で429。
+    const startB = at('2026-12-19', '23:59:59.500');
+    const b = setup({ now: startB });
+    b.store.transaction((tx) => tx.put(KEYS.lastSendAt, startB));
+    const outB = await b.r.handle(BASE, 'all');
+    expect(outB).toMatchObject({ status: 429, error: 'catalog_expiring' });
+    expect(outB.retryAfterSec).toBeGreaterThan(11 * 3600);
+    expect(b.calls).toHaveLength(0);
+    expect(dayOf(b, '2026-12-20')).toBeUndefined();
+  });
+
   it('取り置き付きの処理に手動要求は合流しない（手動は直列化後に最新版を受け取る）', async () => {
     const s = setup();
     setDay(s, NORMAL_JOB_LIMIT - 4);

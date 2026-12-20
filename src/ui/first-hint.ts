@@ -1,9 +1,11 @@
 // 初回訪問時だけ、最初の操作できるカードに重ねる短いスワイプ案内。
-// 表示専用：pointer-eventsなし・カードのtransformや判断・保存・補充には触れない。
+// 表示専用：pointer-eventsなし・カードのtransformや判断・保存・補充には触れない（カードの小さな揺れはCSSの個別translate/rotateのみ）。
 import { h } from './dom';
 
 export const FIRST_HINT_DURATION_MS = 4200;
-export const FIRST_HINT_TEXT = '気になる作品は右にスワイプして「あとで観る」へ';
+/** 意味の区切りで2行（360px幅でも1文字だけの孤立や題名との重なりを出さない）。 */
+export const FIRST_HINT_LINES = ['気になる作品は右にスワイプ', '「あとで観る」に追加'] as const;
+export const FIRST_HINT_TEXT = FIRST_HINT_LINES.join('');
 
 type KV = Pick<Storage, 'getItem' | 'setItem'>;
 
@@ -16,7 +18,7 @@ export function firstHintElement(reduced: boolean): HTMLElement {
     'div',
     { class: reduced ? 'first-hint still' : 'first-hint', 'aria-hidden': 'true', 'data-first-hint': '' },
     h('span', { class: 'first-hint-mark' }, h('span', { class: 'first-hint-heart' }, '♥'), h('span', { class: 'first-hint-arrow' }, '→')),
-    h('span', { class: 'first-hint-text' }, FIRST_HINT_TEXT),
+    h('span', { class: 'first-hint-text' }, ...FIRST_HINT_LINES.map((line) => h('span', { class: 'first-hint-line' }, line))),
   );
 }
 

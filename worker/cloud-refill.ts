@@ -148,6 +148,16 @@ function untilNextJstMidnight(now: number): number {
   return Date.parse(`${toJstDate(now)}T00:00:00+09:00`) + DAY_MS - now;
 }
 
+/** 版が今日（JST）中に期限切れになるか。そうなら次の初回取得（最大18回）のため今日の枠を使わない。 */
+export function expiresBeforeNextJstMidnight(expiresAtMs: number, now: number): boolean {
+  return expiresAtMs < now + untilNextJstMidnight(now);
+}
+
+/** 期限当日の追加を断る429。期限が来て新しい版が出るまで待たせる。 */
+function expiringReply(expiresAtMs: number, now: number): RefillReply {
+  return { status: 429, error: 'catalog_expiring', retryAfterSec: secs(expiresAtMs - now) };
+}
+
 function normalCap(reserve: number): number {
   return NORMAL_JOB_LIMIT - reserve;
 }
@@ -293,7 +303,7 @@ export class CloudRefill {
     const resolved = await this.resolveLatest();
     if (resolved.kind !== 'ok' || resolved.latest === null) return { kind: 'skip', reason: 'no_latest' };
     // 今日（JST）中に期限が来る版なら、次の初回バッチ用に今日の通常枠を残す。
-    if (resolved.latest.expiresAtMs < now + untilNextJstMidnight(now)) return { kind: 'skip', reason: 'expiring_today' };
+    if (expiresBeforeNextJstMidnight(resolved.latest.expiresAtMs, now)) return { kind: 'skip', reason: 'expiring_today' };
     const reply = await this.handle(resolved.latest.version, 'all', null, { reserveNormal: reserve });
     return { kind: 'refill', reply };
   }
@@ -325,6 +335,8 @@ export class CloudRefill {
     const pre = store.transaction((tx): RefillReply | null => {
       const now = this.deps.now();
       if (jobRunning(tx)) return { status: 503, error: 'busy', retryAfterSec: 30 };
+      // 今日中に期限切れになる版には上流を使わない（期限後の初回取得に今日の18回を残す。behind要求は上で最新を返済み）。
+      if (expiresBeforeNextJstMidnight(latest.expiresAtMs, now)) return expiringReply(latest.expiresAtMs, now);
       const nb = num(tx, KEYS.notBefore);
       if (now < nb) return { status: 429, error: 'rate_limited', retryAfterSec: secs(nb - now) };
       const day = tx.get(KEYS.day(toJstDate(now))) as DayRecord | undefined;
@@ -336,6 +348,7 @@ export class CloudRefill {
     if (pre !== null) return pre;
 
     let adapter: TmdbAdapter | null = null;
+    let expiringAt: number | null = null;
     const discover = async (r: Parameters<Parameters<typeof refillCatalog>[0]['discover']>[0]): Promise<RefillDiscoverOutcome> => {
       // 最短送信間隔を守る（直列化しているのでここで待ってよい）。
       const wait = store.transaction((tx) => num(tx, KEYS.lastSendAt) + MIN_SEND_INTERVAL_MS - this.deps.now());
@@ -346,6 +359,11 @@ export class CloudRefill {
         const nb = num(tx, KEYS.notBefore);
         if (now < nb) return { ok: false, reason: 'rate_limited', retryAt: nb };
         if (now < num(tx, KEYS.lastSendAt) + MIN_SEND_INTERVAL_MS) return { ok: false, reason: 'budget' };
+        // 処理中にJST日付を跨いで期限当日になった場合も予約時点で止める。
+        if (expiresBeforeNextJstMidnight(latest.expiresAtMs, now)) {
+          expiringAt = now;
+          return { ok: false, reason: 'budget' };
+        }
         const date = toJstDate(now);
         const day = (tx.get(KEYS.day(date)) as DayRecord | undefined) ?? { date, total: 0, normal: 0, verify: 0 };
         if (day.normal + 1 > normalCap(reserve) || day.total + 1 > DAILY_LIMIT) return { ok: false, reason: 'budget' };
@@ -438,6 +456,7 @@ export class CloudRefill {
     if (result.kind === 'exhausted') return { status: 204 };
     switch (result.reason) {
       case 'budget':
+        if (expiringAt !== null) return expiringReply(cur.expiresAtMs, expiringAt);
         return { status: 429, error: 'daily_limit', retryAfterSec: secs(untilNextJstMidnight(this.deps.now())) };
       case 'rate_limited':
         return { status: 429, error: 'rate_limited', retryAfterSec: secs((result.retryAt ?? this.deps.now() + 60_000) - this.deps.now()) };

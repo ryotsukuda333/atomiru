@@ -723,13 +723,15 @@ select:disabled {
    再描画では同じ要素を付け直し、--hint-elapsed（負のdelay）で続きから再生する。 */
 .first-hint {
   --hint-elapsed: 0ms;
+  /* カードの上下中央付近（下端の題名と重ならない）。 */
   position: absolute;
+  inset-block: 0;
   inset-inline: 12px;
-  bottom: 18%;
   z-index: 2;
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 10px;
   pointer-events: none;
   user-select: none;
@@ -764,6 +766,38 @@ select:disabled {
   font-size: 0.9375rem;
   line-height: 1.5;
   text-align: center;
+}
+
+/* 意味の区切りで2行。行内は語の途中で折らず、収まらない時だけ折り返す（1文字だけの孤立を防ぐ）。 */
+.first-hint-line {
+  display: block;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+/* 実カードもほんの少し右へ動いて戻る（2回）。個別のtranslate/rotateだけを使い、transform（入場・ドラッグ・送り出し）には触れない。
+   案内が消える（入力・時間切れ）と:hasが外れて即解除。横スクロールはhtml/bodyのoverflow-x: clipで出ない。 */
+@media (prefers-reduced-motion: no-preference) {
+  .swipe-stage:has(> .first-hint:not(.still)) > .ticket:not(.ticket-peek):not(.dragging):not(.leaving) {
+    animation: first-hint-card-nudge 1400ms ease-in-out 300ms 2 both;
+  }
+
+  .swipe-stage:has(> .first-hint:not(.still)) > .ticket.enter:not(.ticket-peek):not(.dragging):not(.leaving) {
+    animation: ticket-enter 120ms ease-out, first-hint-card-nudge 1400ms ease-in-out 300ms 2 both;
+  }
+}
+
+@keyframes first-hint-card-nudge {
+  0%,
+  100% {
+    translate: 0 0;
+    rotate: 0deg;
+  }
+  45%,
+  60% {
+    translate: 12px 0;
+    rotate: 1deg;
+  }
 }
 
 @keyframes first-hint-lean {

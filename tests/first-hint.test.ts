@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   FIRST_HINT_DURATION_MS,
+  FIRST_HINT_LINES,
   FIRST_HINT_TEXT,
   FirstSwipeHint,
   firstHintKey,
@@ -159,6 +160,14 @@ describe('初回スワイプ案内', () => {
     expect(FIRST_HINT_TEXT).toContain('あとで観る');
     expect(FIRST_HINT_TEXT.length).toBeLessThanOrEqual(30);
   });
+
+  it('文言は意味の区切りで2行（「」のカギ括弧）、各行は短い', () => {
+    expect(FIRST_HINT_LINES).toEqual(['気になる作品は右にスワイプ', '「あとで観る」に追加']);
+    expect(FIRST_HINT_TEXT).toBe(FIRST_HINT_LINES.join(''));
+    // 360px幅（ステージ内側約312px・15px字）でも1行に収まる長さ。
+    for (const line of FIRST_HINT_LINES) expect(line.length).toBeLessThanOrEqual(14);
+    expect(FIRST_HINT_TEXT).not.toMatch(/[『』]/);
+  });
 });
 
 describe('初回案内の組み込み（回帰）', () => {
@@ -176,6 +185,38 @@ describe('初回案内の組み込み（回帰）', () => {
     expect(stylesCss).toMatch(/@keyframes first-hint-lean[\s\S]*?rotate\(10deg\)/);
     expect(stylesCss).toMatch(/\.first-hint\.still,\s*\.first-hint\.still \.first-hint-mark \{\s*animation: none;/);
     expect(stylesCss).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*\.first-hint,\s*\.first-hint \.first-hint-mark \{\s*animation: none;/);
-    expect(stylesCss).not.toMatch(/\.ticket[^{]*\.first-hint|\.first-hint[^{]*\.ticket/);
+    // 案内の層自体はカードの中に置かない（カードを動かすのは下の:hasセレクタだけ）。
+    expect(stylesCss).not.toMatch(/\.ticket[^{]*\.first-hint/);
+  });
+
+  it('CSS: 案内はカードの上下中央付近、行は語の途中で折らない（「る」の孤立・題名との重なり回帰）', () => {
+    const block = stylesCss.match(/\.first-hint \{[^}]*\}/)?.[0] ?? '';
+    expect(block).toContain('inset-block: 0');
+    expect(block).toContain('justify-content: center');
+    expect(block).not.toMatch(/bottom:/);
+    const line = stylesCss.match(/\.first-hint-line \{[^}]*\}/)?.[0] ?? '';
+    expect(line).toContain('display: block');
+    expect(line).toContain('word-break: keep-all');
+    expect(line).toContain('overflow-wrap: anywhere');
+  });
+
+  it('CSS: 実カードも右へ少し動いて戻る（個別translate/rotate・transform不使用・動きを減らす設定では無し）', () => {
+    const media = stylesCss.match(/@media \(prefers-reduced-motion: no-preference\) \{[\s\S]*?\n\}/)?.[0] ?? '';
+    const sel = '.swipe-stage:has(> .first-hint:not(.still)) > .ticket';
+    expect(media).toContain(`${sel}:not(.ticket-peek):not(.dragging):not(.leaving) {\n    animation: first-hint-card-nudge 1400ms ease-in-out 300ms 2 both;`);
+    // 入場アニメーションを上書きで消さない。
+    expect(media).toContain(`${sel}.enter:not(.ticket-peek):not(.dragging):not(.leaving) {\n    animation: ticket-enter 120ms ease-out, first-hint-card-nudge`);
+    // 揺れのルールはこのmedia内だけ。
+    expect(stylesCss.replace(media, '')).not.toMatch(/animation:[^;]*first-hint-card-nudge/);
+    const kf = stylesCss.match(/@keyframes first-hint-card-nudge \{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(kf).not.toContain('transform');
+    const xs = [...kf.matchAll(/translate: (-?\d+)px 0/g)].map((m) => Number(m[1]));
+    expect(xs.length).toBeGreaterThan(0);
+    for (const x of xs) expect(x).toBeGreaterThanOrEqual(0);
+    for (const x of xs) expect(x).toBeLessThanOrEqual(12);
+    for (const m of kf.matchAll(/rotate: (-?[\d.]+)deg/g)) expect(Math.abs(Number(m[1]))).toBeLessThanOrEqual(1);
+    expect(kf).toMatch(/0%,\s*100% \{\s*translate: 0 0;\s*rotate: 0deg;/);
+    // 横スクロールを出さない。
+    expect(stylesCss).toContain('overflow-x: clip');
   });
 });
