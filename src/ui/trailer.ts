@@ -238,10 +238,9 @@ export class TrailerController {
   constructor(private readonly env: TrailerEnv) {
     this.unwatchGlobal = env.watchGlobal({
       recheck: () => this.evaluate(),
-      connection: () => {
-        this.stop();
-        this.evaluate();
-      },
+      // Chromeは同一回線の速度/rtt変動でもchangeを発火する。条件を再判定し、
+      // 許可が続く限り待機・ロード中・再生中を維持、不許可になれば即停止する。
+      connection: () => this.evaluate(),
       hide: () => this.stop(),
     });
   }

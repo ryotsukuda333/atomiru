@@ -335,7 +335,10 @@ describe('TrailerController', () => {
       ['ended', (_f, _c, p) => p.events.onStateChange!({ data: YT_STATE.ENDED })],
       ['error', (_f, _c, p) => p.events.onError!()],
       ['hide', (f) => f.global().hide()],
-      ['connection', (f) => f.global().connection()],
+      ['connection-disallowed', (f) => {
+        f.state.allowed = false; // Wi-Fi限定で圏外・不明、saveData=true 等
+        f.global().connection();
+      }],
       ['mode-off', (f) => {
         f.state.allowed = false;
         f.global().recheck();
@@ -354,6 +357,59 @@ describe('TrailerController', () => {
       expect(f.mounts[0]!.removed, name).toBe(true);
       expect(c.playing, name).toBe(false);
     }
+  });
+
+  it('T96回帰: 許可が続く接続変化（速度/rtt変動）では待機・ロード中・再生中を維持', async () => {
+    // 待機タイマー中
+    const f = fakeEnv();
+    const c = new TrailerController(f.env);
+    c.attach(target());
+    f.advance(2000);
+    f.global().connection();
+    f.advance(TRAILER_DELAY_MS - 2000);
+    expect(f.log).toEqual(['loadApi']);
+    // ロード中（API応答前）
+    f.global().connection();
+    expect(c.playing).toBe(true);
+    f.resolve();
+    await f.flush();
+    expect(f.log).toEqual(['loadApi', 'mount']);
+    const p = f.players[0]!;
+    p.events.onReady!();
+    p.events.onStateChange!({ data: YT_STATE.PLAYING });
+    // 再生中
+    f.global().connection();
+    f.global().connection();
+    expect(p.destroyed).toBe(false);
+    expect(f.mounts[0]!.removed).toBe(false);
+    expect(c.playing).toBe(true);
+    expect(f.log.filter((x) => x === 'loadApi')).toHaveLength(1);
+  });
+
+  it('T96回帰: 接続変化で不許可になればロード中も即停止、再生前は通信ゼロのまま', async () => {
+    // 再生前（待機中）に不許可 → 読み込まない
+    const f = fakeEnv();
+    const c = new TrailerController(f.env);
+    c.attach(target());
+    f.advance(1000);
+    f.state.allowed = false;
+    f.global().connection();
+    f.advance(60_000);
+    expect(f.log).toEqual([]);
+    expect(f.timers.size).toBe(0);
+
+    // ロード中に不許可 → 即停止し、遅れたAPI応答でもマウントしない
+    const g = fakeEnv();
+    const c2 = new TrailerController(g.env);
+    c2.attach(target());
+    g.advance(TRAILER_DELAY_MS);
+    g.state.allowed = false;
+    g.global().connection();
+    expect(c2.playing).toBe(false);
+    g.resolve();
+    await g.flush();
+    expect(g.log).toEqual(['loadApi']);
+    expect(g.players).toEqual([]);
   });
 
   it('読込タイムアウト（自動再生ブロック等）で破棄', async () => {
