@@ -6,10 +6,10 @@
 // NORMAL_DAILY_LIMIT（90/JST日）。カタログの期限当日は初回ジョブ用に未使用NORMAL_JOB_LIMIT（18）だけ残す。
 // 直列化・同一version要求の合流はこのクラスのインスタンス（=単一DO）内で行う。
 // 毎時CronはDiscover最大3回だけ。旧Cronの新規先頭1作品の複合照会（単社+予告）は廃止し、
-// 照会ロジック（createSoleLookup）とDayRecord.soleの互換は次の別処理のために保持する。
+// 照会ロジック（createSoleLookup）は毎5分の予告付与（enrich、独立1000/JST日枠。旧DayRecord.soleも合算）で使う。
 import { toJstDate } from '../src/domain/time';
 import type { Catalog, Filter, Work } from '../src/domain/types';
-import { MAX_CATALOG_BYTES, MAX_ITEMS, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
+import { MAX_CATALOG_BYTES, MAX_ITEMS, isSoleJpService, isYoutubeTrailerId, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
 import {
   DAILY_LIMIT,
   KEYS,
@@ -33,6 +33,7 @@ import {
   isRefillFilter,
   isRefillGenreFor,
   isValidCursors,
+  nextRefillVersion,
   parseRefillVersion,
   refillCatalog,
   type RefillCursors,
@@ -51,6 +52,48 @@ export const MANUAL_RESERVE_NORMAL = 3;
 /** このJST時刻以降のCronは手動分の取り置きを解いて余りを使う（22時台・23時台）。 */
 export const RESERVE_RELEASE_JST_HOUR = 22;
 export const MAX_REFILL_VERSION_CHARS = 64;
+/** 毎5分Cron（UTC分35以外）からDO binding経由でだけ呼ぶ予告/単社付与の内部ルート。公開ルートは無い。 */
+export const CRON_ENRICH_PATH = '/internal/cron-enrich';
+/** 予告付与ルートへ渡すcontroller.scheduledTime（ms）。 */
+export const SCHEDULED_TIME_HEADER = 'X-Scheduled-Time';
+/** 1回の予告付与Cronで照会する最大作品数。 */
+export const ENRICH_PER_RUN = 4;
+/** 予告付与の全ユーザー合計の送信予約上限（JST日・失敗込み・旧day.soleを含む）。通常90・検証80とは独立。 */
+export const ENRICH_DAILY_LIMIT = 1000;
+/** 同じ作品の照会失敗（429以外）をこの回数まで数え、達したら確認済み扱いで後続へ進む。 */
+export const ENRICH_MAX_FAILURES = 2;
+/** Cron 5分枠の長さ。 */
+export const CRON_SLOT_MS = 5 * 60 * 1000;
+/** 従来の毎時補充を行うUTC分。 */
+export const HOURLY_REFILL_UTC_MINUTE = 35;
+/** 予告付与の進捗（系列・確認済み作品key・失敗回数）。DO内部だけに置き、期限で消す。 */
+export const ENRICH_PROGRESS_KEY = 'enrich:progress';
+/** 予告付与の日次送信予約数（JST日ごと）。 */
+export const ENRICH_DAY_PREFIX = 'enrich:day:';
+/** 最後に処理を始めたCron 5分枠の番号（重複Cronの永続抑止）。 */
+export const ENRICH_LAST_SLOT_KEY = 'enrich:lastSlot';
+
+export interface EnrichProgress {
+  base: string;
+  expiresAtMs: number;
+  /** 確認済み（付与・両方なし・失敗上限）の作品key。 */
+  done: string[];
+  /** 429以外の失敗回数（上限未満のもの）。 */
+  failed: Record<string, number>;
+}
+
+export function enrichDayKey(date: string): string {
+  return `${ENRICH_DAY_PREFIX}${date}`;
+}
+
+/** scheduledTimeのUTC分が35なら従来の毎時補充、それ以外は予告付与。 */
+export function cronRouteFor(scheduledTimeMs: number): 'refill' | 'enrich' {
+  return new Date(scheduledTimeMs).getUTCMinutes() === HOURLY_REFILL_UTC_MINUTE ? 'refill' : 'enrich';
+}
+
+export type EnrichOutcome =
+  | { readonly kind: 'skip'; readonly reason: string }
+  | { readonly kind: 'enriched'; readonly checked: number; readonly changed: number; readonly stopped: string | null };
 const DAY_MS = 24 * 60 * 60 * 1000;
 const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
 
@@ -173,6 +216,12 @@ function soleUsed(day: DayRecord): number {
   return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0;
 }
 
+/** 予告付与のJST日の使用数（専用カウンター＋旧day.sole）。 */
+function enrichUsed(tx: StoreTx, date: string): number {
+  const day = tx.get(KEYS.day(date)) as DayRecord | undefined;
+  return num(tx, enrichDayKey(date)) + (day === undefined ? 0 : soleUsed(day));
+}
+
 /** 補充が使える通常枠の上限（手動/Cronの取り置きを除く。期限当日は初回用18も除く）。 */
 export function normalCap(reserve: number, expiringToday = false): number {
   return NORMAL_DAILY_LIMIT - reserve - (expiringToday ? INITIAL_JOB_RESERVE_NORMAL : 0);
@@ -209,6 +258,13 @@ export function purgeExpiredRefill(tx: StoreTx, now: number): void {
     const g = tx.get(k) as Partial<GenreCursorRecord> | undefined;
     if (typeof g?.expiresAtMs !== 'number' || !(now < g.expiresAtMs) || seedBase === null || g.base !== seedBase) tx.delete(k);
   }
+  // 予告付与の進捗: 期限切れ・種なし・別系列を消す（r番号の変化では消さない）。日次予約数は今日（JST）以外を消す。
+  const ep = tx.get(ENRICH_PROGRESS_KEY) as Partial<EnrichProgress> | undefined;
+  if (ep !== undefined && (typeof ep.expiresAtMs !== 'number' || !(now < ep.expiresAtMs) || seedBase === null || ep.base !== seedBase)) {
+    tx.delete(ENRICH_PROGRESS_KEY);
+  }
+  const today = enrichDayKey(toJstDate(now));
+  for (const k of tx.keys(ENRICH_DAY_PREFIX)) if (k !== today) tx.delete(k);
 }
 
 /** 残っているrefill種・状態・ジャンル別カーソルの最も早い期限（alarm用）。 */
@@ -217,7 +273,8 @@ export function nextRefillExpiry(store: CoordinatorStore): number | null {
     const a = (tx.get(KEYS.refillSeed) as RefillSeed | undefined)?.expiresAtMs;
     const b = (tx.get(KEYS.refillState) as RefillState | undefined)?.expiresAtMs;
     const gs = tx.keys(GENRE_CURSOR_PREFIX).map((k) => (tx.get(k) as Partial<GenreCursorRecord> | undefined)?.expiresAtMs);
-    const xs = [a, b, ...gs].filter((x): x is number => typeof x === 'number' && Number.isFinite(x));
+    const e = (tx.get(ENRICH_PROGRESS_KEY) as Partial<EnrichProgress> | undefined)?.expiresAtMs;
+    const xs = [a, b, e, ...gs].filter((x): x is number => typeof x === 'number' && Number.isFinite(x));
     return xs.length === 0 ? null : Math.min(...xs);
   });
 }
@@ -520,9 +577,187 @@ export class CloudRefill {
   }
 
   /**
+   * 毎5分Cron（UTC分35以外）1回分の予告/単社付与。補充（run）と同じ直列チェーンで実行し巻き戻しを防ぐ。
+   * 最新版（DO状態かKV）の全作品を先頭から、同じ系列で未確認のものだけ最大ENRICH_PER_RUN件、
+   * 既存の複合照会（providersAndTrailer）1回ずつで公式予告と単社判定を独立に付与する。
+   * 予約は enrich:day:{JST日}（旧day.soleも合算してENRICH_DAILY_LIMIT）と共有lastSendAt/notBeforeだけを使い、
+   * 通常枠・検証枠は動かさない。変更があれば1回だけr番号を進めて保存し、KVへ反映（期限・時刻は維持）。
+   */
+  enrich(scheduledTimeMs: number): Promise<EnrichOutcome> {
+    const p = this.chain
+      .then(() => this.runEnrich(scheduledTimeMs))
+      .catch((): EnrichOutcome => ({ kind: 'skip', reason: 'error' }));
+    this.chain = p;
+    return p;
+  }
+
+  private async runEnrich(scheduledTimeMs: number): Promise<EnrichOutcome> {
+    const { store } = this.deps;
+    const skip = (reason: string): EnrichOutcome => ({ kind: 'skip', reason });
+    if (!this.deps.gate.enabled) return skip('upstream_disabled');
+    const now = this.deps.now();
+    if (!Number.isFinite(now) || !Number.isSafeInteger(scheduledTimeMs) || Math.abs(now - scheduledTimeMs) > DAY_MS) return skip('clock');
+    if (cronRouteFor(scheduledTimeMs) !== 'enrich') return skip('hourly_slot');
+    const slot = Math.floor(scheduledTimeMs / CRON_SLOT_MS);
+    // 同じ5分枠（またはそれ以前）の重複Cronは永続的に抑止する。枠番号は処理前に確定する。
+    const dup = store.transaction((tx): boolean => {
+      purgeExpiredRefill(tx, now);
+      const last = tx.get(ENRICH_LAST_SLOT_KEY);
+      if (typeof last === 'number' && Number.isFinite(last) && slot <= last) return true;
+      tx.put(ENRICH_LAST_SLOT_KEY, slot);
+      return false;
+    });
+    if (dup) return skip('duplicate');
+    const blocked = store.transaction((tx): string | null => {
+      if (jobRunning(tx)) return 'busy';
+      if (now < num(tx, KEYS.notBefore)) return 'rate_limited';
+      if (enrichUsed(tx, toJstDate(now)) >= ENRICH_DAILY_LIMIT) return 'budget';
+      return null;
+    });
+    if (blocked !== null) return skip(blocked);
+
+    const resolved = await this.resolveLatest();
+    if (resolved.kind !== 'ok' || resolved.latest === null) return skip('no_latest');
+    const latest = resolved.latest;
+    if (!(this.deps.now() < latest.expiresAtMs)) return skip('expired');
+    const parsed = parseCatalogJson(latest.body);
+    const series = parseRefillVersion(latest.version)?.base ?? null;
+    const next = nextRefillVersion(latest.version);
+    if (!parsed.ok || series === null || next === null) return skip('invalid_base');
+    const base = parsed.catalog;
+
+    const stored = store.transaction((tx) => tx.get(ENRICH_PROGRESS_KEY) as EnrichProgress | undefined);
+    const progress: EnrichProgress =
+      stored !== undefined && stored.base === series && Array.isArray(stored.done) && stored.failed !== null && typeof stored.failed === 'object'
+        ? { base: series, expiresAtMs: latest.expiresAtMs, done: [...stored.done], failed: { ...stored.failed } }
+        : { base: series, expiresAtMs: latest.expiresAtMs, done: [], failed: {} };
+    const doneSet = new Set(progress.done);
+    const targets = base.items.filter((w) => !doneSet.has(w.key)).slice(0, ENRICH_PER_RUN);
+    if (targets.length === 0) return skip('all_checked'); // 全件確認済み: 上流0
+
+    let adapter: TmdbAdapter | null = null;
+    // クロージャ内で更新するためholderに置く（undefined=未予約）。
+    const io: { reserveOut: RefillDiscoverOutcome | null | undefined } = { reserveOut: undefined };
+    let limited = false;
+    const lookup = this.createSoleLookup({
+      pace: async () => {
+        const wait = store.transaction((tx) => num(tx, KEYS.lastSendAt) + MIN_SEND_INTERVAL_MS - this.deps.now());
+        if (wait > 0) await this.deps.sleep(Math.min(wait, MIN_SEND_INTERVAL_MS));
+      },
+      reserve: () => {
+        io.reserveOut = this.reserveEnrich(series, latest.expiresAtMs);
+        return io.reserveOut;
+      },
+      adapter: () => (adapter ??= this.deps.createAdapter()),
+      backoff: (retryAt) => {
+        limited = true;
+        const at = typeof retryAt === 'number' && Number.isFinite(retryAt) ? retryAt : this.deps.now() + DAY_MS;
+        store.transaction((tx) => tx.put(KEYS.notBefore, Math.max(num(tx, KEYS.notBefore), at)));
+        return at;
+      },
+    });
+
+    const found = new Map<string, SoleLookup>();
+    let checked = 0;
+    let stopped: string | null = null;
+    for (const w of targets) {
+      io.reserveOut = undefined;
+      let r: SoleLookup | null;
+      try {
+        r = await lookup(w, base.providerIds[w.mediaType]);
+      } catch {
+        r = null;
+      }
+      const ro = io.reserveOut as RefillDiscoverOutcome | null | undefined;
+      if (ro !== null) {
+        // 予約できなかった（予算・429待機・jobRunning・系列変化）。何も数えず止める。
+        stopped = ro !== undefined && !ro.ok && ro.reason === 'rate_limited' ? 'rate_limited' : 'budget';
+        break;
+      }
+      checked++;
+      if (limited) {
+        stopped = 'rate_limited'; // 429: 共有notBeforeへ反映済み。この作品は未確認のまま即停止。
+        break;
+      }
+      if (r === null) {
+        // 失敗（429以外）。上限回数で確認済み扱いにし、後続が永久に止まらないようにする。
+        const n = (progress.failed[w.key] ?? 0) + 1;
+        if (n >= ENRICH_MAX_FAILURES) {
+          delete progress.failed[w.key];
+          progress.done.push(w.key);
+        } else progress.failed[w.key] = n;
+        continue;
+      }
+      found.set(w.key, r);
+      delete progress.failed[w.key];
+      progress.done.push(w.key);
+    }
+
+    // 付与（既存の有効値は照会で得られなければ維持）。1MiBを越える付与は捨てる。
+    let changed = 0;
+    let bytes = utf8ByteLength(JSON.stringify({ ...base, version: next }));
+    const items: Work[] = base.items.map((w) => {
+      const r = found.get(w.key);
+      if (r === undefined) return w;
+      const sole = isSoleJpService(r.soleJpService) && r.soleJpService !== w.soleJpService ? r.soleJpService : null;
+      const trailer = isYoutubeTrailerId(r.youtubeTrailerId) && r.youtubeTrailerId !== w.youtubeTrailerId ? r.youtubeTrailerId : null;
+      if (sole === null && trailer === null) return w;
+      const tagged: Work = { ...w, ...(sole !== null ? { soleJpService: sole } : {}), ...(trailer !== null ? { youtubeTrailerId: trailer } : {}) };
+      const delta = utf8ByteLength(JSON.stringify(tagged)) - utf8ByteLength(JSON.stringify(w));
+      if (bytes + delta > MAX_CATALOG_BYTES) return w;
+      bytes += delta;
+      changed++;
+      return tagged;
+    });
+    let out: { catalog: Catalog; body: string } | null = null;
+    if (changed > 0) {
+      const body = JSON.stringify({ ...base, version: next, items } satisfies Catalog);
+      const check = parseCatalogJson(body);
+      if (check.ok && utf8ByteLength(body) <= MAX_CATALOG_BYTES) out = { catalog: check.catalog, body };
+      else changed = 0;
+    }
+
+    const saved = store.transaction((tx): boolean => {
+      const t = this.deps.now();
+      if (!(t < latest.expiresAtMs)) return false;
+      const seedNow = tx.get(KEYS.refillSeed) as RefillSeed | undefined;
+      if (seedNow === undefined || parseRefillVersion(seedNow.version)?.base !== series) return false;
+      // 処理中に他経路で版が進んでいたら書かない（巻き戻し防止）。進捗も保存せず次回再確認する。
+      const st = tx.get(KEYS.refillState) as RefillState | undefined;
+      const current = st !== undefined && parseRefillVersion(st.version)?.base === series ? st.version : seedNow.version;
+      if (out !== null && current !== latest.version) return false;
+      if (out !== null) tx.put(KEYS.refillState, { ...latest, version: out.catalog.version, body: out.body } satisfies RefillState);
+      tx.put(ENRICH_PROGRESS_KEY, progress);
+      return true;
+    });
+    if (saved && out !== null) await this.publishKv(out.catalog, out.body, latest.expiresAtMs);
+    return { kind: 'enriched', checked, changed: saved ? changed : 0, stopped };
+  }
+
+  /** 予告付与の送信前予約。null=予約済み。通常枠・検証枠・day.soleは動かさない。 */
+  private reserveEnrich(series: string, expiresAtMs: number): RefillDiscoverOutcome | null {
+    return this.deps.store.transaction((tx): RefillDiscoverOutcome | null => {
+      const now = this.deps.now();
+      if (!this.deps.gate.enabled || jobRunning(tx)) return { ok: false, reason: 'budget' };
+      const nb = num(tx, KEYS.notBefore);
+      if (now < nb) return { ok: false, reason: 'rate_limited', retryAt: nb };
+      if (now < num(tx, KEYS.lastSendAt) + MIN_SEND_INTERVAL_MS) return { ok: false, reason: 'budget' };
+      if (!(now < expiresAtMs)) return { ok: false, reason: 'budget' };
+      const seed = tx.get(KEYS.refillSeed) as RefillSeed | undefined;
+      if (seed === undefined || parseRefillVersion(seed.version)?.base !== series) return { ok: false, reason: 'budget' };
+      // 日跨ぎは予約時点のJST日で数える。
+      const date = toJstDate(now);
+      if (enrichUsed(tx, date) + 1 > ENRICH_DAILY_LIMIT) return { ok: false, reason: 'budget' };
+      tx.put(enrichDayKey(date), num(tx, enrichDayKey(date)) + 1);
+      tx.put(KEYS.lastSendAt, now);
+      return null;
+    });
+  }
+
+  /**
    * 作品別の複合照会（詳細+watch/providers+videos）1回で単社判定と公式予告を独立に得る関数を作る。
    * 予約はDayRecord.sole（日次SOLE_LOOKUP_DAILY_LIMIT）と通常枠を同時に消費する。
-   * 現在はどの経路からも呼ばない（旧Cronの照会は廃止）。次の別処理で使うために保持する。
+   * 毎5分の予告付与（enrich）が専用予約（reserveEnrich）を渡して使う。補充経路からは呼ばない。
    */
   createSoleLookup(io: {
     readonly pace: () => Promise<void>;

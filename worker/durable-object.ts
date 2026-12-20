@@ -3,8 +3,10 @@
 // refill（追加読込み）はcloud-refill.tsが同じstore・予算キーを共有して判断する。
 // このファイルはCloudflareの型（tsconfig.worker.json）で型検査する。
 import {
+  CRON_ENRICH_PATH,
   CRON_REFILL_PATH,
   CloudRefill,
+  SCHEDULED_TIME_HEADER,
   REFILL_PATH,
   isValidRefillVersion,
   nextRefillExpiry,
@@ -33,7 +35,7 @@ export interface Env {
 export const REGISTER_PATH = '/internal/register';
 /** 公開GETで有効版が無いときの遅延初回構築。検証ジョブは作らない。 */
 export const LAZY_REGISTER_PATH = '/internal/register-lazy';
-export { CRON_REFILL_PATH, REFILL_PATH };
+export { CRON_ENRICH_PATH, CRON_REFILL_PATH, REFILL_PATH, SCHEDULED_TIME_HEADER };
 
 export function readGate(env: Pick<Env, 'TMDB_API_TOKEN' | 'ENABLE_UPSTREAM' | 'VERIFY_DATE'>): UpstreamGate {
   const token = env.TMDB_API_TOKEN;
@@ -175,6 +177,23 @@ export class CatalogCoordinatorObject implements DurableObject {
       else if (out.kind === 'refill') await this.ensureExpiryAlarm();
       const detail = out.kind === 'skip' ? out.reason : out.kind === 'refill' ? out.reply.status : null;
       console.log(JSON.stringify({ event: 'cron_refill', kind: out.kind, detail }));
+      return new Response(null, { status: 204 });
+    }
+    if (url.pathname === CRON_ENRICH_PATH) {
+      // Cron専用（UTC分35以外の毎5分）。予告/単社付与のみ。上流無効・重複枠・予算なしは上流0。
+      const raw = request.headers.get(SCHEDULED_TIME_HEADER);
+      const st = raw !== null && /^\d{1,16}$/.test(raw) ? Number(raw) : NaN;
+      if (!Number.isSafeInteger(st)) return new Response(null, { status: 400 });
+      const out = await this.refill.enrich(st);
+      if (out.kind === 'enriched') await this.ensureExpiryAlarm();
+      // 集計のみ（作品情報は出さない）。
+      console.log(
+        JSON.stringify(
+          out.kind === 'skip'
+            ? { event: 'cron_enrich', kind: out.kind, detail: out.reason }
+            : { event: 'cron_enrich', kind: out.kind, checked: out.checked, changed: out.changed, stopped: out.stopped },
+        ),
+      );
       return new Response(null, { status: 204 });
     }
     if (url.pathname === REFILL_PATH) {

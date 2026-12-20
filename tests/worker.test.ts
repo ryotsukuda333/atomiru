@@ -292,13 +292,18 @@ describe('Worker T19 routes', () => {
   });
 });
 
+const AT35 = Date.parse('2026-12-20T03:35:00Z');
+const AT40 = Date.parse('2026-12-20T03:40:00Z');
+
 describe('Worker scheduled', () => {
   it('上流無効（ENABLE_UPSTREAM未設定/false/Secret無し）では何もしない（DO 0回・上流0）', async () => {
     const w = await load();
     for (const extra of [{}, { ENABLE_UPSTREAM: 'false', TMDB_API_TOKEN: 'k' }, { ENABLE_UPSTREAM: 'true' }]) {
       const m = makeEnv();
       const waits: Promise<unknown>[] = [];
-      w.default.scheduled({}, { ...m.env, ...extra }, { waitUntil: (p) => waits.push(p) });
+      for (const scheduledTime of [AT35, AT40]) {
+        w.default.scheduled({ scheduledTime }, { ...m.env, ...extra }, { waitUntil: (p) => waits.push(p) });
+      }
       await Promise.all(waits);
       expect(m.stubFetch).not.toHaveBeenCalled();
       expect(m.kvGet).not.toHaveBeenCalled();
@@ -306,11 +311,11 @@ describe('Worker scheduled', () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it('有効時は固定DOの内部専用Cronルートへ1回だけPOST（検証用registerは呼ばない・上流0）', async () => {
+  it('UTC分35は固定DOの内部専用Cronルートへ1回だけPOST（予告付与・検証用registerは呼ばない・上流0）', async () => {
     const w = await load();
     const m = makeEnv();
     const waits: Promise<unknown>[] = [];
-    w.default.scheduled({}, { ...m.env, ENABLE_UPSTREAM: 'true', TMDB_API_TOKEN: 'k', VERIFY_DATE: '2026-12-20' }, { waitUntil: (p) => waits.push(p) });
+    w.default.scheduled({ scheduledTime: AT35 }, { ...m.env, ENABLE_UPSTREAM: 'true', TMDB_API_TOKEN: 'k', VERIFY_DATE: '2026-12-20' }, { waitUntil: (p) => waits.push(p) });
     await Promise.all(waits);
     expect(m.idFromName).toHaveBeenCalledWith('jp-netflix-catalog');
     expect(m.stubFetch).toHaveBeenCalledTimes(1);
@@ -321,11 +326,42 @@ describe('Worker scheduled', () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
+  it('UTC分35以外は予告付与の内部専用ルートへscheduledTime付きで1回だけPOST（1日264回）', async () => {
+    const w = await load();
+    const m = makeEnv();
+    const waits: Promise<unknown>[] = [];
+    w.default.scheduled({ scheduledTime: AT40 }, { ...m.env, ENABLE_UPSTREAM: 'true', TMDB_API_TOKEN: 'k' }, { waitUntil: (p) => waits.push(p) });
+    await Promise.all(waits);
+    expect(m.stubFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = m.stubFetch.mock.calls[0]!;
+    expect(new URL(url).pathname).toBe('/internal/cron-enrich');
+    expect(init.method).toBe('POST');
+    expect(init.headers).toEqual({ 'X-Scheduled-Time': String(AT40) });
+    expect(upstream).not.toHaveBeenCalled();
+    // 1日のうち分35以外の5分枠は264。
+    const { cronRouteFor } = await import('../worker/cloud-refill');
+    const day0 = Date.parse('2026-12-20T00:00:00Z');
+    const routes = Array.from({ length: 288 }, (_, i) => cronRouteFor(day0 + i * 300_000));
+    expect(routes.filter((r) => r === 'enrich')).toHaveLength(264);
+    expect(routes.filter((r) => r === 'refill')).toHaveLength(24);
+  });
+
+  it('scheduledTimeが無い/不正なら何もしない', async () => {
+    const w = await load();
+    const m = makeEnv();
+    const waits: Promise<unknown>[] = [];
+    for (const c of [{}, { scheduledTime: NaN }, { scheduledTime: -1 }, { scheduledTime: 1.5 }]) {
+      w.default.scheduled(c, { ...m.env, ENABLE_UPSTREAM: 'true', TMDB_API_TOKEN: 'k' }, { waitUntil: (p) => waits.push(p) });
+    }
+    await Promise.all(waits);
+    expect(m.stubFetch).not.toHaveBeenCalled();
+  });
+
   it('Cron用の内部ルートは公開経路から到達できない', async () => {
     const w = await load();
     const m = makeEnv();
     const e = { ...m.env, ASSETS: undefined, ENABLE_UPSTREAM: 'true', TMDB_API_TOKEN: 'k' }; // Pages構成（ASSETS無し）
-    for (const p of ['/internal/cron-refill', '/api/cron-refill', '/api/internal/cron-refill', '/api/cron', '/api/scheduled']) {
+    for (const p of ['/internal/cron-refill', '/internal/cron-enrich', '/api/cron-enrich', '/api/cron-refill', '/api/internal/cron-refill', '/api/cron', '/api/scheduled']) {
       for (const method of ['GET', 'POST']) {
         const res = await w.handleFetch(new Request(`https://x.test${p}`, { method, headers: { Origin: 'https://x.test' } }), e);
         expect(res.status, `${method} ${p}`).toBe(404);
@@ -381,7 +417,7 @@ describe('wrangler.jsonc', () => {
     expect(cfg.assets).toBeUndefined(); // 静的配信はPages
     expect(cfg.routes).toBeUndefined();
     expect(cfg.route).toBeUndefined();
-    expect(cfg.triggers.crons).toEqual(['35 * * * *']); // T63: UTC毎時35分の1トリガーだけ
+    expect(cfg.triggers.crons).toEqual(['*/5 * * * *']); // T95: 毎5分の1トリガー（UTC分35だけ従来の毎時補充）
     expect(cfg.durable_objects.bindings).toEqual([{ name: 'CATALOG_COORDINATOR', class_name: 'CatalogCoordinatorObject' }]);
     expect(cfg.migrations).toEqual([{ tag: 'v1', new_sqlite_classes: ['CatalogCoordinatorObject'] }]);
     expect(cfg.kv_namespaces).toEqual([{ binding: 'CATALOG_KV', id: 'UNSET_KV_NAMESPACE_ID' }]);
