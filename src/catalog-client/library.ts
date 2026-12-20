@@ -1,5 +1,5 @@
-// 長期作品DB（GET /api/library?start=乱数[&before=数字]）を100件ずつ読む。全件一括では読まない。
-// 起動ごとにブラウザーで開始点を作り、DB全体をランダムな位置から1周する（新着順の先頭100件に偏らない）。
+// 長期作品DB（GET /api/library?start=開始点[&before=数字]）を初回100件・続きは最大500件ずつ読む。全件一括では読まない。
+// 起動ごとにブラウザーで32種類の開始点から1つを選び、DB全体をその位置から1周する（新着順の先頭100件に偏らない）。
 // 送るのは開始点と続き位置だけ（利用者識別・判断キーは送らない。判断済みの除外はローカル）。
 // 同一オリジン固定URL・redirect禁止・本文込みtimeout・1MiB上限。各作品はカタログ検証器で検査する。
 // 初回ページのcontext（短期版のitems:[]）が無い/不正/期限切れ、または初回が空なら呼出側は従来の/api/catalogへ戻る。
@@ -33,18 +33,23 @@ const MAX_CURSOR = Number.MAX_SAFE_INTEGER;
 /** サーバーのrkey値域 [1, 2^52)。巡回の開始点はこの範囲の乱数（利用者識別・判断は含まない）。 */
 export const LIBRARY_RKEY_SPAN = 2 ** 52;
 
-/** 巡回の開始点（ブラウザー生成の乱数。起動ごとに変わる）。 */
+/** ランダム巡回の続き（2ページ目以降）の1回の上限（サーバーと同じ）。初回は100件のまま。 */
+export const LIBRARY_CONT_PAGE_LIMIT = 500;
+/** 開始点は32種類（1 + k*2^47）。同じページをWorkerの短時間キャッシュで共有し、端末側でページ内をシャッフルする。 */
+export const LIBRARY_START_BUCKETS = 32;
+const START_STEP = LIBRARY_RKEY_SPAN / LIBRARY_START_BUCKETS;
+
+/** 巡回の開始点（ブラウザー生成の乱数で32種類から1つ。起動ごとに変わる）。 */
 export function randomLibraryStart(): number {
-  const a = new Uint32Array(2);
-  for (;;) {
-    crypto.getRandomValues(a);
-    const v = (a[0]! % 2 ** 20) * 2 ** 32 + a[1]!;
-    if (v >= 1) return v;
-  }
+  const a = new Uint32Array(1);
+  crypto.getRandomValues(a);
+  return 1 + (a[0]! % LIBRARY_START_BUCKETS) * START_STEP;
 }
 
 function isStart(v: unknown): v is number {
-  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v < LIBRARY_RKEY_SPAN;
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1) return false;
+  const k = (v - 1) / START_STEP;
+  return Number.isInteger(k) && k < LIBRARY_START_BUCKETS;
 }
 
 /** /api/libraryのURL（startありはランダム巡回、無しは連番順の試験・検証用）。 */
@@ -104,7 +109,8 @@ export function parseLibraryPage(raw: unknown, before: number | null, nowMs: num
   const total = o['total'];
   if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) return null;
   const items = o['items'];
-  if (!Array.isArray(items) || items.length > LIBRARY_PAGE_LIMIT) return null;
+  const limit = start !== null && before !== null ? LIBRARY_CONT_PAGE_LIMIT : LIBRARY_PAGE_LIMIT;
+  if (!Array.isArray(items) || items.length > limit) return null;
   const nb = o['nextBefore'];
   if (nb !== null && !isCursor(nb)) return null;
   if (nb !== null && before !== null && !(nb < before)) return null;

@@ -24,6 +24,19 @@ export const LIBRARY_START_HEADER = 'X-Library-Start';
  * 論理座標の最大は SPAN+S-1 < 2^53 で安全な整数に収まる。
  */
 export const LIBRARY_RKEY_SPAN = 2 ** 52;
+/** 巡回の開始点は32種類だけ（1 + k*2^47, k=0..31）。同じページを利用者間で共有しキャッシュに乗せる。 */
+export const LIBRARY_START_BUCKETS = 32;
+export const LIBRARY_START_STEP = LIBRARY_RKEY_SPAN / LIBRARY_START_BUCKETS;
+/** k番目の開始点。 */
+export function libraryBucketStart(k: number): number {
+  return 1 + k * LIBRARY_START_STEP;
+}
+/** 32種類の開始点のどれかか。 */
+export function isLibraryStart(v: unknown): v is number {
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1) return false;
+  const k = (v - 1) / LIBRARY_START_STEP;
+  return Number.isInteger(k) && k < LIBRARY_START_BUCKETS;
+}
 export const LIBRARY_TABLE = 'library_works';
 export const LIBRARY_META_TABLE = 'library_meta';
 /** 予告/単社の未確認キュー（seqが主キーのみ。追加インデックスなし。空なら照会は即終了）。 */
@@ -38,6 +51,8 @@ const SCHEMA_VERSION = '3';
 /** 元取得からの保持期間。 */
 export const LIBRARY_RETENTION_MS = 150 * 24 * 60 * 60 * 1000;
 export const LIBRARY_PAGE_LIMIT = 100;
+/** ランダム巡回の続き（start&before）の1回の上限。1MiBを超える分は次の未出位置から。 */
+export const LIBRARY_CONT_PAGE_LIMIT = 500;
 export const LIBRARY_MAX_PAGE_BYTES = 1024 * 1024;
 /** 1回の掃除で消す最大行数（長時間の書込みを避ける）。 */
 export const LIBRARY_PURGE_BATCH = 500;
@@ -548,7 +563,9 @@ export class SqliteLibrary implements LibraryPort {
       const total = Math.max(0, base - expired);
       const head = before === null ? { context: this.readContext(now) } : {};
       const cols = 'seq, fetched_ms, fetched_at, work, trailer, sole, sole_ms, rkey';
-      const want = LIBRARY_PAGE_LIMIT + 1;
+      // 初回・連番順は100件、ランダム巡回の続きは500件（各区間1回のLIMIT付き範囲検索、折返しは1回だけ）。
+      const limit = start !== null && before !== null ? LIBRARY_CONT_PAGE_LIMIT : LIBRARY_PAGE_LIMIT;
+      const want = limit + 1;
       // 各行を続き位置（論理座標）とともに読む。
       const rows: { cur: number; r: Record<string, unknown> }[] = [];
       const take = (query: string, toCur: (r: Record<string, unknown>) => number | null, ...b: SqlValue[]): void => {
@@ -595,8 +612,8 @@ export class SqliteLibrary implements LibraryPort {
       // 末尾の `"nextBefore":<最大桁>` 分も見込む。
       let bytes = utf8ByteLength(JSON.stringify({ ...head, total, items: [], nextBefore: Number.MAX_SAFE_INTEGER }));
       let lastSeq: number | null = null;
-      let more = rows.length > LIBRARY_PAGE_LIMIT;
-      for (const { cur, r } of rows.slice(0, LIBRARY_PAGE_LIMIT)) {
+      let more = rows.length > limit;
+      for (const { cur, r } of rows.slice(0, limit)) {
         let entry: LibraryEntry | null = null;
         try {
           const raw = typeof r['work'] === 'string' ? (JSON.parse(r['work']) as Record<string, unknown>) : null;
@@ -661,9 +678,9 @@ export interface LibraryRequest {
   readonly before: number | null;
 }
 
-/** start/beforeの範囲検査（startあり: 1<=start<SPAN、1<=before<=SPAN+start）。 */
+/** start/beforeの範囲検査（startあり: 32種類の開始点のどれか、1<=before<=SPAN+start）。 */
 function checkRequest(start: number | null, before: number | null): LibraryRequest | undefined {
-  if (start !== null && !isRkey(start)) return undefined;
+  if (start !== null && !isLibraryStart(start)) return undefined;
   if (before !== null && !(Number.isSafeInteger(before) && before >= 1)) return undefined;
   if (start !== null && before !== null && before > LIBRARY_RKEY_SPAN + start) return undefined;
   return { start, before };

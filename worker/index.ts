@@ -126,11 +126,69 @@ async function handleRefill(request: Request, env: FetchEnv): Promise<Response> 
  * GET /api/library[?start=乱数][&before=数字]。長期作品DBの読取り専用ページ（上流0・APIキー不要）。
  * startありはrkeyでランダム巡回、無しは新しいseqから降順（?before=数字は試験・検証用）。
  * 検証済みのstart/beforeだけを固定DOの内部ルートへヘッダーで渡す（元のquery・ヘッダー・本文は渡さない）。
+ * startありの正常200はWorkerのcaches.defaultで最大300秒共有する（キャッシュ不可・失敗時はDO経由。ブラウザーへはno-store）。
  */
-async function handleLibrary(request: Request, env: FetchEnv): Promise<Response> {
+/** ランダム巡回ページの共有キャッシュ（Worker側 caches.default）の最大秒数。新作品の反映を妨げない短さ。 */
+export const LIBRARY_CACHE_TTL_SEC = 300;
+/** キャッシュキーの固定内部パス（応答形式を変えたらFORMATを上げる）。 */
+export const LIBRARY_CACHE_PATH = '/__atomiru-internal/library-page';
+const LIBRARY_CACHE_FORMAT = 'f1';
+const LIBRARY_CACHED_AT_HEADER = 'X-Library-Cached-At';
+const LIBRARY_OK_HEADERS = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+
+interface CachePort {
+  match(request: Request): Promise<Response | undefined>;
+  put(request: Request, response: Response): Promise<void>;
+}
+
+function libraryCache(): CachePort | null {
+  try {
+    return (globalThis as { caches?: { default?: CachePort } }).caches?.default ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** デプロイ版（Version Metadataがあればそのid、無ければ固定値）。 */
+function deployVersion(env: FetchEnv): string {
+  const id = (env as { CF_VERSION_METADATA?: { id?: unknown } }).CF_VERSION_METADATA?.id;
+  return typeof id === 'string' && /^[0-9A-Za-z-]{1,64}$/.test(id) ? id : 'static';
+}
+
+/** 検証済みのstart/beforeだけから作るキー（同一オリジン・固定内部パス・GET・利用者のヘッダー/Cookieは含めない）。 */
+export function libraryCacheKey(origin: string, version: string, start: number, before: number | null): string {
+  return `${origin}${LIBRARY_CACHE_PATH}/${LIBRARY_CACHE_FORMAT}/${version}?start=${start}${before === null ? '' : `&before=${before}`}`;
+}
+
+/** 正常200・TTL内のキャッシュ本文だけ返す。例外・不正・期限切れはnull（DO経由へ）。 */
+async function readLibraryCache(cache: CachePort, key: Request, now: number): Promise<string | null> {
+  try {
+    const hit = await cache.match(key);
+    if (hit === undefined) return null;
+    const at = Number(hit.headers.get(LIBRARY_CACHED_AT_HEADER));
+    const age = now - at;
+    if (hit.status !== 200 || !Number.isSafeInteger(at) || !(age >= 0 && age < LIBRARY_CACHE_TTL_SEC * 1000)) {
+      await hit.body?.cancel().catch(() => {});
+      return null;
+    }
+    return await hit.text();
+  } catch {
+    return null;
+  }
+}
+
+async function handleLibrary(request: Request, env: FetchEnv, ctx: WaitCtx | undefined): Promise<Response> {
   if (request.method !== 'GET') return json(405, { error: 'method_not_allowed' }, { Allow: 'GET' });
-  const q = parseLibraryRequest(new URL(request.url).search);
+  const url = new URL(request.url);
+  const q = parseLibraryRequest(url.search);
   if (q === undefined) return json(400, { error: 'invalid_request' });
+  // アプリ向けランダム巡回（32種類の開始点）だけを短時間共有する。KVは使わない。
+  const cache = q.start !== null ? libraryCache() : null;
+  const key = cache !== null && q.start !== null ? new Request(libraryCacheKey(url.origin, deployVersion(env), q.start, q.before), { method: 'GET' }) : null;
+  if (cache !== null && key !== null) {
+    const text = await readLibraryCache(cache, key, Date.now());
+    if (text !== null) return new Response(text, { status: 200, headers: LIBRARY_OK_HEADERS });
+  }
   const headers: Record<string, string> = {};
   if (q.start !== null) headers[LIBRARY_START_HEADER] = String(q.start);
   if (q.before !== null) headers[LIBRARY_BEFORE_HEADER] = String(q.before);
@@ -149,17 +207,41 @@ async function handleLibrary(request: Request, env: FetchEnv): Promise<Response>
     await res.body?.cancel().catch(() => {});
     return json(res.status === 400 ? 400 : 503, { error: res.status === 400 ? 'invalid_request' : 'library_unavailable' }, res.status === 400 ? {} : { 'Retry-After': '60' });
   }
-  return new Response(res.body, {
-    status: 200,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
-  });
+  if (cache === null || key === null) return new Response(res.body, { status: 200, headers: LIBRARY_OK_HEADERS });
+  let text: string;
+  try {
+    text = await res.text();
+  } catch {
+    return json(503, { error: 'library_unavailable' }, { 'Retry-After': '60' });
+  }
+  try {
+    const put = cache
+      .put(
+        key,
+        new Response(text, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': `public, max-age=${LIBRARY_CACHE_TTL_SEC}`,
+            [LIBRARY_CACHED_AT_HEADER]: String(Date.now()),
+          },
+        }),
+      )
+      .catch(() => {});
+    if (ctx !== undefined) ctx.waitUntil(put);
+    else await put;
+  } catch {
+    // キャッシュ不可でも応答は返す
+  }
+  // ブラウザーには従来どおりno-store。
+  return new Response(text, { status: 200, headers: LIBRARY_OK_HEADERS });
 }
 
 export async function handleFetch(request: Request, env: FetchEnv, ctx?: WaitCtx): Promise<Response> {
   const { pathname } = new URL(request.url);
   if (pathname === '/api/catalog') return handleCatalog(request, env, ctx);
   if (pathname === '/api/refill') return handleRefill(request, env);
-  if (pathname === '/api/library') return handleLibrary(request, env);
+  if (pathname === '/api/library') return handleLibrary(request, env, ctx);
   if (pathname === '/api' || pathname.startsWith('/api/')) return json(404, { error: 'not_found' });
   // 作品別共有ページ。KV読取りのみ（DO・更新・上流なし）。
   if (pathname.startsWith('/share/')) return handleSharePage(request, { kv: env.CATALOG_KV, now: () => Date.now() });

@@ -9,7 +9,9 @@ import {
   LIBRARY_RETENTION_MS,
   LIBRARY_RKEY_SPAN,
   LIBRARY_START_HEADER,
+  LIBRARY_CONT_PAGE_LIMIT,
   SqliteLibrary,
+  libraryBucketStart,
   parseLibraryQuery,
   parseLibraryRequest,
   type LibraryPort,
@@ -243,11 +245,13 @@ describe('ランダム巡回（rkey）', () => {
     lib.upsert(Array.from({ length: n }, (_, i) => ({ work: work(from + i), sourceFetchedAt: at })), NOWR);
   const tour = (lib: SqliteLibrary, start: number) => {
     const keys: string[] = [];
+    const sizes: number[] = [];
     let before: number | null = null;
     let pages = 0;
     for (;;) {
       const p = lib.readPage(before, NOWR, start);
-      expect(p.items.length).toBeLessThanOrEqual(LIBRARY_PAGE_LIMIT);
+      expect(p.items.length).toBeLessThanOrEqual(before === null ? LIBRARY_PAGE_LIMIT : LIBRARY_CONT_PAGE_LIMIT);
+      sizes.push(p.items.length);
       if (before === null) expect('context' in p).toBe(true);
       keys.push(...p.items.map((e) => e.work.key));
       pages++;
@@ -256,7 +260,7 @@ describe('ランダム巡回（rkey）', () => {
       expect(p.nextBefore).toBeLessThan(LIBRARY_RKEY_SPAN + start);
       before = p.nextBefore;
     }
-    return { keys, pages };
+    return { keys, pages, sizes };
   };
 
   it('開始点より下を降順に読み、最後に1回だけ上端から開始点まで折り返す', () => {
@@ -284,15 +288,53 @@ describe('ランダム巡回（rkey）', () => {
     expect(lib.readPage(LIBRARY_RKEY_SPAN + 20, NOWR, 25).items.map((e) => e.work.id)).toEqual([1, 5, 4, 3]);
   });
 
-  it('1000件超でも任意の開始点から最後まで重複なくページングでき、全件に当たる', () => {
+  it('1000件超でも32種類のどの開始点からも100/500/500/端数で重複なく最後まで読み、全件に当たる', () => {
     const { lib } = setupDb();
     fill(lib, 1234);
-    for (const start of [1, 2 ** 51, LIBRARY_RKEY_SPAN - 1, 123456789]) {
-      const { keys, pages } = tour(lib, start);
+    for (let k = 0; k < 32; k++) {
+      const { keys, pages, sizes } = tour(lib, libraryBucketStart(k));
       expect(new Set(keys).size).toBe(keys.length);
       expect(keys.length).toBe(1234);
-      expect(pages).toBe(13);
+      expect(pages).toBe(4);
+      expect(sizes).toEqual([100, 500, 500, 134]);
     }
+  });
+
+  it('続きのページは各区間1回のLIMIT付き範囲検索（折返し含め最大2回）で、読取り行数は501行以内', () => {
+    const { db } = setupDb();
+    const selects: { q: string; limit: SqlValue }[] = [];
+    const lib = new SqliteLibrary({
+      exec: (q: string, ...b: SqlValue[]) => {
+        const st = db.prepare(q);
+        if (/^\s*SELECT/i.test(q)) {
+          if (q.includes('ORDER BY rkey')) selects.push({ q, limit: b[b.length - 1]! });
+          const rows = st.all(...b) as Record<string, unknown>[];
+          return { toArray: () => rows };
+        }
+        st.run(...b);
+        return { toArray: () => [] };
+      },
+    });
+    fill(lib, 1234);
+    const start = libraryBucketStart(16);
+    const first = lib.readPage(null, NOWR, start);
+    selects.length = 0;
+    const p = lib.readPage(first.nextBefore, NOWR, start);
+    expect(p.items).toHaveLength(500);
+    expect(selects.length).toBeLessThanOrEqual(2);
+    expect(selects.reduce((n, s) => n + Number(s.limit), 0)).toBeLessThanOrEqual(LIBRARY_CONT_PAGE_LIMIT + 1 + LIBRARY_CONT_PAGE_LIMIT + 1);
+    expect(Number(selects[0]!.limit)).toBe(LIBRARY_CONT_PAGE_LIMIT + 1);
+  });
+
+  it('続きが1MiBを超える分は含めず、次は未出の続きから（重複・欠落なし）', () => {
+    const { lib } = setupDb();
+    const big = 'あ'.repeat(800); // 1件 約2.4KB → 500件で1MiB超
+    lib.upsert(Array.from({ length: 1200 }, (_, i) => ({ work: work(i + 1, { overview: big }), sourceFetchedAt: at })), NOWR);
+    const { keys, sizes } = tour(lib, libraryBucketStart(5));
+    expect(sizes[1]!).toBeLessThan(500);
+    expect(new Set(keys).size).toBe(1200);
+    expect(keys).toHaveLength(1200);
+    for (let k = 0; k < 2; k++) expect(JSON.stringify(lib.readPage(null, NOWR, libraryBucketStart(k))).length).toBeLessThan(LIBRARY_MAX_PAGE_BYTES);
   });
 
   it('初回ページは新着順の先頭100件に偏らない', () => {
@@ -337,12 +379,17 @@ describe('ランダム巡回（rkey）', () => {
     expect(lib.readPage(null, NOWR).total).toBe(150); // 連番順（?before=）も維持
   });
 
-  it('クエリ検証: start単独・start&before（before<=2^52+start）。順序違い・範囲外は不正', () => {
+  it('クエリ検証: start（32種類の開始点のみ）単独・start&before（before<=2^52+start）。順序違い・範囲外は不正', () => {
+    const S5 = libraryBucketStart(5);
     expect(parseLibraryRequest('')).toEqual({ start: null, before: null });
     expect(parseLibraryRequest('?before=7')).toEqual({ start: null, before: 7 });
-    expect(parseLibraryRequest('?start=5')).toEqual({ start: 5, before: null });
-    expect(parseLibraryRequest(`?start=5&before=${LIBRARY_RKEY_SPAN + 5}`)).toEqual({ start: 5, before: LIBRARY_RKEY_SPAN + 5 });
-    for (const s of ['?start=0', `?start=${LIBRARY_RKEY_SPAN}`, '?before=1&start=2', `?start=1&before=${LIBRARY_RKEY_SPAN + 2}`, '?start=1&before=0', '?start=', '?start=1&x=1']) {
+    expect(parseLibraryRequest('?start=1')).toEqual({ start: 1, before: null });
+    expect(parseLibraryRequest(`?start=${libraryBucketStart(31)}`)).toEqual({ start: libraryBucketStart(31), before: null });
+    expect(parseLibraryRequest(`?start=${S5}&before=${LIBRARY_RKEY_SPAN + S5}`)).toEqual({ start: S5, before: LIBRARY_RKEY_SPAN + S5 });
+    for (const s of [
+      '?start=0', '?start=5', `?start=${S5 + 1}`, `?start=${libraryBucketStart(32)}`, `?start=${LIBRARY_RKEY_SPAN}`, '?before=1&start=1',
+      `?start=1&before=${LIBRARY_RKEY_SPAN + 2}`, '?start=1&before=0', '?start=', '?start=1&x=1', '?start=01',
+    ]) {
       expect(parseLibraryRequest(s), s).toBeUndefined();
     }
   });
@@ -367,7 +414,7 @@ describe('ランダム巡回（rkey）', () => {
     expect(feed.keys.length).toBe(1234 - 400);
     expect(new Set(feed.keys).size).toBe(feed.keys.length);
     expect(feed.keys.some((k) => decided.has(k))).toBe(false);
-    expect(calls).toHaveLength(13);
+    expect(calls).toHaveLength(4); // 100/500/500/134
     expect(calls.every((u) => /^\/api\/library\?start=[1-9][0-9]*(&before=[1-9][0-9]*)?$/.test(u))).toBe(true);
     expect(new Set(calls.map((u) => /start=([0-9]+)/.exec(u)![1])).size).toBe(1);
   });
@@ -590,10 +637,11 @@ describe('GET /api/library', () => {
     expect(m.stubFetch.mock.calls[0]![1].headers).toEqual({});
     await w.handleFetch(new Request('https://x.test/api/library?before=123', { headers: { Authorization: 'x', [LIBRARY_BEFORE_HEADER]: '5' } }), m.env);
     expect(m.stubFetch.mock.calls[1]![1].headers).toEqual({ [LIBRARY_BEFORE_HEADER]: '123' });
-    await w.handleFetch(new Request('https://x.test/api/library?start=77', { headers: { [LIBRARY_START_HEADER]: '5' } }), m.env);
-    expect(m.stubFetch.mock.calls[2]![1].headers).toEqual({ [LIBRARY_START_HEADER]: '77' });
-    await w.handleFetch(new Request('https://x.test/api/library?start=77&before=4503599627370573'), m.env);
-    expect(m.stubFetch.mock.calls[3]![1].headers).toEqual({ [LIBRARY_START_HEADER]: '77', [LIBRARY_BEFORE_HEADER]: '4503599627370573' });
+    const S2 = String(libraryBucketStart(2));
+    await w.handleFetch(new Request(`https://x.test/api/library?start=${S2}`, { headers: { [LIBRARY_START_HEADER]: '5' } }), m.env);
+    expect(m.stubFetch.mock.calls[2]![1].headers).toEqual({ [LIBRARY_START_HEADER]: S2 });
+    await w.handleFetch(new Request(`https://x.test/api/library?start=${S2}&before=4503599627370573`), m.env);
+    expect(m.stubFetch.mock.calls[3]![1].headers).toEqual({ [LIBRARY_START_HEADER]: S2, [LIBRARY_BEFORE_HEADER]: '4503599627370573' });
     expect(upstream).not.toHaveBeenCalled();
     expect(m.kvGet).not.toHaveBeenCalled();
   });
@@ -601,7 +649,7 @@ describe('GET /api/library', () => {
   it('不正なbefore・余分なクエリは400、GET以外は405（DOへ送らない）', async () => {
     const w = await load();
     const m = env(async () => new Response('{}', { status: 200 }));
-    for (const q of ['?before=', '?before=0', '?before=abc', '?page=1', '?before=1&before=2', '?start=0', '?before=1&start=2', '?start=1&before=4503599627370498']) {
+    for (const q of ['?before=', '?before=0', '?before=abc', '?page=1', '?before=1&before=2', '?start=0', '?start=77', '?before=1&start=2', '?start=1&before=4503599627370498']) {
       expect((await w.handleFetch(new Request(`https://x.test/api/library${q}`), m.env)).status, q).toBe(400);
     }
     expect((await w.handleFetch(new Request('https://x.test/api/library', { method: 'POST' }), m.env)).status).toBe(405);
@@ -621,5 +669,123 @@ describe('GET /api/library', () => {
     const c = await w.handleFetch(new Request('https://x.test/api/catalog'), m.env);
     expect(c.status).toBe(503); // 有効版なし（KVのみ）＝従来どおり
     expect(m.kvGet).toHaveBeenCalled();
+  });
+});
+
+describe('GET /api/library の共有キャッシュ（caches.default）', () => {
+  const S = libraryBucketStart(7);
+  interface FakeCache {
+    store: Map<string, { body: string; status: number; headers: Headers }>;
+    match: ReturnType<typeof vi.fn>;
+    put: ReturnType<typeof vi.fn>;
+  }
+  function fakeCache(): FakeCache {
+    const store = new Map<string, { body: string; status: number; headers: Headers }>();
+    const c: FakeCache = {
+      store,
+      match: vi.fn(async (req: Request) => {
+        const e = store.get(req.url);
+        return e === undefined ? undefined : new Response(e.body, { status: e.status, headers: e.headers });
+      }),
+      put: vi.fn(async (req: Request, res: Response) => {
+        expect(req.method).toBe('GET');
+        expect([...req.headers.keys()]).toEqual([]);
+        store.set(req.url, { body: await res.text(), status: res.status, headers: new Headers(res.headers) });
+      }),
+    };
+    vi.stubGlobal('caches', { default: c });
+    return c;
+  }
+  let n = 0;
+  function env(status = 200) {
+    const stubFetch = vi.fn(async () => new Response(JSON.stringify({ total: 1, items: [], nextBefore: null, n: ++n }), { status }));
+    const kvGet = vi.fn();
+    const kvPut = vi.fn();
+    return {
+      env: { CATALOG_KV: { getWithMetadata: kvGet, put: kvPut }, CATALOG_COORDINATOR: { idFromName: (x: string) => ({ x }), get: () => ({ fetch: stubFetch }) } },
+      stubFetch,
+      kvGet,
+      kvPut,
+    };
+  }
+  const get = (w: WorkerModule, m: ReturnType<typeof env>, q: string, headers: Record<string, string> = {}) =>
+    w.handleFetch(new Request(`https://x.test/api/library${q}`, { headers }), m.env);
+
+  it('同一ページは2回目からキャッシュヒットでDOを呼ばない。ブラウザーにはno-store。KVへ書かない', async () => {
+    const c = fakeCache();
+    const w = await load();
+    const m = env();
+    const r1 = await get(w, m, `?start=${S}&before=123`, { Cookie: 'sid=a', Authorization: 'x' });
+    const b1 = await r1.text();
+    const r2 = await get(w, m, `?start=${S}&before=123`, { Cookie: 'sid=b' });
+    expect(r2.status).toBe(200);
+    expect(await r2.text()).toBe(b1);
+    expect(r1.headers.get('Cache-Control')).toBe('no-store');
+    expect(r2.headers.get('Cache-Control')).toBe('no-store');
+    expect(r2.headers.get('X-Library-Cached-At')).toBeNull();
+    expect(m.stubFetch).toHaveBeenCalledTimes(1);
+    expect(c.put).toHaveBeenCalledTimes(1);
+    const [key] = [...c.store.keys()];
+    expect(key).toMatch(new RegExp(`^https://x\\.test/__atomiru-internal/library-page/f1/static\\?start=${S}&before=123$`));
+    expect(c.store.get(key!)!.headers.get('Cache-Control')).toBe('public, max-age=300');
+    expect(m.kvPut).not.toHaveBeenCalled();
+    expect(m.kvGet).not.toHaveBeenCalled();
+    // 初回ページ（beforeなし）も同じ開始点なら共有
+    await get(w, m, `?start=${S}`);
+    await get(w, m, `?start=${S}`);
+    expect(m.stubFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('別カーソル・別開始点・別デプロイ版は区別する。連番順（startなし）はキャッシュしない', async () => {
+    const c = fakeCache();
+    const w = await load();
+    const m = env();
+    await get(w, m, `?start=${S}&before=123`);
+    await get(w, m, `?start=${S}&before=124`);
+    await get(w, m, `?start=${libraryBucketStart(8)}&before=123`);
+    expect(m.stubFetch).toHaveBeenCalledTimes(3);
+    const m2 = { ...m, env: { ...m.env, CF_VERSION_METADATA: { id: 'abc-123' } } };
+    await w.handleFetch(new Request(`https://x.test/api/library?start=${S}&before=123`), m2.env);
+    expect(m.stubFetch).toHaveBeenCalledTimes(4);
+    expect(c.store.size).toBe(4);
+    await get(w, m, '?before=123');
+    await get(w, m, '?before=123');
+    expect(m.stubFetch).toHaveBeenCalledTimes(6);
+    expect(c.store.size).toBe(4);
+  });
+
+  it('Cache APIの例外・非200・期限切れ・未来時刻のエントリは使わずDO経由。DOの失敗はキャッシュしない', async () => {
+    const w = await load();
+    const m = env();
+    // match/putとも例外
+    vi.stubGlobal('caches', { default: { match: async () => { throw new Error('x'); }, put: () => { throw new Error('y'); } } });
+    const r = await get(w, m, `?start=${S}`);
+    expect(r.status).toBe(200);
+    expect(m.stubFetch).toHaveBeenCalledTimes(1);
+    vi.stubGlobal('caches', { default: { match: async () => { throw new Error('x'); }, put: async () => { throw new Error('y'); } } });
+    expect((await get(w, m, `?start=${S}`)).status).toBe(200);
+    // caches自体が無い
+    vi.stubGlobal('caches', undefined);
+    expect((await get(w, m, `?start=${S}`)).status).toBe(200);
+    expect(m.stubFetch).toHaveBeenCalledTimes(3);
+    // 不正エントリ
+    const c = fakeCache();
+    const key = `https://x.test/__atomiru-internal/library-page/f1/static?start=${S}`;
+    const put = (status: number, at: number | string) =>
+      c.store.set(key, { body: '{"bad":1}', status, headers: new Headers({ 'X-Library-Cached-At': String(at) }) });
+    for (const [status, at] of [[500, Date.now()], [200, Date.now() - 301_000], [200, Date.now() + 60_000], [200, 'x']] as const) {
+      put(status, at);
+      const before = m.stubFetch.mock.calls.length;
+      const res = await get(w, m, `?start=${S}`);
+      expect(await res.text()).not.toBe('{"bad":1}');
+      expect(m.stubFetch.mock.calls.length).toBe(before + 1);
+    }
+    // DOの503はキャッシュしない
+    const c2 = fakeCache();
+    const bad = env(503);
+    expect((await get(w, bad, `?start=${S}&before=9`)).status).toBe(503);
+    expect(c2.put).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('should not be called')));
   });
 });

@@ -123,6 +123,15 @@ describe('parseLibraryPage', () => {
     expect(parseLibraryPage({ total: -1, items: [], nextBefore: null }, null, NOW)).toBeNull();
     expect(parseLibraryPage({ total: 1, items: Array.from({ length: 101 }, (_, i) => entry(i + 1)), nextBefore: null }, null, NOW)).toBeNull();
     expect(parseLibraryPage([], null, NOW)).toBeNull();
+    // ランダム巡回: 初回は100件まで、続き（start&before）は500件まで。
+    const S = 1;
+    const many = (n: number) => ({ total: n, items: Array.from({ length: n }, (_, i) => entry(i + 1)), nextBefore: null });
+    expect(parseLibraryPage(many(101), null, NOW, S)).toBeNull();
+    expect(parseLibraryPage(many(500), 2 ** 52, NOW, S)?.items).toHaveLength(500);
+    expect(parseLibraryPage(many(501), 2 ** 52, NOW, S)).toBeNull();
+    expect(parseLibraryPage(many(101), 50, NOW)).toBeNull(); // 連番順の続きは100件のまま
+    // キャッシュ経由の古い応答でも端末時刻で保持期限外の作品は落とす。
+    expect(parseLibraryPage({ total: 2, items: [entry(1), entry(2, iso(NOW - LIBRARY_RETENTION_MS))], nextBefore: null }, 9, NOW, S)?.items).toHaveLength(1);
     expect(parseLibraryPage({ context: context(), total: 1, items: [], nextBefore: 3 }, 5, NOW)?.context).toBeNull();
     // contextにitemsがあるものは不正（null）として扱う。
     expect(parseLibraryPage({ context: context({ items: [work(1)] as never }), total: 1, items: [], nextBefore: null }, null, NOW)?.context).toBeNull();
@@ -157,7 +166,7 @@ describe('fetchLibraryPage', () => {
 });
 
 describe('LibraryFeed', () => {
-  const S = 42;
+  const S = 1 + 3 * 2 ** 47;
   const P = `/api/library?start=${S}`;
   const startKey = (): number => S;
   const seq = (): (() => number) => {
@@ -242,17 +251,20 @@ describe('LibraryFeed', () => {
     expect(calls.every((u) => u.startsWith(P))).toBe(true);
   });
 
-  it('既定の開始点は起動ごとの乱数（[1, 2^52)）で、URLにはstartとbefore以外を付けない', async () => {
+  it('既定の開始点は起動ごとの乱数で32種類（1+k*2^47）のどれか。URLにはstartとbefore以外を付けない', async () => {
     const calls: string[] = [];
     const fetch: FetchPort = async (url) => {
       calls.push(url);
       return json({ context: context(), total: 1, items: [entry(1)], nextBefore: null });
     };
-    await LibraryFeed.start({ fetch, now: () => NOW }, new Set());
-    await LibraryFeed.start({ fetch, now: () => NOW }, new Set());
+    for (let i = 0; i < 40; i++) await LibraryFeed.start({ fetch, now: () => NOW }, new Set());
     const starts = calls.map((u) => /^\/api\/library\?start=([1-9][0-9]*)$/.exec(u)?.[1]).map(Number);
-    expect(starts.every((v) => Number.isSafeInteger(v) && v >= 1 && v < 2 ** 52)).toBe(true);
-    expect(starts[0]).not.toBe(starts[1]);
+    expect(starts.every((v) => Number.isSafeInteger(v) && Number.isInteger((v - 1) / 2 ** 47) && (v - 1) / 2 ** 47 < 32)).toBe(true);
+    expect(new Set(starts).size).toBeGreaterThan(1);
+    // 不正な開始点（試験用差替え）は既定の32種類へ置き換える。
+    calls.length = 0;
+    await LibraryFeed.start({ fetch, now: () => NOW, startKey: () => 42 }, new Set());
+    expect(Number.isInteger((Number(/start=(\d+)/.exec(calls[0]!)![1]) - 1) / 2 ** 47)).toBe(true);
   });
 
   it('ランダム巡回のnextBeforeは2^52+start未満だけ受け付ける', () => {
