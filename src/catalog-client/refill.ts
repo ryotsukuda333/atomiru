@@ -1,6 +1,6 @@
 // 共通キャッシュの自動追加取得（POST /api/refill）。探す画面で残りが少ないときだけ、背景で1件ずつ。
 // 同一オリジン固定URL・本文なし・redirect禁止・本文込みtimeout・展開後サイズ上限は/api/catalogと同じ。
-// 同時1件、版×種類ごとに1回、連鎖上限・クールダウン付き。429/401はこのページ表示中は以後送らない。
+// 同時1件、版×種類×ジャンルごとに1回、連鎖上限・クールダウン付き。429/401はこのページ表示中は以後送らない。
 import {
   getFreshness,
   isCatalogRevisionOf,
@@ -23,6 +23,13 @@ export const REFILL_THRESHOLD = 20;
 export const REFILL_MAX_CHAIN = 2;
 /** 自動追加の最短間隔。 */
 export const REFILL_COOLDOWN_MS = 3_000;
+/** 通信中に条件が変わったときの再確認までの待ち。 */
+export const REFILL_BUSY_RETRY_MS = 1_000;
+
+/** X-Catalog-Genreに使えるID: 正の整数のTMDBジャンルID。アニメーション(16)と架空デモ用(900000000台)は不可。 */
+export function isValidRefillGenreId(id: unknown): id is number {
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 && id < 900_000_000 && id !== 16;
+}
 
 export type RefillResponse =
   | { readonly kind: 'ok'; readonly catalog: Catalog }
@@ -36,6 +43,8 @@ export interface PostRefillOptions {
   readonly fetch: FetchPort;
   readonly version: string;
   readonly filter: Filter;
+  /** 有効なTMDBジャンルID 1個。指定時だけX-Catalog-Genreを付ける。 */
+  readonly genreId?: number | null;
   readonly timeoutMs?: number;
   readonly maxBytes?: number;
 }
@@ -45,7 +54,12 @@ async function runPost(opts: PostRefillOptions, signal: AbortSignal, maxBytes: n
   try {
     res = await opts.fetch(REFILL_URL, {
       method: 'POST',
-      headers: { Accept: 'application/json', 'X-Catalog-Version': opts.version, 'X-Catalog-Filter': opts.filter },
+      headers: {
+        Accept: 'application/json',
+        'X-Catalog-Version': opts.version,
+        'X-Catalog-Filter': opts.filter,
+        ...(opts.genreId != null ? { 'X-Catalog-Genre': String(opts.genreId) } : {}),
+      },
       redirect: 'error',
       credentials: 'same-origin',
       cache: 'no-store',
@@ -92,6 +106,7 @@ async function runPost(opts: PostRefillOptions, signal: AbortSignal, maxBytes: n
 export async function postRefill(opts: PostRefillOptions): Promise<RefillResponse> {
   if (parseCatalogRevision(opts.version) === null) return { kind: 'error', reason: 'invalid-catalog' };
   if (!FILTERS.includes(opts.filter)) return { kind: 'error', reason: 'invalid-catalog' };
+  if (opts.genreId != null && !isValidRefillGenreId(opts.genreId)) return { kind: 'error', reason: 'invalid-catalog' };
   const timeoutMs = opts.timeoutMs ?? FETCH_TIMEOUT_MS;
   const maxBytes = opts.maxBytes ?? MAX_BODY_BYTES;
   const controller = new AbortController();
@@ -138,6 +153,8 @@ export interface RefillRequest {
   readonly filter: Filter;
   /** 選択中の種類の未判断件数（表示中の1枚を含む）。 */
   readonly remaining: number;
+  /** ジャンル指定時のTMDBジャンルID（remainingはジャンル適用後の件数）。未指定なら従来どおり種類だけ。 */
+  readonly genreId?: number | null;
 }
 
 export interface CatalogRefillDeps {
@@ -184,22 +201,42 @@ export class CatalogRefill {
     this.chain = 0;
   }
 
-  /** 条件を満たすときだけ1件送る。送らない場合はnull。 */
-  maybeRefill(req: RefillRequest): Promise<RefillStatus> | null {
-    if (this.inflight || this.stopped) return null;
+  /**
+   * 通信中・クールダウン中だけが理由で今は送れない場合の、再確認までの待ち時間（ms）。
+   * それ以外（送れる/条件外/打ち切り）はnull。条件変更を失わないための再予約に使う。
+   */
+  deferMs(req: RefillRequest): number | null {
+    const c = this.check(req);
+    return typeof c === 'number' ? c : null;
+  }
+
+  /** 送れるなら鍵、通信中/クールダウンなら待ちms、それ以外はnull。 */
+  private check(req: RefillRequest): { readonly key: string; readonly base: string } | number | null {
+    if (this.stopped) return null;
     const threshold = this.deps.threshold ?? REFILL_THRESHOLD;
     if (!Number.isInteger(req.remaining) || req.remaining < 0 || req.remaining > threshold) return null;
     const rev = parseCatalogRevision(req.version);
     if (!rev || !FILTERS.includes(req.filter)) return null;
-    const key = `${req.version}\n${req.filter}`;
-    if (this.attempted.has(key) || this.ended.has(`${rev.base}\n${req.filter}`)) return null;
+    if (req.genreId != null && !isValidRefillGenreId(req.genreId)) return null;
+    const g = req.genreId ?? '';
+    const key = `${req.version}\n${req.filter}\n${g}`;
+    if (this.attempted.has(key) || this.ended.has(`${rev.base}\n${req.filter}\n${g}`)) return null;
     if (this.chain >= (this.deps.maxChain ?? REFILL_MAX_CHAIN)) return null;
+    if (this.inflight) return REFILL_BUSY_RETRY_MS;
+    const wait = this.lastAttemptAt + (this.deps.cooldownMs ?? REFILL_COOLDOWN_MS) - this.deps.now();
+    if (wait > 0) return wait;
+    return { key, base: rev.base };
+  }
+
+  /** 条件を満たすときだけ1件送る。送らない場合はnull。 */
+  maybeRefill(req: RefillRequest): Promise<RefillStatus> | null {
+    const c = this.check(req);
+    if (c === null || typeof c === 'number') return null;
     const now = this.deps.now();
-    if (now - this.lastAttemptAt < (this.deps.cooldownMs ?? REFILL_COOLDOWN_MS)) return null;
-    this.attempted.add(key);
+    this.attempted.add(c.key);
     this.chain++;
     this.lastAttemptAt = now;
-    const p = this.run(req, rev.base).then((s) => {
+    const p = this.run(req, c.base).then((s) => {
       this.setStatus(s);
       return s;
     }).finally(() => {
@@ -221,10 +258,11 @@ export class CatalogRefill {
       fetch: this.deps.fetch,
       version: req.version,
       filter: req.filter,
+      ...(req.genreId != null ? { genreId: req.genreId } : {}),
       ...(this.deps.timeoutMs !== undefined ? { timeoutMs: this.deps.timeoutMs } : {}),
       ...(this.deps.maxBytes !== undefined ? { maxBytes: this.deps.maxBytes } : {}),
     });
-    const endKey = `${base}\n${req.filter}`;
+    const endKey = `${base}\n${req.filter}\n${req.genreId ?? ''}`;
     switch (res.kind) {
       case 'end':
         this.ended.add(endKey);

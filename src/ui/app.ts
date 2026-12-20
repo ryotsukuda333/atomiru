@@ -48,7 +48,15 @@ import {
   tmdbUrl,
   type RatingView,
 } from './format';
-import { NO_GENRE, NO_GENRE_LABEL, genreLabels, genreOptions, matchesGenre } from './genres';
+import {
+  NO_GENRE,
+  NO_GENRE_LABEL,
+  genreKeptAfterKindChange,
+  genreLabels,
+  genreOptions,
+  genreRefillId,
+  matchesGenre,
+} from './genres';
 import { loadLocalNotes, type LocalNotes } from './local-notes';
 import { loadNetflixIds, netflixLink, type NetflixIds } from './netflix';
 import { contactLink, openInfo, type InfoPage, type SourceInfo } from './info';
@@ -66,6 +74,7 @@ import {
   REFILL_THRESHOLD,
   type CatalogMode,
   type FetchPort,
+  type RefillRequest,
   type RefillStatus,
   type SyncOutcome,
 } from '../catalog-client/index';
@@ -102,6 +111,8 @@ interface ShelfEntry {
 }
 
 const MAX_TIMEOUT = 2_147_483_647;
+/** 通信中・クールダウン中の自動追加の再予約の上限（条件変更ごとに数え直す）。 */
+const REFILL_MAX_RETRIES = 3;
 
 export class App {
   private storage: MiruStorage | null = null;
@@ -155,6 +166,7 @@ export class App {
   private initialSyncSettled = false;
   private refill: CatalogRefill | null = null;
   private refillTimer: ReturnType<typeof setTimeout> | null = null;
+  private refillRetries = 0;
   /** 件数の近くに出す追加取得の状態（通知欄とは別。再描画でも同じ要素を使う）。 */
   private readonly refillStatusEl: HTMLElement = h('p', { class: 'refill-status', 'data-fid': 'refill-status', 'aria-live': 'polite' });
 
@@ -366,8 +378,10 @@ export class App {
    * 自動追加取得の予約（デバウンス）。探す画面・表示中・起動時確認の完了後・有効な共通カタログだけ。
    * 判断/絞り込み/起動時確認/探すへの切替のあとに呼ぶ。送るかどうかはCatalogRefillが版×種類で1回に絞る。
    */
-  private scheduleRefill(delayMs = 250): void {
+  private scheduleRefill(delayMs = 250, retry = false): void {
     if (!this.refill || this.mode !== 'shared') return;
+    // 外からの予約（条件・判断の変化）は再予約回数を数え直す。通信中/クールダウン中の再予約だけ有限回数える。
+    if (!retry) this.refillRetries = 0;
     if (this.refillTimer !== null) clearTimeout(this.refillTimer);
     this.refillTimer = setTimeout(() => {
       this.refillTimer = null;
@@ -382,9 +396,24 @@ export class App {
     if (!this.initialSyncSettled || this.sync?.isChecking || this.loading || this.dbProblem) return;
     if (this.screen !== 'discover' || this.detailKey || document.visibilityState === 'hidden') return;
     if (this.isDemo || !this.canExplore() || this.limitReached) return;
-    const remaining = this.queue(this.filter).length;
-    const pending = refill.maybeRefill({ version: snap.catalog.version, filter: this.filter, remaining });
-    if (!pending) return;
+    // ジャンル指定中はジャンル適用後の実際の未判断数で判定し、ジャンルIDを添える。全件なら従来どおり種類だけ。
+    const genreId = genreRefillId(this.genre, this.filter);
+    const req: RefillRequest = {
+      version: snap.catalog.version,
+      filter: this.filter,
+      remaining: this.visibleQueue().length,
+      ...(genreId !== null ? { genreId } : {}),
+    };
+    const pending = refill.maybeRefill(req);
+    if (!pending) {
+      // 通信中・クールダウン中に条件が変わった場合、新しい条件での補充を失わないよう有限回だけ再予約する。
+      const wait = refill.deferMs(req);
+      if (wait !== null && this.refillRetries < REFILL_MAX_RETRIES) {
+        this.refillRetries++;
+        this.scheduleRefill(wait + 100, true);
+      }
+      return;
+    }
     const status = await pending;
     if (status.kind !== 'added' && status.kind !== 'none') return;
     // 判断の保存中ならその完了時のrefreshが新しい順列を読む。ドラッグ中は終わってから描画する。
@@ -598,7 +627,7 @@ export class App {
     this.currentKey = keys[0] ?? null;
   }
 
-  /** 種類フィルターとジャンルのAND。自動追加の判定には使わない（種類だけのqueueを使う）。 */
+  /** 種類フィルターとジャンルのAND。自動追加の判定にもこの件数を使う（ジャンル指定なしなら種類だけと同じ）。 */
   private visibleQueue(): WorkKey[] {
     const q = this.queue(this.filter);
     if (this.genre === NO_GENRE) return q;
@@ -1007,8 +1036,11 @@ export class App {
     this.undo = null;
     this.filter = filter;
     this.expandedKey = null;
+    // 新しい種類に無い/合わないジャンル（例: 映画にTV専用のリアリティ）は解除する。
+    const dropped = !genreKeptAfterKindChange(this.works.values(), this.genre, filter) ? this.genre : null;
+    if (dropped !== null) this.genre = NO_GENRE;
     this.reshuffleDeck();
-    this.announce('');
+    this.announce(dropped !== null ? `この種類にないためジャンル「${dropped}」の指定を解除しました` : '');
     const storage = this.storage;
     if (!storage) {
       this.render();
@@ -1028,7 +1060,7 @@ export class App {
     this.scheduleRefill();
   }
 
-  /** ジャンルの変更（端末に保存しない・自動追加の判定にも使わない）。 */
+  /** ジャンルの変更（端末に保存しない）。探すではジャンル適用後の残りで自動追加を予約する。 */
   private changeGenre(genre: string): void {
     if (this.busy || genre === this.genre) return;
     this.undo = null;
@@ -1037,6 +1069,9 @@ export class App {
     this.reshuffleDeck();
     this.announce(genre === NO_GENRE ? 'ジャンル指定を解除しました' : `ジャンル「${genre}」で絞り込みました`);
     this.render();
+    // ジャンルの選び直しは利用者の操作なので自動連鎖を数え直す（版×種類×ジャンル1回・クールダウンは維持）。
+    this.refill?.noteUserProgress();
+    this.scheduleRefill();
   }
 
   /** 絞り込みをすべて解除する（種類=すべて、ジャンル指定なし）。 */
@@ -1049,6 +1084,7 @@ export class App {
     else {
       if (genreChanged) this.reshuffleDeck();
       this.render();
+      if (genreChanged) this.scheduleRefill();
     }
   }
 
@@ -1322,7 +1358,7 @@ export class App {
       'select',
       { id, class: 'genre-select', 'data-fid': id, 'data-lock': true, disabled: this.busy, onchange: () => this.changeGenre(select.value) },
       h('option', { value: NO_GENRE, selected: this.genre === NO_GENRE }, NO_GENRE_LABEL),
-      ...genreOptions(this.works.values(), this.genre).map((g) => h('option', { value: g, selected: this.genre === g }, g)),
+      ...genreOptions(this.works.values(), this.genre, this.filter).map((g) => h('option', { value: g, selected: this.genre === g }, g)),
     ) as HTMLSelectElement;
     const chosen = this.genre !== NO_GENRE;
     return h(
@@ -1459,13 +1495,30 @@ export class App {
     );
   }
 
+  /** 今回の一覧に、選択中の種類・ジャンルの作品が判断済みも含めて1件でもあるか（見終わり/未入手の区別）。 */
+  private hasAnyInScope(filter: Filter, genre: string): boolean {
+    for (const w of this.works.values()) {
+      if (matchesFilter(w, filter) && matchesGenre(w.genreIds, genre)) return true;
+    }
+    return false;
+  }
+
+  /** 今回の一覧にまだ1件も無い（未入手）ときの文。見終わったとは断定しない（追加の状態は上の欄に出る）。 */
+  private notYetText(): string {
+    return this.mode === 'shared'
+      ? 'この条件の候補はまだ届いていません。候補が少ないときは自動で追加を試みます。'
+      : 'この条件の候補はまだありません。';
+  }
+
   private emptyDiscover(): HTMLElement {
     if (this.genre !== NO_GENRE && this.queue(this.filter).length > 0) {
       const scope = this.filter === 'all' ? '' : `${FILTER_LABELS[this.filter]}・`;
+      const seen = this.hasAnyInScope(this.filter, this.genre);
       return h(
         'div',
-        { class: 'state-panel ticket-frame' },
-        h('h3', {}, `「${scope}${this.genre}」の候補は見終わりました`),
+        { class: 'state-panel ticket-frame', 'data-fid': seen ? 'genre-done' : 'genre-none' },
+        h('h3', {}, seen ? `「${scope}${this.genre}」の候補は見終わりました` : `「${scope}${this.genre}」の候補はありません`),
+        seen ? null : h('p', {}, this.notYetText()),
         h('div', { class: 'row' },
           h('button', { type: 'button', class: 'btn', 'data-lock': true, 'data-fid': 'genre-reset', onclick: () => this.changeGenre(NO_GENRE) }, 'ジャンル指定を解除'),
           this.filter !== 'all'
@@ -1475,10 +1528,12 @@ export class App {
       );
     }
     if (this.filter !== 'all' && this.queue('all').length > 0) {
+      const seen = this.hasAnyInScope(this.filter, NO_GENRE);
       return h(
         'div',
         { class: 'state-panel ticket-frame' },
-        h('h3', {}, `「${FILTER_LABELS[this.filter]}」の候補は見終わりました`),
+        h('h3', {}, seen ? `「${FILTER_LABELS[this.filter]}」の候補は見終わりました` : `「${FILTER_LABELS[this.filter]}」の候補はありません`),
+        seen ? null : h('p', {}, this.notYetText()),
         h('button', { type: 'button', class: 'btn', 'data-lock': true, 'data-fid': 'see-all', onclick: () => this.resetFilters() }, 'すべてを見る'),
       );
     }

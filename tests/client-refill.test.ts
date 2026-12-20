@@ -17,7 +17,9 @@ import {
   CatalogRefill,
   CatalogSync,
   MAX_BODY_BYTES,
+  REFILL_BUSY_RETRY_MS,
   REFILL_URL,
+  isValidRefillGenreId,
   postRefill,
   type FetchPort,
 } from '../src/catalog-client/index';
@@ -242,5 +244,61 @@ describe('CatalogRefill: 自動追加の制御', () => {
     const bad = await setup(() => jsonRes(cat(BASE, 30)));
     expect(bad.refill.maybeRefill({ version: 'test-2026-12-09', filter: 'all', remaining: 3 })).toBeNull();
     expect(bad.f.calls).toHaveLength(0);
+  });
+
+  it('ジャンル未指定ではX-Catalog-Genreを付けず、指定時だけ数字IDを1個付ける', async () => {
+    const { f, refill } = await setup(() => new Response(null, { status: 503 }));
+    await refill.maybeRefill({ version: BASE, filter: 'movie', remaining: 5 });
+    expect(f.calls[0]!.init.headers).not.toHaveProperty('X-Catalog-Genre');
+    await refill.maybeRefill({ version: BASE, filter: 'movie', remaining: 0, genreId: 27 });
+    expect(f.calls[1]!.init.headers).toMatchObject({ 'X-Catalog-Filter': 'movie', 'X-Catalog-Genre': '27' });
+  });
+
+  it('16・デモID・不正値のジャンルは送らない（postRefillも送信前にerror）', async () => {
+    const { f, refill } = await setup(() => new Response(null, { status: 503 }));
+    for (const genreId of [16, 900_000_018, 0, -1, 1.5, Number.NaN]) {
+      expect(refill.maybeRefill({ version: BASE, filter: 'all', remaining: 0, genreId })).toBeNull();
+      expect(await postRefill({ fetch: f.fn, version: BASE, filter: 'all', genreId })).toMatchObject({ kind: 'error' });
+    }
+    expect(f.calls).toHaveLength(0);
+    expect(isValidRefillGenreId(18)).toBe(true);
+  });
+
+  it('同じ版×種類でもジャンルごとに重複抑止・終了を区別する', async () => {
+    const { f, refill } = await setup(() => new Response(null, { status: 204 }));
+    expect(await refill.maybeRefill({ version: BASE, filter: 'movie', remaining: 3 })).toEqual({ kind: 'end' });
+    expect(refill.maybeRefill({ version: BASE, filter: 'movie', remaining: 3 })).toBeNull();
+    refill.noteUserProgress();
+    expect(await refill.maybeRefill({ version: BASE, filter: 'movie', remaining: 0, genreId: 27 })).toEqual({ kind: 'end' });
+    expect(refill.maybeRefill({ version: BASE, filter: 'movie', remaining: 0, genreId: 27 })).toBeNull();
+    expect(await refill.maybeRefill({ version: BASE, filter: 'movie', remaining: 0, genreId: 35 })).toEqual({ kind: 'end' });
+    expect(f.calls).toHaveLength(3);
+  });
+
+  it('通信中・クールダウン中だけ再確認の待ち時間を返し、それ以外はnull（再予約は有限）', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const clock = { t: T0 + HOUR_MS };
+    const s = await open(T0 + HOUR_MS);
+    await s.adoptCatalog(cat(BASE, 30));
+    const f = fakeFetch(async () => {
+      await gate;
+      return new Response(null, { status: 503 });
+    });
+    const refill = new CatalogRefill({ storage: s, fetch: f.fn, now: () => clock.t, exclusive: new BusyGate(), cooldownMs: 3_000 });
+    const p = refill.maybeRefill({ version: BASE, filter: 'all', remaining: 5 })!;
+    const next = { version: BASE, filter: 'all' as const, remaining: 2, genreId: 18 };
+    expect(refill.maybeRefill(next)).toBeNull();
+    expect(refill.deferMs(next)).toBe(REFILL_BUSY_RETRY_MS);
+    // 条件外（残りが多い）は待っても送らないのでnull。
+    expect(refill.deferMs({ ...next, remaining: 50 })).toBeNull();
+    release();
+    await p;
+    clock.t += 1_000;
+    expect(refill.deferMs(next)).toBe(2_000);
+    clock.t += 2_000;
+    expect(refill.deferMs(next)).toBeNull();
+    expect(refill.maybeRefill(next)).not.toBeNull();
+    expect(f.calls).toHaveLength(2);
   });
 });
