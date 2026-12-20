@@ -45,51 +45,17 @@ export interface Notice {
 export const NOTICES: readonly Notice[] = [
   {
     date: '2026-12-20',
-    title: '投票数が少ない作品は星を表示しません',
+    title: 'アトミルをリリースしました',
     body: [
-      'TMDBの投票数が30票未満の作品は、点数にかかわらず星を表示しないようにしました（これまでは星1つを表示していました）。',
-      '点数と投票数は引き続き「あとで観る」の作品詳細で確認でき、30票未満の場合は「評価保留」と表示します。星の基準は利用規約の「星の評価基準」に載せています。',
-    ],
-  },
-  {
-    date: '2026-12-20',
-    title: '画面をリニューアルしました',
-    body: [
-      '画面のデザインを新しくしました。',
-      '「あとで観る」から作品を外すときは確認を表示します。外した後は取り消せません。',
-      '「あとで観る」の作品詳細で「Xでシェア」を押すと、新しいタブでX（旧Twitter）の投稿画面を開きます。投稿するかどうかはX上でご自身が決め、自動で投稿することはありません。',
-    ],
-  },
-  {
-    date: '2026-12-20',
-    title: '種類の分け方と評価の星を変更しました',
-    body: [
-      '種類は「映画」「ドラマ」「アニメ」「すべて」になりました。「ドラマ」はジャンルにドラマを含むアニメ以外のシリーズだけで、作品情報がない記録は「すべて」に表示されます。',
-      'カードの評価は右上に星1〜3つ（星1つ・2つは銀、3つは金）だけで表示します。星の基準は利用規約の「星の評価基準」に載せています。点数と件数は「あとで観る」の詳細で確認できます。',
-    ],
-  },
-  {
-    date: '2026-12-20',
-    title: '名称を「アトミル」に変更しました',
-    body: ['アプリの名称を「アトミル」に変更しました。', 'これまでに保存した「あとで観る」のリストやスキップの記録は、そのまま引き続き使えます。'],
-  },
-  {
-    date: '2026-12-20',
-    title: 'ジャンルで絞り込めます',
-    body: [
-      '「探す」と「あとで観る」で、種類（映画・ドラマ・アニメ）に加えてジャンルでも絞り込めます。',
-      'ジャンルの選択は端末に保存されず、ページを開き直すと「ジャンル指定なし」に戻ります。',
-    ],
-  },
-  {
-    date: '2026-12-20',
-    title: 'カードのスワイプ演出',
-    body: [
-      'カードを右へ動かすと「あとで観る」、左へ動かすと「スキップ」の表示と背景の色が現れ、指を離すとカードが画面の外へ送り出されます。',
-      '下のボタンや、カードを選んで←→キーでも同じ操作ができます。',
+      'アトミルをリリースしました。Netflixで配信されている可能性のある作品をカードで表示し、右へスワイプで「あとで観る」、左へスワイプで「スキップ」を記録できます。',
+      '記録はこの端末のブラウザー内だけに保存されます。ご意見・不具合のご連絡は、設定の「お問い合わせ（X）」からお寄せください。',
     ],
   },
 ];
+
+/** 問い合わせ先（運営者のXアカウント）。新しいタブで開く。 */
+export const CONTACT_URL = 'https://x.com/tsukuda_ryo';
+export const CONTACT_LABEL = 'お問い合わせ（X）';
 
 /** 掲載日の新しい順（同日は元の順）。 */
 export function sortedNotices(list: readonly Notice[] = NOTICES): Notice[] {
@@ -161,6 +127,32 @@ function externalLink(href: string, label: string): HTMLAnchorElement {
   );
 }
 
+/** 問い合わせ先への直接リンク（新しいタブ・参照元を送らない）。設定と規約・ポリシーで共通に使う。 */
+export function contactLink(className = 'info-external'): HTMLAnchorElement {
+  return h(
+    'a',
+    {
+      class: className,
+      href: CONTACT_URL,
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      referrerpolicy: 'no-referrer',
+      'data-fid': 'contact',
+    },
+    CONTACT_LABEL,
+    h('span', { class: 'visually-hidden' }, '（外部サイト・新しいタブ）'),
+    h('span', { 'aria-hidden': 'true' }, ' ↗'),
+  );
+}
+
+function contactSection(title: string): HTMLElement {
+  return section(
+    title,
+    h('p', {}, '本サービスへのお問い合わせ・不具合のご連絡は、運営者のX（旧Twitter）アカウントへお寄せください。返信や対応はお約束できません。'),
+    h('p', { class: 'info-links' }, contactLink()),
+  );
+}
+
 function section(title: string, ...children: Array<Node | string | null>): HTMLElement {
   return h('section', { class: 'info-section' }, h('h3', {}, title), ...children);
 }
@@ -169,11 +161,15 @@ function list(...items: string[]): HTMLElement {
   return h('ul', { class: 'info-list' }, ...items.map((t) => h('li', {}, t)));
 }
 
-function draftBadge(): HTMLElement {
+/** 規約・ポリシーの制定日（公開日）。 */
+export const POLICY_EFFECTIVE_DATE = '2026-12-20';
+
+function effectiveDate(): HTMLElement {
   return h(
     'p',
-    { class: 'draft-badge' },
-    'ドラフト（プレビュー版）: 正式公開前の草案です。内容は変更される場合があります。',
+    { class: 'policy-date' },
+    '制定日: ',
+    h('time', { datetime: POLICY_EFFECTIVE_DATE }, formatNoticeDate(POLICY_EFFECTIVE_DATE)),
   );
 }
 
@@ -244,7 +240,7 @@ function renderCredits(src: SourceInfo, nowMs: number): HTMLElement[] {
 
 function renderTerms(): HTMLElement[] {
   return [
-    draftBadge(),
+    effectiveDate(),
     section(
       '1. 本サービスについて',
       h('p', {}, 'アトミル（以下「本サービス」）は、日本のNetflixで配信されている可能性のある作品を候補として表示し、「あとで観る」「スキップ」をこの端末に記録できる非公式・非商用のサービスです。'),
@@ -302,12 +298,13 @@ function renderTerms(): HTMLElement[] {
       '8. 規約の変更',
       h('p', {}, '本規約を変更する場合は、アプリ内のお知らせで告知します。'),
     ),
+    contactSection('9. お問い合わせ'),
   ];
 }
 
 function renderPrivacy(): HTMLElement[] {
   return [
-    draftBadge(),
+    effectiveDate(),
     section(
       '1. 端末に保存する情報',
       h('p', {}, '次の情報は、この端末のブラウザー内（IndexedDB）だけに保存し、本サービスのサーバーへは送りません。'),
@@ -331,7 +328,7 @@ function renderPrivacy(): HTMLElement[] {
         '候補を追加するときは、表示中の候補一覧の版と、選択中の種類を送ります。',
         'これらの通信では、通信の仕組み上、IPアドレスやブラウザーの種類などがサーバーやホスティング事業者に届きます。',
         '作品のポスター画像を表示するときは、端末からTMDBの画像配信サーバー（image.tmdb.org）へ直接通信します。',
-        'NetflixやTMDBなど外部サイトへのリンクを押したときだけ、そのサイトへ移動します。移動先での情報の扱いは各社の方針に従います。',
+        'NetflixやTMDB、お問い合わせ先のXなど外部サイトへのリンクを押したときだけ、そのサイトへ移動します（参照元のページの情報は送りません）。移動先での情報の扱いは各社の方針に従います。',
         '「あとで観る」の作品詳細で「Xでシェア」を押したときだけ、新しいタブでX（旧Twitter）の投稿画面を開き、定型文と作品名（長い場合は短縮）、ハッシュタグ（#アトミルと、作れる場合は作品名から作ったタグ）、その作品の共有ページの公開URL（設定されている場合のみ。https://公開サイト/share/movie/番号 または /share/tv/番号 の形式で、番号はTMDBが公開している作品番号だけ）を渡します。記録や履歴、端末の情報、表示中のページのURLやクエリは渡しません。投稿するかどうかはX上で利用者が決め、自動で投稿することはありません。',
         '共有ページ（/share/…）は、共通の候補一覧にある作品名とポスターだけを表示します。ポスター画像はTMDBの画像配信サーバー（image.tmdb.org）から直接読み込まれ、本サービスは画像を保存・中継しません。作品情報を表示できない時はアトミル共通の画像を使います。',
         '架空デモの表示では、作品情報・画像とも端末内のものだけを使い、通信しません。',
@@ -341,6 +338,7 @@ function renderPrivacy(): HTMLElement[] {
       '4. 本ポリシーの変更',
       h('p', {}, '本ポリシーを変更する場合は、アプリ内のお知らせで告知します。'),
     ),
+    contactSection('5. お問い合わせ'),
   ];
 }
 

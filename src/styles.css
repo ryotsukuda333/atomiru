@@ -292,6 +292,11 @@ select:disabled {
 /* ---------- 種類（横4等分の連結した切替。単一選択のradio） ---------- */
 .filter-row {
   container-type: inline-size;
+  /* 傾いたカード（ステージは上へ8pxまで描く）や判断色より常に前面に置き、紙で覆う（種類・ジャンルの色を変えない）。 */
+  position: relative;
+  z-index: 2;
+  background: var(--grain), var(--paper);
+  background-attachment: fixed;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -460,7 +465,8 @@ select:disabled {
   position: absolute;
   top: 10px;
   left: 12px;
-  z-index: 1;
+  /* 判断色のオーバーレイ（.swipe-badge）より前面。札の色はスワイプ中も変えない。 */
+  z-index: 4;
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
@@ -476,7 +482,8 @@ select:disabled {
   max-width: 100%;
   padding: 1px 6px;
   border-radius: 2px;
-  background: rgb(35 31 27 / 0.7);
+  /* 不透明（下の判断色・画像が透けて色が変わらないように）。 */
+  background: var(--ink);
   color: var(--paper);
   font-size: 0.6875rem;
   line-height: 1.4;
@@ -849,7 +856,8 @@ select:disabled {
   grid-area: 1 / 1;
   align-self: end;
   position: relative;
-  z-index: 1;
+  /* 判断色のオーバーレイ（.swipe-badge, z-index 3）より前面。タイトル・タグはスワイプ中も同じ色。 */
+  z-index: 4;
   min-width: 0;
   padding: 0 16px 8px;
   text-shadow: 0 1px 2px rgb(0 0 0 / 0.6);
@@ -881,7 +889,8 @@ select:disabled {
   min-height: 22px;
   padding: 0 8px;
   border-color: rgb(255 247 232 / 0.4);
-  background: rgb(255 247 232 / 0.12);
+  /* 不透明な地（紙12%を墨に混ぜた色）。透過だと下の判断色が透けてタグの色が変わる。 */
+  background: #3d3934;
   color: var(--paper);
   font-size: 0.75rem;
 }
@@ -892,7 +901,7 @@ select:disabled {
 
 .ticket .tag-rating {
   border-color: rgb(227 191 98 / 0.6);
-  background: rgb(227 191 98 / 0.18);
+  background: #463c28;
 }
 
 .ticket .rating-score {
@@ -1316,8 +1325,9 @@ select:disabled {
   height: 21px;
 }
 
-/* 傾き中の色・記号はリボンより上に。 */
+/* 傾き中の色・記号はリボンより上に。ポスター段（grid 1行目）だけを覆い、本文・タグ（z-index 4）は覆わない。 */
 .ticket .swipe-badge {
+  grid-area: 1 / 1;
   z-index: 3;
 }
 
@@ -1814,6 +1824,15 @@ dialog section p {
   list-style: none;
 }
 
+/* 問い合わせ先（X）への直接リンク。案内ページの入口と同じボタン形で、外部リンクと分かる↗付き。 */
+a.settings-contact {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  text-decoration: none;
+}
+
 /* ---------- 案内dialog（お知らせ・クレジット・規約・ポリシー） ---------- */
 dialog.info {
   /* モバイルでも本文を縦スクロールで最後まで読める（背後のページはスクロールさせない）。 */
@@ -1880,13 +1899,11 @@ dialog.info section.rating-criteria {
   font-size: 1.0625rem;
 }
 
-.draft-badge {
+.policy-date {
   margin-top: 8px;
-  padding: 6px 10px;
-  border: 1px solid var(--vermilion);
-  border-radius: 4px;
-  color: var(--vermilion);
+  color: var(--ink-2);
   font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .notice-list {

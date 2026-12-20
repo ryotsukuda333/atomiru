@@ -472,18 +472,12 @@ test('shared: ヘッダーはアトミル＋お知らせ＋設定の1行、案�
   await expect(notices).toBeVisible();
   await expect(infoTitle(page)).toBeFocused();
   const items = notices.locator('.notice');
-  // 新着の追加で先頭は変わるため、名称変更の記事を絞り込んで確認する。
-  const renameNotice = items.filter({ hasText: '名称を「アトミル」に変更しました' });
-  await expect(renameNotice.locator('.notice-title')).toHaveText('名称を「アトミル」に変更しました');
-  await expect(renameNotice).toContainText('2026/12/20');
-  await expect(renameNotice).toContainText('そのまま');
-  await expect(notices).toContainText('ジャンル');
+  // 本番公開時のお知らせは「リリースしました」の1件だけ。
+  await expect(items).toHaveCount(1);
+  await expect(items.locator('.notice-title')).toHaveText('アトミルをリリースしました');
+  await expect(items.locator('time')).toHaveAttribute('datetime', '2026-12-20');
+  await expect(items).toContainText('2026/12/20');
   await expect(notices).toContainText('スワイプ');
-  {
-    const dates = await items.locator('time').evaluateAll((els) => els.map((e) => e.getAttribute('datetime') ?? ''));
-    expect(dates.length).toBeGreaterThanOrEqual(3);
-    expect(dates, '新着順').toEqual([...dates].sort().reverse());
-  }
   // 最初のページには「戻る」を出さない（閉じるだけ）。
   await expect(notices.getByRole('button', { name: /戻る$/ })).toBeHidden();
   await expectDialogScrollable(notices, 'お知らせ');
@@ -497,7 +491,10 @@ test('shared: ヘッダーはアトミル＋お知らせ＋設定の1行、案�
   const privacy = infoDialog(page, 'プライバシーポリシー');
   await expect(privacy).toBeVisible();
   await expect(infoTitle(page)).toBeFocused();
-  await expect(privacy.locator('.draft-badge')).toContainText('ドラフト（プレビュー版）');
+  await expect(privacy.locator('.policy-date')).toContainText('2026/12/20');
+  await expect(privacy).not.toContainText(/ドラフト|草案|プレビュー版/);
+  await expect(privacy.locator('.draft-badge')).toHaveCount(0);
+  await expect(privacy.locator('[data-fid="contact"]')).toHaveAttribute('href', 'https://x.com/tsukuda_ryo');
   for (const t of ['IndexedDB', 'バックアップ', 'ログイン', '広告', '同一オリジン', '版', '種類', 'IPアドレス', 'image.tmdb.org', 'Netflix', 'お知らせで告知']) {
     await expect(privacy).toContainText(t);
   }
@@ -567,7 +564,10 @@ test('shared: ヘッダーはアトミル＋お知らせ＋設定の1行、案�
   const termsLink = settings.getByRole('button', { name: '利用規約', exact: true });
   await termsLink.click();
   await expect(terms).toBeVisible();
-  await expect(terms.locator('.draft-badge')).toContainText('ドラフト（プレビュー版）');
+  await expect(terms.locator('.policy-date')).toContainText('2026/12/20');
+  await expect(terms).not.toContainText(/ドラフト|草案|プレビュー版/);
+  await expect(terms.locator('.draft-badge')).toHaveCount(0);
+  await expect(terms.locator('[data-fid="contact"]')).toHaveAttribute('target', '_blank');
   for (const t of ['非公式', '非商用', '日本のNetflix', '候補', 'Netflixで確認', '保証しません', '自動化された手段', '転載', 'お知らせで告知', '© 2026 アトミル']) {
     await expect(terms).toContainText(t);
   }

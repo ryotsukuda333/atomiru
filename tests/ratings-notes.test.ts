@@ -252,7 +252,8 @@ describe('評価: 利用規約の星の基準と実判定（取得値→normaliz
     }
     expect(infoSource).not.toMatch(/帯/);
     expect(infoSource).not.toContain('投票数1～29票（点数は問わない）、または');
-    expect(infoSource).toContain("title: '投票数が少ない作品は星を表示しません'");
+    // 本番公開時のお知らせは「リリースしました」の1件だけ（星の変更告知は載せない）。
+    expect(infoSource).not.toContain("title: '投票数が少ない作品は星を表示しません'");
   });
 });
 

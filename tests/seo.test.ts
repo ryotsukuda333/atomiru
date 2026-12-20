@@ -1,0 +1,99 @@
+// 本番公開向けSEO: title/description/OGP/Xの整合、robots.txt・sitemap.xml、本番だけのJSON-LD、架空デモのnoindex。
+import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import indexHtml from '../index.html?raw';
+import { applySiteHead, DEMO_ROBOTS_META, websiteJsonLd } from '../vite.config';
+import { PublicSiteUrlError } from '../src/ui/share';
+
+const read = (p: string): string => readFileSync(fileURLToPath(new URL(p, import.meta.url)), 'utf8');
+const robots = read('../public/robots.txt');
+const sitemap = read('../public/sitemap.xml');
+const PROD = 'https://atomiru.pages.dev/';
+
+function meta(html: string, attr: 'name' | 'property', key: string): string {
+  const m = html.match(new RegExp(`<meta ${attr}="${key}" content="([^"]*)"`));
+  expect(m, key).not.toBeNull();
+  return m![1]!;
+}
+
+function jsonLd(html: string): Record<string, unknown>[] {
+  return [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]!));
+}
+
+describe('index.html のtitle・description・OGP・X', () => {
+  const title = indexHtml.match(/<title>([^<]*)<\/title>/)![1]!;
+  const description = meta(indexHtml, 'name', 'description');
+
+  it('titleにアトミル・Netflix・映画/ドラマ/アニメ・スワイプが入る', () => {
+    expect(title).toBe('アトミル｜Netflixの映画・ドラマ・アニメをスワイプで探す');
+    for (const w of ['アトミル', 'Netflix', '映画', 'ドラマ', 'アニメ', 'スワイプ']) expect(title).toContain(w);
+    expect(description).toMatch(/アトミル.*Netflix.*映画・ドラマ・アニメ.*スワイプ/);
+    expect(description).toContain('非公式');
+    expect(description.length).toBeLessThanOrEqual(120);
+  });
+
+  it('OGP・Xのtitle/descriptionはtitle・descriptionと一致', () => {
+    expect(meta(indexHtml, 'property', 'og:title')).toBe(title);
+    expect(meta(indexHtml, 'name', 'twitter:title')).toBe(title);
+    expect(meta(indexHtml, 'property', 'og:description')).toBe(description);
+    expect(meta(indexHtml, 'name', 'twitter:description')).toBe(description);
+  });
+
+  it('ソースのindex.htmlにはnoindex・JSON-LDを直書きしない（ビルド時に分岐）', () => {
+    expect(indexHtml).not.toMatch(/name="robots"|application\/ld\+json/);
+  });
+});
+
+describe('ビルド時head（applySiteHead）', () => {
+  it('本番（shared＋公開URL）: canonical・og:url・絶対画像に加え、WebSite JSON-LD（アトミル）を1つ', () => {
+    const out = applySiteHead(indexHtml, 'shared', PROD);
+    expect(out).toContain(`<link rel="canonical" href="${PROD}" />`);
+    expect(out).toContain(`<meta property="og:url" content="${PROD}" />`);
+    expect(out).toContain(`<meta property="og:image" content="${PROD}brand/atomiru-share.png"`);
+    expect(out).not.toContain('name="robots"');
+    const ld = jsonLd(out);
+    expect(ld).toEqual([{ '@context': 'https://schema.org', '@type': 'WebSite', name: 'アトミル', url: PROD, inLanguage: 'ja' }]);
+    expect(out.indexOf('application/ld+json')).toBeLessThan(out.indexOf('</head>'));
+  });
+
+  it('shared でも公開URL未設定なら何も加えない（従来どおり）', () => {
+    expect(applySiteHead(indexHtml, 'shared', null)).toBe(indexHtml);
+  });
+
+  it('架空デモ: 公開URLがあってもnoindexを付け、canonical・og:url・JSON-LDは出さない', () => {
+    for (const url of [null, PROD]) {
+      const out = applySiteHead(indexHtml, 'demo', url);
+      expect(out).toContain(DEMO_ROBOTS_META);
+      expect(DEMO_ROBOTS_META).toContain('noindex');
+      expect(out).not.toMatch(/rel="canonical"|og:url|application\/ld\+json/);
+    }
+  });
+
+  it('公開URLの検証はモードにかかわらず維持（不正値は例外）', () => {
+    expect(() => applySiteHead(indexHtml, 'shared', 'https://localhost/')).toThrow(PublicSiteUrlError);
+    expect(() => applySiteHead(indexHtml, 'demo', 'http://atomiru.pages.dev/')).toThrow(PublicSiteUrlError);
+  });
+
+  it('JSON-LDは<をエスケープし</script>を作らない', () => {
+    expect(websiteJsonLd('https://a.example/</script>')).not.toContain('</script><');
+    expect(websiteJsonLd('https://a.example/</script>').match(/<\/script>/g)).toHaveLength(1);
+  });
+});
+
+describe('robots.txt・sitemap.xml', () => {
+  it('robots.txtはsitemapを指定し、公開ページ・画像・共有ページのクロールを妨げない', () => {
+    expect(robots).toMatch(/^User-agent: \*$/m);
+    expect(robots).toMatch(/^Allow: \/$/m);
+    expect(robots).toMatch(/^Sitemap: https:\/\/atomiru\.pages\.dev\/sitemap\.xml$/m);
+    // Disallow を一切置かない（/brand・/share のOGP画像やXのカード取得も妨げない）。
+    expect(robots).not.toMatch(/^\s*Disallow:/im);
+  });
+
+  it('sitemap.xmlはトップ https://atomiru.pages.dev/ だけ', () => {
+    expect(sitemap.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
+    expect(sitemap).toContain('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">');
+    const locs = [...sitemap.matchAll(/<loc>([^<]*)<\/loc>/g)].map((m) => m[1]);
+    expect(locs).toEqual([PROD]);
+  });
+});

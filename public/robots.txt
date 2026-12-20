@@ -1,0 +1,5 @@
+# アトミル（https://atomiru.pages.dev/）。公開ページ・画像のクロールは制限しない。
+User-agent: *
+Allow: /
+
+Sitemap: https://atomiru.pages.dev/sitemap.xml

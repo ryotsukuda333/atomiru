@@ -51,7 +51,7 @@ import {
 import { NO_GENRE, NO_GENRE_LABEL, genreLabels, genreOptions, matchesGenre } from './genres';
 import { loadLocalNotes, type LocalNotes } from './local-notes';
 import { loadNetflixIds, netflixLink, type NetflixIds } from './netflix';
-import { openInfo, type InfoPage, type SourceInfo } from './info';
+import { contactLink, openInfo, type InfoPage, type SourceInfo } from './info';
 import { runtimePublicUrl, shareIntentUrl } from './share';
 
 // 共有に添える公開URL。ビルド時のVITE_PUBLIC_SITE_URLだけを使い、現在のURL（location）は使わない。
@@ -1176,6 +1176,14 @@ export class App {
       },
       openInfo: (page, opener, closeSettings) => this.openInfo(page, opener, closeSettings),
     });
+    this.addSettingsContact();
+  }
+
+  /** 設定の「このアプリについて」の案内リンク末尾に、問い合わせ先（X）を直接開くリンクを足す。 */
+  private addSettingsContact(): void {
+    const links = document.querySelector<HTMLElement>('dialog.settings[aria-labelledby="settings-title"] .settings-links');
+    if (!links || links.querySelector('[data-fid="contact"]')) return;
+    links.append(h('li', {}, contactLink('btn settings-link settings-contact')));
   }
 
   /**
