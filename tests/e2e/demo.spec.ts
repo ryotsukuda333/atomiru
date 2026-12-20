@@ -1514,7 +1514,143 @@ async function ticketCenter(p: Page): Promise<number> {
   return b.x + b.width / 2;
 }
 
+/**
+ * 判断確定直後から、下敷き（次のカード）と正式カードのポスター画像の拡大率・矩形を毎フレーム記録する。
+ * 正式カードは新しく描かれた article.ticket:not(.ticket-peek) のうち、送り出し中でないもの。
+ */
+async function startPushSampler(p: Page): Promise<void> {
+  await p.evaluate(() => {
+    const w = window as unknown as { __push?: { samples: unknown[]; done: Promise<void> } };
+    const samples: unknown[] = [];
+    const first = document.querySelector('article.ticket:not(.ticket-peek)');
+    const t0 = performance.now();
+    const scale = (img: Element | null | undefined): number | null => {
+      if (!img) return null;
+      const m = getComputedStyle(img).transform;
+      return m === 'none' ? 1 : new DOMMatrixReadOnly(m).a;
+    };
+    const rect = (el: Element | null | undefined): { left: number; top: number; width: number; height: number } | null => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    };
+    const done = new Promise<void>((resolve) => {
+      const tick = (): void => {
+        const t = performance.now() - t0;
+        const peek = document.querySelector('.ticket-peek');
+        const real = [...document.querySelectorAll('article.ticket:not(.ticket-peek)')].find((el) => el !== first && !el.classList.contains('leaving'));
+        samples.push({
+          t,
+          peekKey: (peek as HTMLElement | null)?.dataset['peek'] ?? null,
+          peek: scale(peek?.querySelector('.card-poster img')),
+          peekRect: rect(peek),
+          real: scale(real?.querySelector('.card-poster img')),
+          realRect: rect(real),
+        });
+        if (t > 1500 || (real && t > 400)) return resolve();
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+    w.__push = { samples, done };
+  });
+}
+
+interface PushSample {
+  readonly t: number;
+  readonly peekKey: string | null;
+  readonly peek: number | null;
+  readonly peekRect: { left: number; top: number; width: number; height: number } | null;
+  readonly real: number | null;
+  readonly realRect: { left: number; top: number; width: number; height: number } | null;
+}
+
+async function pushSamples(p: Page): Promise<PushSample[]> {
+  return p.evaluate(async () => {
+    const w = window as unknown as { __push?: { samples: PushSample[]; done: Promise<void> } };
+    await w.__push?.done;
+    return w.__push?.samples ?? [];
+  });
+}
+
+/** 下敷きが出た瞬間から寄り始め、正式カードへ静止・巻き戻りなく続く。 */
+function expectContinuousPush(samples: PushSample[]): void {
+  const peeks = samples.filter((s) => s.peek !== null);
+  expect(peeks.length, '下敷きが見える').toBeGreaterThan(2);
+  expect(peeks[0]!.peek!, '現れた時点で寄り始め（ほぼ100%）').toBeLessThan(1.03);
+  expect(peeks[peeks.length - 1]!.peek!, '下敷きの間に寄る').toBeGreaterThan(peeks[0]!.peek!);
+  const seq = samples.map((s) => s.real ?? s.peek).filter((v): v is number => v !== null);
+  for (let i = 1; i < seq.length; i++) expect(seq[i]!, '巻き戻りなし').toBeGreaterThanOrEqual(seq[i - 1]! - 0.002);
+  const firstReal = samples.findIndex((s) => s.real !== null);
+  expect(firstReal, '正式カードが描かれる').toBeGreaterThan(0);
+  const lastPeek = [...samples.slice(0, firstReal)].reverse().find((s) => s.peek !== null);
+  if (lastPeek) expect(samples[firstReal]!.real!, '引継ぎ時に100%へ戻らない').toBeGreaterThanOrEqual(lastPeek.peek! - 0.002);
+}
+
 test.describe('架空デモ: 確定後の送り出し', () => {
+  test('寄る：確定で現れた下敷きの画像から寄り始め、正式カードへ同じ時計で続く（静止・巻き戻りなし）', async ({ page }) => {
+    await openApp(page);
+    await settleFirstHint(page);
+    for (const way of ['swipe', 'button'] as const) {
+      await idle(page);
+      await nextFrames(page);
+      if (way === 'swipe') {
+        await swipe(page, 'right', 0.45, false);
+        await startPushSampler(page);
+        await page.mouse.up();
+      } else {
+        await startPushSampler(page);
+        await skipButton(page).click();
+      }
+      expectContinuousPush(await pushSamples(page));
+      await idle(page);
+    }
+    await expect(page.locator('.ticket-peek')).toHaveCount(0);
+  });
+
+  test('PC: あらすじ展開中もカード幅・左位置は折りたたみ時と同じ', async ({ page }) => {
+    await useFixedOrder(page);
+    await openApp(page);
+    await settleFirstHint(page);
+    await skipToExpandable(page);
+    const box = (): Promise<{ x: number; width: number; height: number }> => ticket(page).boundingBox().then((b) => b!);
+    const folded = await box();
+    await ticket(page).getByRole('button', { name: '続きを表示' }).click();
+    await expect(ticket(page).locator('.ticket-body.expanded')).toHaveCount(1);
+    const open = await box();
+    expect(Math.abs(open.x - folded.x)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(open.width - folded.width)).toBeLessThanOrEqual(0.5);
+    expect(open.height).toBeGreaterThan(folded.height);
+  });
+
+  // 保存失敗で下敷きを出さないことは「保存失敗時は送り出しを取り消して…」で確かめる（寄るは下敷きにしか掛けない）。
+  test('寄る：設定オフ・reduced-motionでは下敷き・正式カードの画像を動かさない', async ({ page }) => {
+    await openApp(page);
+    await settleFirstHint(page);
+    // オフ：下敷きは出るが静止。
+    const dialog = await openSettings(page);
+    await dialog.getByRole('checkbox', { name: 'ポスターをゆっくり拡大する' }).uncheck();
+    await dialog.getByRole('button', { name: '閉じる' }).click();
+    await startPushSampler(page);
+    await skipButton(page).click();
+    const off = await pushSamples(page);
+    for (const s of off) {
+      if (s.peek !== null) expect(s.peek).toBe(1);
+      if (s.real !== null) expect(s.real).toBe(1);
+    }
+    await idle(page);
+    // reduced-motion：送り出し・下敷きなし、正式カードも静止。
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const dialog2 = await openSettings(page);
+    await dialog2.getByRole('checkbox', { name: 'ポスターをゆっくり拡大する' }).check();
+    await dialog2.getByRole('button', { name: '閉じる' }).click();
+    await startPushSampler(page);
+    await skipButton(page).click();
+    for (const s of await pushSamples(page)) {
+      expect(s.peek).toBeNull();
+      if (s.real !== null) expect(s.real).toBe(1);
+    }
+  });
   test('スワイプ右=保存・左=スキップは離した位置から傾いたまま画面外へ。閾値未満は戻って判断0', async ({ page }) => {
     await openApp(page);
     const rest = await ticketCenter(page);
@@ -1891,6 +2027,58 @@ test.describe('架空デモ: スマホ縦向きの探す画面', () => {
       await expectNoHorizontalOverflow(page, `スマホ${vp.width}x${vp.height}`);
     });
   }
+
+  for (const vp of [
+    { width: 360, height: 640 },
+    { width: 412, height: 915 },
+  ]) {
+    test(`${vp.width}x${vp.height}: あらすじ展開中もカード幅・左位置・画面左右余白は折りたたみ時と同じで高さだけ伸びる`, async ({ page }) => {
+      await useFixedOrder(page);
+      await page.setViewportSize(vp);
+      await openApp(page);
+      await settleFirstHint(page);
+      await skipToExpandable(page, 'key');
+      const measure = (): Promise<{ left: number; width: number; height: number; viewPad: string }> =>
+        page.evaluate(() => {
+          const r = document.querySelector('article.ticket:not(.ticket-peek)')!.getBoundingClientRect();
+          const cs = getComputedStyle(document.querySelector('#app > .view')!);
+          return { left: r.left, width: r.width, height: r.height, viewPad: `${cs.paddingLeft} ${cs.paddingRight}` };
+        });
+      const folded = await measure();
+      await ticket(page).getByRole('button', { name: '続きを表示' }).focus();
+      await page.keyboard.press('Enter');
+      await expect(ticket(page).locator('.ticket-body.expanded')).toHaveCount(1);
+      await expect(appRoot(page)).toHaveClass(/discover-wide/);
+      await nextFrames(page);
+      const open = await measure();
+      expect(open.viewPad, '画面左右余白').toBe(folded.viewPad);
+      expect(Math.abs(open.left - folded.left), 'カード左位置').toBeLessThanOrEqual(0.5);
+      expect(Math.abs(open.width - folded.width), 'カード幅').toBeLessThanOrEqual(0.5);
+      expect(open.height, '高さだけ伸びる').toBeGreaterThan(folded.height);
+      // 縦スクロールと本文への自動スクロールは維持。
+      expect(await page.evaluate(() => document.documentElement.scrollHeight > window.innerHeight)).toBe(true);
+      await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+      await expectNoHorizontalOverflow(page, `展開中${vp.width}`);
+      await ticket(page).getByRole('button', { name: '閉じる' }).click();
+      const closed = await measure();
+      expect(Math.abs(closed.width - folded.width)).toBeLessThanOrEqual(0.5);
+    });
+  }
+
+  test('412x915: 下敷き（次のカード）の高さ・位置は正式カードと同一で、寄るは静止・巻き戻りなく続く', async ({ page }) => {
+    await page.setViewportSize({ width: 412, height: 915 });
+    await openApp(page);
+    await settleFirstHint(page);
+    await idle(page);
+    await startPushSampler(page);
+    await ticket(page).focus();
+    await page.keyboard.press('ArrowRight');
+    const samples = await pushSamples(page);
+    expectContinuousPush(samples);
+    const peek = samples.filter((s) => s.peekRect !== null).at(-1)!.peekRect!;
+    const real = samples.find((s) => s.realRect !== null)!.realRect!;
+    for (const k of ['left', 'top', 'width', 'height'] as const) expect(Math.abs(peek[k] - real[k]), `下敷きの${k}`).toBeLessThanOrEqual(1);
+  });
 
   test('360x640: 初回案内中の実カードは右へ5px以内・回転なしで右端を超えない。ハートの矢印の動きは維持', async ({ page }) => {
     await page.setViewportSize({ width: 360, height: 640 });

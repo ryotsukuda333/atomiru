@@ -78,6 +78,19 @@ describe('スマホの探す画面（狭いタッチ端末）', () => {
     expect(appTs).toContain("this.screen === 'discover'");
   });
 
+  it('展開中も幅・左右余白・カード左位置は折りたたみ時と同じ（discover-wideは展開に依存しない）', () => {
+    const block = mobileBlock();
+    expect(appTs).toContain("'discover-wide',");
+    const wide = appTs.slice(appTs.indexOf("'discover-wide',"), appTs.indexOf("'discover-fit',"));
+    expect(wide).not.toContain('expanded');
+    expect(block).toMatch(/#app\.discover-wide > \.view \{\s+padding: 6px 10px 8px;/);
+    expect(block).toMatch(/#app\.discover-wide \.swipe-stage \{\s+max-width: none;/);
+    expect(block).toMatch(/#app\.discover-wide \.swipe-stage \.ticket \{\s+max-width: none;/);
+    expect(block).toMatch(/#app\.discover-wide \.card-wrap \{\s+align-items: stretch;/);
+    // 余白はdiscover-fit側に置かない（展開で外れて幅が縮むため）。
+    expect(block).not.toMatch(/#app\.discover-fit > \.view \{[^}]*padding/);
+  });
+
   it('メニューにボタン常時表示のチェックボックスがある', () => {
     expect(settingsTs).toContain("id: 'show-actions'");
     expect(settingsTs).toContain('スキップ・あとで観るボタンを常に表示');

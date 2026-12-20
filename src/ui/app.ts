@@ -192,6 +192,9 @@ export class App {
   private posterZoom = readPosterZoom(defaultPrefStorage());
   /** 直近に描いた現在カードのポスター（再オン時にその場で開始するため）。 */
   private posterPushCurrent: { readonly key: WorkKey; readonly poster: HTMLElement } | null = null;
+  /** 次の1枚だけのポスター先読み（既存のポスターCDNのみ・上流APIは呼ばない）。同じURLは重ねない。 */
+  private prefetchedPoster: HTMLImageElement | null = null;
+  private prefetchedPosterSrc = '';
 
   private readonly view: HTMLElement;
   private readonly actions: HTMLElement;
@@ -814,10 +817,14 @@ export class App {
   }
 
   /** 次に出るカードの見た目だけの下敷き（inert・id/操作なし・画像は既存CDNのみ）。 */
-  private nextPeek(currentKey: WorkKey): HTMLElement | null {
+  private nextKeyAfter(currentKey: WorkKey): WorkKey | null {
     const q = this.visibleQueue();
     const i = q.indexOf(currentKey);
-    const next = i >= 0 ? q[i + 1] : undefined;
+    return (i >= 0 ? q[i + 1] : undefined) ?? null;
+  }
+
+  private nextPeek(currentKey: WorkKey): HTMLElement | null {
+    const next = this.nextKeyAfter(currentKey);
     const work = next ? this.works.get(next) : undefined;
     if (!work) return null;
     const peek = h(
@@ -904,6 +911,8 @@ export class App {
     const animate = card !== undefined && card.isConnected && !prefersReducedMotion();
     let peek: HTMLElement | null = null;
     let motion: { done: Promise<void>; cancel: () => void } | null = null;
+    // 確定操作の時点で次の作品と「寄る」の開始時刻を取っておく（適用は保存成功時だけ）。
+    const pushNext = animate ? { key: this.nextKeyAfter(key), startedAt: performance.now() } : null;
     if (card && animate) motion = this.flyOut(card, decision, offset);
     // 保存とアニメーションを並行し、両方が終わるまでbusyを保つ（速い書込みでも途中で消さない）。
     const save = storage.decide(key, status, snap.mutationToken).then(
@@ -919,7 +928,10 @@ export class App {
       // 保存が確定してから次のカードを下敷きに出す（失敗時に誤ったカードを見せない）。
       if (card && motion && card.isConnected) {
         peek = this.nextPeek(key);
-        if (peek) card.parentElement?.insertBefore(peek, card);
+        if (peek) {
+          if (pushNext?.key && peek.dataset['peek'] === pushNext.key) this.peekPush(pushNext.key, peek, pushNext.startedAt);
+          card.parentElement?.insertBefore(peek, card);
+        }
       }
       await motion?.done;
     }
@@ -1380,6 +1392,11 @@ export class App {
     this.root.classList.toggle('shelf-list', this.view.querySelector('.shelf-sticky') !== null);
     // 探すで折りたたみ中のカードがある間だけ、狭いタッチ端末ではカードを空き領域いっぱいに広げる（条件はCSSのメディア側）。
     // 展開中は通常の流れ（ポスター2:3＋全文、縦スクロール）に戻す。
+    // 幅・左右余白は展開中も折りたたみ時と同じにする（高さだけ伸ばす）。条件はCSSのメディア側。
+    this.root.classList.toggle(
+      'discover-wide',
+      !booting && this.screen === 'discover' && this.view.querySelector('.ticket:not(.ticket-peek)') !== null,
+    );
     this.root.classList.toggle(
       'discover-fit',
       !booting &&
@@ -1545,6 +1562,7 @@ export class App {
       sec.append(this.emptyDiscover());
     } else {
       sec.append(this.renderCard(work));
+      this.prefetchNextPoster(work.key);
     }
     // 操作ボタンはカード直下の通常フロー（下部帯に重ねない）。カードがないときもDOMに残す（hiddenのまま）。
     sec.append(this.actions);
@@ -1734,6 +1752,49 @@ export class App {
     };
     if (img.complete && img.naturalWidth > 0) requestAnimationFrame(begin);
     else img.addEventListener('load', begin, { once: true });
+  }
+
+  /**
+   * 下敷き（次のカード）の画像に、確定操作時刻を起点とした「寄る」を最初から掛け、同じ時計を正式カードへ引き継ぐ。
+   * 保存成功後にだけ呼ぶ。設定オフ・reduced-motion・初回案内中・画像欠損では何もしない（正式カードの通常の開始に任せる）。
+   * 画像が未読込なら読み込み成功時に開始（下敷きのままの間だけ。差し替え後は正式カードが自分で開始する）。
+   */
+  private peekPush(key: WorkKey, peek: HTMLElement, startedAt: number): void {
+    const img = peek.querySelector<HTMLImageElement>('.card-poster img');
+    if (!img || !this.posterZoom || prefersReducedMotion() || this.firstHint.active) return;
+    const apply = (from: number): void => {
+      const started = this.posterPushStarted.get(key) ?? from;
+      this.posterPushStarted.set(key, started);
+      img.style.setProperty('--push-elapsed', `-${Math.round(Math.max(0, performance.now() - started))}ms`);
+      img.classList.add('poster-push');
+    };
+    // 先読み済みなら挿入前に掛ける（現れた最初のフレームから寄り始める）。
+    if (img.complete && img.naturalWidth > 0) apply(startedAt);
+    else
+      img.addEventListener(
+        'load',
+        () => {
+          // 差し替え済みの下敷き・オフ・reduced-motionからは開始しない（正式カードが自分で開始する）。
+          if (!img.isConnected || !img.closest('.ticket-peek') || !this.posterZoom || prefersReducedMotion()) return;
+          apply(performance.now());
+        },
+        { once: true },
+      );
+  }
+
+  /** 次の1枚のポスターだけを先読みする（既存のポスターCDNのURLそのまま。描画時はブラウザのキャッシュから出る）。 */
+  private prefetchNextPoster(currentKey: WorkKey): void {
+    const next = this.nextKeyAfter(currentKey);
+    const work = next ? this.works.get(next) : undefined;
+    if (!work) return;
+    const src = posterSource(work.id, work.posterPath, this.snap?.imageConfig ?? null);
+    if (src.kind === 'none' || !src.src || this.prefetchedPosterSrc === src.src) return;
+    const img = new Image();
+    img.referrerPolicy = 'no-referrer';
+    img.decoding = 'async';
+    img.src = src.src;
+    this.prefetchedPosterSrc = src.src;
+    this.prefetchedPoster = img;
   }
 
   /**

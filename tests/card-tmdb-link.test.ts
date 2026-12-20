@@ -117,12 +117,47 @@ describe('探すカードのポスター「寄る」', () => {
   });
 
   it('100→109%・4秒・滑らかな減速・1回・保持、reduced-motionでは止める', () => {
-    const rule = ruleBody('.ticket:not(.ticket-peek) .card-poster img.poster-push');
+    // 下敷き（.ticket-peek）にも同じ規則で掛かる（正式カードへ同じ時計で引き継ぐため）。
+    const rule = ruleBody('.ticket .card-poster img.poster-push');
     expect(rule).toContain('animation: poster-push 4000ms cubic-bezier(0.16, 0.84, 0.3, 1) var(--push-elapsed, 0ms) 1 both');
+    expect(stylesCss).not.toContain('.ticket:not(.ticket-peek) .card-poster img.poster-push');
     expect(stylesCss).toMatch(/@keyframes poster-push \{\s*from \{\s*transform: scale\(1\);\s*\}\s*to \{\s*transform: scale\(1\.09\);/);
-    expect(stylesCss).toMatch(
-      /@media \(prefers-reduced-motion: reduce\) \{\s*\.ticket:not\(\.ticket-peek\) \.card-poster img\.poster-push \{\s*animation: none;/,
-    );
+    expect(stylesCss).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*\.ticket \.card-poster img\.poster-push \{\s*animation: none;/);
+  });
+
+  it('確定操作時に次の作品と開始時刻を取り、保存成功時だけ下敷きに最初から掛けて同じ時計を引き継ぐ', () => {
+    const decide = fnBody('async decide');
+    const record = decide.indexOf('const pushNext = animate ? { key: this.nextKeyAfter(key), startedAt: performance.now() } : null;');
+    expect(record).toBeGreaterThan(0);
+    // 記録は保存（storage.decide）より前、適用は成功分岐の下敷き挿入時だけ。
+    expect(record).toBeLessThan(decide.indexOf('storage.decide(key, status'));
+    const failBranch = decide.slice(decide.indexOf('if (!result.ok) {'), decide.indexOf('} else {', decide.indexOf('if (!result.ok) {')));
+    expect(failBranch).not.toContain('peekPush');
+    const apply = decide.indexOf('this.peekPush(pushNext.key, peek, pushNext.startedAt)');
+    expect(apply).toBeGreaterThan(decide.indexOf('peek = this.nextPeek(key);'));
+    expect(apply).toBeLessThan(decide.indexOf('card.parentElement?.insertBefore(peek, card)'));
+    expect(appSource.match(/this\.peekPush\(/g)).toHaveLength(1);
+  });
+
+  it('下敷きの寄る：設定オフ・reduced-motion・初回案内中・画像なしでは掛けず、開始時刻を正式カードと共有', () => {
+    const body = fnBody('peekPush');
+    expect(body).toContain('if (!img || !this.posterZoom || prefersReducedMotion() || this.firstHint.active) return;');
+    expect(body).toContain('const started = this.posterPushStarted.get(key) ?? from;');
+    expect(body).toContain('this.posterPushStarted.set(key, started);');
+    expect(body).toContain("'--push-elapsed'");
+    // 先読み済みは挿入前に適用、未読込は下敷きのままの間の読み込み成功時だけ。
+    expect(body).toContain('if (img.complete && img.naturalWidth > 0) apply(startedAt);');
+    expect(body).toContain("!img.closest('.ticket-peek')");
+  });
+
+  it('次の1枚だけポスターCDNのURLを先読み（上流APIなし・同じURLは重ねない）', () => {
+    const body = fnBody('prefetchNextPoster');
+    expect(body).toContain('const next = this.nextKeyAfter(currentKey);');
+    expect(body).toContain('posterSource(work.id, work.posterPath, this.snap?.imageConfig ?? null)');
+    expect(body).toContain('this.prefetchedPosterSrc === src.src');
+    expect(body).toContain("img.referrerPolicy = 'no-referrer';");
+    expect(body).not.toMatch(/fetch\(|api\.themoviedb/);
+    expect(fnBody('renderDiscover')).toContain('this.prefetchNextPoster(work.key);');
   });
 });
 

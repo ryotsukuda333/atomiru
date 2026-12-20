@@ -992,8 +992,9 @@ select:disabled {
 }
 
 /* 「寄る」：探すの現在カードの実ポスター画像だけ、100→109%へ4秒で滑らかに減速して保持（1回）。
-   負のdelay（--push-elapsed）で再描画時も続きから。カード本体のスワイプtransformとは別要素。 */
-.ticket:not(.ticket-peek) .card-poster img.poster-push {
+   負のdelay（--push-elapsed）で再描画時も続きから。カード本体のスワイプtransformとは別要素。
+   判断確定後の下敷き（.ticket-peek）にも同じ時計で掛け、正式カードへ静止・巻き戻りなく引き継ぐ。 */
+.ticket .card-poster img.poster-push {
   transform-origin: center;
   animation: poster-push 4000ms cubic-bezier(0.16, 0.84, 0.3, 1) var(--push-elapsed, 0ms) 1 both;
 }
@@ -1008,7 +1009,7 @@ select:disabled {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ticket:not(.ticket-peek) .card-poster img.poster-push {
+  .ticket .card-poster img.poster-push {
     animation: none;
   }
 }
@@ -2802,10 +2803,30 @@ dialog.draw::backdrop {
     min-height: 100dvh;
   }
 
+  /* 幅・左右余白・カード左位置（.discover-wide）は展開中も折りたたみ時と同じ。展開で変わるのは高さだけ。 */
+  #app.discover-wide > .view {
+    padding: 6px 10px 8px;
+  }
+
+  #app.discover-wide .filter-row {
+    margin-bottom: 8px;
+  }
+
+  #app.discover-wide .card-wrap {
+    align-items: stretch;
+  }
+
+  #app.discover-wide .swipe-stage {
+    max-width: none;
+  }
+
+  #app.discover-wide .swipe-stage .ticket {
+    max-width: none;
+  }
+
   #app.discover-fit > .view {
     display: flex;
     flex-direction: column;
-    padding: 6px 10px 8px;
   }
 
   #app.discover-fit .discover {
