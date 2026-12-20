@@ -2090,6 +2090,12 @@ dialog.draw::backdrop {
   transition: transform 260ms cubic-bezier(0.2, 0.8, 0.3, 1), opacity 260ms ease;
 }
 
+/* 高速フリックの慣性はrAFで毎フレーム置くので、CSSの補間を挟まない。 */
+.draw-track.reeling .draw-card {
+  transition: none;
+  cursor: grabbing;
+}
+
 .draw-inner {
   position: relative;
   width: 100%;

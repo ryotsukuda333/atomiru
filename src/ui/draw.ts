@@ -3,6 +3,7 @@
 // DOMは最大5枚の固定スロットだけを使い回し、表面は選んだ中央カードにだけ生成する。記録・上流APIは一切触らない。
 import { h } from './dom';
 import { icon } from './icons';
+import { flingTarget, reelAt, reelDuration, releaseVelocity, slotOpacity, splitReel, type PointerSample } from './draw-reel';
 
 export interface DrawItem<K extends string = string> {
   readonly key: K;
@@ -65,7 +66,11 @@ export function openDraw<K extends string>(opts: DrawOptions<K>): void {
   let animating = false;
   let closed = false;
   let clickGuardUntil = 0;
-  let drag: { id: number; x: number; y: number; t: number; axis: 'x' | 'y' | null; dx: number; dy: number; step: number } | null = null;
+  let reelRaf = 0;
+  let drag: {
+    id: number; x: number; y: number; t: number; axis: 'x' | 'y' | null; dx: number; dy: number; step: number;
+    samples: PointerSample[];
+  } | null = null;
 
   const counter = h('p', { class: 'draw-count', 'aria-live': 'polite' });
   const closeBtn = h('button', { type: 'button', class: 'btn draw-close', 'data-fid': 'draw-close' }, icon('cross'), '閉じる');
@@ -116,7 +121,7 @@ export function openDraw<K extends string>(opts: DrawOptions<K>): void {
       const a = Math.min(Math.abs(pos), 1.6);
       const y = s.off === 0 ? lift : 0;
       s.el.style.transform = `translate(-50%, -50%) translate(${pos * step}px, ${y}px) scale(${1 - 0.1 * Math.min(a, 1)}) rotate(${pos * 1.5}deg)`;
-      s.el.style.opacity = Math.abs(pos) > 1.9 ? '0' : '1';
+      s.el.style.opacity = String(slotOpacity(pos));
       s.el.style.zIndex = String(10 - Math.round(Math.abs(pos) * 2));
     }
   };
@@ -182,6 +187,51 @@ export function openDraw<K extends string>(opts: DrawOptions<K>): void {
     setTimeout(finish, SNAP_MS);
   };
 
+  /**
+   * 高速フリック：from（カード単位の小数）から整数targetまで、rAFで減速しながら流す。
+   * 裏面は全スロット共通なので、整数を跨ぐ度にスロットのずらし量だけを戻して使い回す（端が無い）。
+   * 停止時にindexとカウンタを同時に確定する。
+   */
+  const fling = (from: number, target: number, velocityPx: number, step: number): void => {
+    if (animating || closing || closed || n <= 1 || target === 0) return;
+    const wasFocusedFront = document.activeElement === front;
+    removeFront();
+    const start = index;
+    const settle = (): void => {
+      reelRaf = 0;
+      track.classList.remove('reeling');
+      index = wrapIndex(start + target, n);
+      place(0);
+      animating = false;
+      renderState();
+      if (wasFocusedFront) flipBtn.focus({ preventScroll: true });
+    };
+    if (!motion) {
+      settle();
+      return;
+    }
+    animating = true;
+    track.classList.remove('snapping');
+    track.classList.add('reeling');
+    renderState();
+    const duration = reelDuration(from, target, velocityPx, step);
+    let t0 = -1;
+    const tick = (now: number): void => {
+      reelRaf = 0;
+      if (closed) return;
+      if (t0 < 0) t0 = now;
+      const elapsed = now - t0;
+      if (elapsed >= duration) {
+        settle();
+        return;
+      }
+      place(splitReel(reelAt(from, target, duration, elapsed)).shift);
+      reelRaf = requestAnimationFrame(tick);
+    };
+    place(splitReel(from).shift);
+    reelRaf = requestAnimationFrame(tick);
+  };
+
   const snapBack = (): void => {
     if (motion) {
       track.classList.add('snapping');
@@ -194,12 +244,17 @@ export function openDraw<K extends string>(opts: DrawOptions<K>): void {
   stage.addEventListener('pointerdown', (e) => {
     if (drag || animating || closing || (e.pointerType === 'mouse' && e.button !== 0)) return;
     // 捕捉は方向が決まってから（ただのタップは表面ボタンのclickにそのまま届ける）。
-    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), axis: null, dx: 0, dy: 0, step: stepPx() };
+    const t = performance.now();
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, t, axis: null, dx: 0, dy: 0, step: stepPx(), samples: [{ x: e.clientX, t }] };
   });
   dialog.addEventListener('pointermove', (e) => {
     if (!drag || e.pointerId !== drag.id) return;
     const dx = e.clientX - drag.x;
     const dy = e.clientY - drag.y;
+    const now = performance.now();
+    drag.samples.push({ x: e.clientX, t: now });
+    // 速度は直近だけで測る（長いドラッグでも配列を増やし続けない）。
+    while (drag.samples.length > 2 && now - drag.samples[0]!.t > 200) drag.samples.shift();
     if (!drag.axis) {
       if (Math.hypot(dx, dy) < AXIS_LOCK_PX) return;
       drag.axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';
@@ -233,7 +288,16 @@ export function openDraw<K extends string>(opts: DrawOptions<K>): void {
       return;
     }
     if (d.axis === 'x') {
-      const dir = n > 1 ? snapStep(d.dx, d.step, d.dx / Math.max(1, performance.now() - d.t)) : 0;
+      const now = performance.now();
+      // 高速フリックは直近の指速度と向きで数枚〜十数枚を慣性で流す。遅い指は従来どおり1枚。
+      const v = releaseVelocity([...d.samples, { x: e.clientX, t: now }], now);
+      const from = -d.dx / d.step;
+      const target = n > 1 ? flingTarget(from, v, d.step) : null;
+      if (target !== null) {
+        fling(from, target, v, d.step);
+        return;
+      }
+      const dir = n > 1 ? snapStep(d.dx, d.step, d.dx / Math.max(1, now - d.t)) : 0;
       if (dir === 0) snapBack();
       else move(dir);
     } else if (!flipped && d.dy < -Math.min(80, stage.clientHeight * 0.12)) {
@@ -317,6 +381,8 @@ export function openDraw<K extends string>(opts: DrawOptions<K>): void {
   function finalize(): void {
     if (closed) return;
     closed = true;
+    if (reelRaf) cancelAnimationFrame(reelRaf);
+    reelRaf = 0;
     window.removeEventListener('popstate', onPop);
     html.classList.remove('draw-open');
     if (dialog.open) dialog.close();
