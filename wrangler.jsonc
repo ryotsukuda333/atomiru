@@ -16,11 +16,12 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["CatalogCoordinatorObject"] }],
   "kv_namespaces": [{ "binding": "CATALOG_KV", "id": "UNSET_KV_NAMESPACE_ID" }],
   // Cronは1つだけ（毎5分）。ENABLE_UPSTREAMが'true'以外なら何もしない。
-  // controller.scheduledTimeのUTC分35だけ従来の毎時補充: 固定DOの内部専用ルートへ1回POSTし、余った通常枠
-  // （日中は手動分3回を残しJST22/23時に解放）で共通カタログへ1回だけ自動補充する。有効版が無いと確認できた時だけ
-  // 検証なしでregisterする（検証枠は動かさない）。
-  // それ以外の毎5分（264回/日）は固定DOの内部専用の予告付与ルートへ1回POSTし、独立枠（全ユーザー合計1000送信予約/JST日）で
-  // 既存作品へ公式予告・単社判定を最大4件ずつ付与する（通常90・検証80は使わない）。
+  // 毎5分（288回/日）固定DOの内部専用Cronルートへ scheduledTime 付きで1回POSTし、DO内の同じ直列処理で毎回
+  // ①新規補充（Discover最大2回、movie/tv優先・片方終端で残りとアニメ、全終端なら上流0。同じ5分枠の重複は永続抑止）
+  // ②既存作品へ公式予告・単社判定を最大4件（独立枠1000/JST日、うち期限前更新500）の両方を行う。
+  // 通常枠は600/JST日（Cron 288×2+初回18+手動6。DO無料の書込10万行/日に収める値）。手動は1回最大3・合計6/JST日。
+  // ①の結果を公開KVへ書くのはUTC分35の枠だけ（KV無料1000書込/日を守る）。他の枠は長期DBにだけ保存する。
+  // 有効版が無いと確認できた時だけ検証なしでregisterする（検証枠は動かさない）。
   // 初回構築はGET /api/catalogで有効版が無いときの遅延register()でも起動する。
   "triggers": { "crons": ["*/5 * * * *"] },
   "observability": { "enabled": false }

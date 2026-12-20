@@ -311,7 +311,7 @@ describe('Worker scheduled', () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it('UTC分35は固定DOの内部専用Cronルートへ1回だけPOST（予告付与・検証用registerは呼ばない・上流0）', async () => {
+  it('UTC分35も固定DOの内部専用Cronルートへ枠時刻付きで1回だけPOST（検証用registerは呼ばない・上流0）', async () => {
     const w = await load();
     const m = makeEnv();
     const waits: Promise<unknown>[] = [];
@@ -322,11 +322,11 @@ describe('Worker scheduled', () => {
     const [url, init] = m.stubFetch.mock.calls[0]!;
     expect(new URL(url).pathname).toBe('/internal/cron-refill');
     expect(init.method).toBe('POST');
-    expect(init.headers).toBeUndefined();
+    expect(init.headers).toEqual({ 'X-Scheduled-Time': String(AT35) });
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it('UTC分35以外は予告付与の内部専用ルートへscheduledTime付きで1回だけPOST（1日264回）', async () => {
+  it('毎5分（1日288回）すべて同じCronルートへscheduledTime付きで1回だけPOST（DO内で補充と付与を両方）', async () => {
     const w = await load();
     const m = makeEnv();
     const waits: Promise<unknown>[] = [];
@@ -334,16 +334,15 @@ describe('Worker scheduled', () => {
     await Promise.all(waits);
     expect(m.stubFetch).toHaveBeenCalledTimes(1);
     const [url, init] = m.stubFetch.mock.calls[0]!;
-    expect(new URL(url).pathname).toBe('/internal/cron-enrich');
+    expect(new URL(url).pathname).toBe('/internal/cron-refill');
     expect(init.method).toBe('POST');
     expect(init.headers).toEqual({ 'X-Scheduled-Time': String(AT40) });
     expect(upstream).not.toHaveBeenCalled();
-    // 1日のうち分35以外の5分枠は264。
-    const { cronRouteFor } = await import('../worker/cloud-refill');
+    // 公開KVへ反映するのは1日24枠（分35）だけ。他の264枠は長期DBだけ。
+    const { isKvPublishSlot } = await import('../worker/cloud-refill');
     const day0 = Date.parse('2026-12-20T00:00:00Z');
-    const routes = Array.from({ length: 288 }, (_, i) => cronRouteFor(day0 + i * 300_000));
-    expect(routes.filter((r) => r === 'enrich')).toHaveLength(264);
-    expect(routes.filter((r) => r === 'refill')).toHaveLength(24);
+    const slots = Array.from({ length: 288 }, (_, i) => isKvPublishSlot(day0 + i * 300_000));
+    expect(slots.filter(Boolean)).toHaveLength(24);
   });
 
   it('scheduledTimeが無い/不正なら何もしない', async () => {

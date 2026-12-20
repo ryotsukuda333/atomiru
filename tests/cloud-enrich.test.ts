@@ -135,12 +135,12 @@ describe('CloudRefill.enrich（毎5分の予告/単社付与）', () => {
     expect(s.calls.map((c) => (c as Wp).id).slice(4)).toEqual([5, 6, 7, 8]);
   });
 
-  it('UTC分35の枠では予告付与しない・上流無効は上流0', async () => {
+  it('UTC分35の枠でも予告付与する（毎5分すべて）・上流無効は上流0', async () => {
     const s = setup();
-    expect(await s.r.enrich(Date.parse('2026-12-17T04:35:00Z'))).toEqual({ kind: 'skip', reason: 'hourly_slot' });
+    expect((await s.r.enrich(Date.parse('2026-12-17T04:35:00Z'))).kind).toBe('enriched');
+    expect(s.calls).toHaveLength(4);
     const d = setup({ enabled: false });
     expect(await d.r.enrich(ST)).toEqual({ kind: 'skip', reason: 'upstream_disabled' });
-    expect(s.calls).toHaveLength(0);
     expect(d.calls).toHaveLength(0);
   });
 

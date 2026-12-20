@@ -716,8 +716,8 @@ describe('検証ジョブ', () => {
     expect(env2.up.calls).toHaveLength(NORMAL_JOB_LIMIT + VERIFY_JOB_LIMIT);
   });
 
-  it('通常の日次共通枠は90、合計は90+検証80', () => {
-    expect(NORMAL_DAILY_LIMIT).toBe(90);
+  it('通常の日次共通枠は600（Cron 288×2+初回18+手動6）、合計は600+検証80', () => {
+    expect(NORMAL_DAILY_LIMIT).toBe(600);
     expect(DAILY_LIMIT).toBe(NORMAL_DAILY_LIMIT + VERIFY_JOB_LIMIT);
   });
 

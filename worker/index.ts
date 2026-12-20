@@ -2,9 +2,8 @@
 // /share/{movie|tv}/{id}（KV readだけの作品別共有ページ）を扱い、
 // それ以外の非APIはASSETSがあればASSETSへ、無ければ404（Pages構成ではASSETSをバインドしない）。任意proxy・任意URL/page・verify用の公開HTTPルートは持たない。
 import { COORDINATOR_NAME } from './coordinator';
-import { cronRouteFor, isValidRefillVersion } from './cloud-refill';
+import { isValidRefillVersion } from './cloud-refill';
 import {
-  CRON_ENRICH_PATH,
   CRON_REFILL_PATH,
   LAZY_REGISTER_PATH,
   LIBRARY_BEFORE_HEADER,
@@ -257,8 +256,8 @@ export async function handleFetch(request: Request, env: FetchEnv, ctx?: WaitCtx
 
 /**
  * Cron（毎5分）。上流無効なら何もしない（DOにも触れない）。scheduledTimeが不正でも何もしない。
- * - UTC分35: 従来の毎時補充。固定DOの内部専用Cronルートへ1回だけPOST（予告付与は呼ばない）。
- * - それ以外（264回/日）: 固定DOの内部専用の予告付与ルートへscheduledTimeを付けて1回だけPOST。
+ * 毎回（288回/日）、固定DOの内部専用Cronルートへ scheduledTime を付けて1回だけPOSTし、
+ * DO内で新規補充（最大2 Discover）→既存作品の予告付与（最大4）を両方行う。
  * 検証枠を動かすREGISTER_PATHはここから呼ばない。
  */
 export async function handleScheduled(
@@ -268,13 +267,10 @@ export async function handleScheduled(
   if (!readGate(env).enabled || env.CATALOG_COORDINATOR === undefined) return;
   if (typeof scheduledTime !== 'number' || !Number.isSafeInteger(scheduledTime) || scheduledTime < 0) return;
   const stub = stubOf(env.CATALOG_COORDINATOR);
-  const res =
-    cronRouteFor(scheduledTime) === 'refill'
-      ? await stub.fetch(`https://coordinator.internal${CRON_REFILL_PATH}`, { method: 'POST' })
-      : await stub.fetch(`https://coordinator.internal${CRON_ENRICH_PATH}`, {
-          method: 'POST',
-          headers: { [SCHEDULED_TIME_HEADER]: String(scheduledTime) },
-        });
+  const res = await stub.fetch(`https://coordinator.internal${CRON_REFILL_PATH}`, {
+    method: 'POST',
+    headers: { [SCHEDULED_TIME_HEADER]: String(scheduledTime) },
+  });
   await res.body?.cancel().catch(() => {});
   if (res.status !== 204) throw new Error(`cron failed: ${res.status}`);
 }

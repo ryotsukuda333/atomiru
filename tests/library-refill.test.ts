@@ -143,20 +143,20 @@ function setup(opts: {
 const FULL = Array.from({ length: 1000 }, (_, i) => work(i + 1));
 
 describe('満杯後の毎時Cron（長期DBだけに保存）', () => {
-  it('1000件到達後もDiscover最大3を同じ予約で行い、DBにだけ保存（短期版・r番号・KVは維持、cursorだけ進む）', async () => {
+  it('1000件到達後もDiscover最大2（movie/tv優先）を同じ予約で行い、DBにだけ保存（短期版・r番号・KVは維持、cursorだけ進む）', async () => {
     const s = setup({ items: FULL });
     const out = await s.r.scheduled();
     expect(out).toEqual({ kind: 'refill', reply: { status: 204 } });
-    expect(s.pages()).toEqual(['movie:4', 'tv:4', 'animemovie:3']);
-    expect(s.day(D1)).toMatchObject({ normal: 3, total: 3 });
+    expect(s.pages()).toEqual(['movie:4', 'tv:4']);
+    expect(s.day(D1)).toMatchObject({ normal: 2, total: 2 });
     expect(s.puts).toHaveLength(0);
     const st = s.state()!;
     expect(st.version).toBe(BASE);
     expect(st.body).toBe(s.kvBody);
     expect(st.cursors.movie).toEqual({ nextPage: 5, done: false });
     expect(s.store.dump()[KEYS.cursor('movie')]).toEqual({ nextPage: 5 });
-    // 既存1000件（現在版の取り込み）＋新規6件
-    expect(s.total()).toBe(1006);
+    // 既存1000件（現在版の取り込み）＋新規4件
+    expect(s.total()).toBe(1004);
     const fresh = s.db!.row(`movie:${discoverId({ kind: 'discover', mediaType: 'movie', providerIds: [8], page: 4 }, 0)}`)!;
     expect(fresh.fetched_at).toBe(new Date(s.sentAt[0]!).toISOString()); // 実取得時刻
   });
@@ -168,14 +168,10 @@ describe('満杯後の毎時Cron（長期DBだけに保存）', () => {
     await s.r.scheduled();
     s.setClock(T0 + DAY_MS + 3600e3); // 翌JST日
     await s.r.scheduled();
-    expect(s.pages()).toEqual([
-      'movie:4', 'tv:4', 'animemovie:3',
-      'movie:5', 'tv:5', 'animemovie:4',
-      'movie:6', 'tv:6', 'animemovie:5',
-    ]);
-    expect(new Set(s.pages()).size).toBe(9);
-    expect(s.day(D2)).toMatchObject({ normal: 3 });
-    expect(s.total()).toBe(1000 + 18);
+    expect(s.pages()).toEqual(['movie:4', 'tv:4', 'movie:5', 'tv:5', 'movie:6', 'tv:6']);
+    expect(new Set(s.pages()).size).toBe(6);
+    expect(s.day(D2)).toMatchObject({ normal: 2 });
+    expect(s.total()).toBe(1000 + 12);
     expect(s.state()!.version).toBe(BASE);
     expect(s.puts).toHaveLength(0);
   });
@@ -189,24 +185,39 @@ describe('満杯後の毎時Cron（長期DBだけに保存）', () => {
     });
     s.store.transaction((tx) => tx.put(KEYS.refillState, { version: BASE, body: s.kvBody, animationGenreId: 16, expiresAtMs: EXP, cursors: only(120) } satisfies RefillState));
     await s.r.scheduled();
-    expect(s.pages()).toEqual(['movie:120', 'movie:121', 'movie:122']);
-    expect(s.store.dump()[KEYS.cursor('movie')]).toEqual({ nextPage: 123 }); // 初回ジョブへ引き継ぐ
+    expect(s.pages()).toEqual(['movie:120', 'movie:121']);
+    expect(s.store.dump()[KEYS.cursor('movie')]).toEqual({ nextPage: 122 }); // 初回ジョブへ引き継ぐ
 
     s.store.transaction((tx) => tx.put(KEYS.refillState, { ...s.state()!, cursors: only(499) }));
     s.setClock(T0 + 2 * 3600e3);
     await s.r.scheduled();
-    expect(s.pages().slice(3)).toEqual(['movie:499', 'movie:500']);
+    expect(s.pages().slice(2)).toEqual(['movie:499', 'movie:500']);
     expect(s.state()!.cursors.movie.done).toBe(true);
     expect(s.store.dump()[KEYS.cursor('movie')]).toEqual({ nextPage: 1 });
     s.setClock(T0 + 3 * 3600e3);
     expect(await s.r.scheduled()).toEqual({ kind: 'refill', reply: { status: 204 } });
-    expect(s.calls).toHaveLength(5); // 末尾後は上流0
+    expect(s.calls).toHaveLength(4); // 全枠終端後は上流0（無駄な再走なし）
 
     const small = setup({ items: FULL, totalPages: 60 });
     small.store.transaction((tx) => tx.put(KEYS.refillState, { version: BASE, body: small.kvBody, animationGenreId: 16, expiresAtMs: EXP, cursors: only(59) } satisfies RefillState));
     await small.r.scheduled();
     expect(small.pages()).toEqual(['movie:59', 'movie:60']);
     expect(small.state()!.cursors.movie.done).toBe(true);
+  });
+
+  it('movie/tvの片方が終端なら残りの一般枠とアニメ枠を進め、両方終端ならアニメだけを回収する', async () => {
+    const s = setup({ items: FULL });
+    const cur = (movieDone: boolean, tvDone: boolean): RefillCursors => ({
+      movie: { nextPage: 9, done: movieDone }, tv: { nextPage: 9, done: tvDone },
+      animeMovie: { nextPage: 3, done: false }, animeTv: { nextPage: 3, done: false },
+    });
+    s.store.transaction((tx) => tx.put(KEYS.refillState, { version: BASE, body: s.kvBody, animationGenreId: 16, expiresAtMs: EXP, cursors: cur(true, false) } satisfies RefillState));
+    await s.r.scheduled();
+    expect(s.pages()).toEqual(['tv:9', 'animemovie:3']);
+    s.store.transaction((tx) => tx.put(KEYS.refillState, { ...s.state()!, cursors: cur(true, true) }));
+    s.setClock(T0 + 2 * 3600e3);
+    expect(await s.r.scheduled()).toEqual({ kind: 'refill', reply: { status: 204 } });
+    expect(s.pages().slice(2)).toEqual(['animemovie:3', 'animetv:3']);
   });
 
   it('手動補充は従来通り満杯なら上流0で204（DB開拓はCron限定）', async () => {
@@ -271,7 +282,7 @@ describe('通常補充でも1000件/1MiBの切捨て前に長期DBへ保存', ()
     s.setClock(T0 + 2 * 3600e3);
     const next = await s.r.scheduled();
     expect(next).toEqual({ kind: 'refill', reply: { status: 204 } });
-    expect(s.pages()).toEqual(['movie:4', 'tv:4', 'animemovie:3', 'movie:5', 'tv:5', 'animemovie:4']);
-    expect(s.total()).toBe(999 + 12);
+    expect(s.pages()).toEqual(['movie:4', 'tv:4', 'animemovie:3', 'movie:5', 'tv:5']);
+    expect(s.total()).toBe(999 + 10);
   });
 });

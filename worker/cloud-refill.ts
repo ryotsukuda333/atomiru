@@ -3,9 +3,9 @@
 //   429=日次上限/上流429（Retry-After）、503=準備中・無効・上流失敗。
 // 予算は既存coordinatorの KEYS.day(今日JST).normal/total・KEYS.notBefore・KEYS.lastSendAt を共有し、
 // 各Discoverの直前にtransactionで予約する（返却なし・自動再試行なし）。通常枠は全ユーザー共通で
-// NORMAL_DAILY_LIMIT（90/JST日）。カタログの期限当日は初回ジョブ用に未使用NORMAL_JOB_LIMIT（18）だけ残す。
+// NORMAL_DAILY_LIMIT（600/JST日）。カタログの期限当日は初回ジョブ用に未使用NORMAL_JOB_LIMIT（18）だけ残す。
 // 直列化・同一version要求の合流はこのクラスのインスタンス（=単一DO）内で行う。
-// 毎時CronはDiscover最大3回だけ。旧Cronの新規先頭1作品の複合照会（単社+予告）は廃止し、
+// 5分ごとのCronはDiscover最大2回だけ。旧Cronの新規先頭1作品の複合照会（単社+予告）は廃止し、
 // 照会ロジック（createSoleLookup）は毎5分の予告付与（enrich、独立1000/JST日枠。旧DayRecord.soleも合算）で使う。
 import { toJstDate } from '../src/domain/time';
 import type { Catalog, Filter, Work } from '../src/domain/types';
@@ -49,24 +49,35 @@ import type { LibraryEnrichTarget, LibraryPort } from './library';
 export const REFILL_PATH = '/internal/refill';
 /** Cron（scheduled）からDO binding経由でだけ呼ぶ内部ルート。公開ルートは無い。 */
 export const CRON_REFILL_PATH = '/internal/cron-refill';
-/** 日中（JST 22時より前）にCronが残しておく手動補充分の通常枠。 */
-export const MANUAL_RESERVE_NORMAL = 3;
+/** 日中（JST 22時より前）にCronが残しておく手動補充分の通常枠（=手動のJST日上限）。 */
+export const MANUAL_RESERVE_NORMAL = 6;
+/** 手動（オンデマンド）補充の全ユーザー合計Discover上限（JST日）。Cron分を食い尽くさない。 */
+export const MANUAL_DAILY_LIMIT = MANUAL_RESERVE_NORMAL;
+/** 手動補充の日次送信予約数（JST日ごと）。 */
+export const MANUAL_DAY_PREFIX = 'refill:manual:';
+export function manualDayKey(date: string): string {
+  return `${MANUAL_DAY_PREFIX}${date}`;
+}
+/** Cron 1枠あたりの新規補充Discover上限（288枠×2=576/JST日）。 */
+export const CRON_DISCOVER_PER_SLOT = 2;
+/** 最後に新規補充を始めたCron 5分枠の番号（重複Cronの永続抑止）。 */
+export const REFILL_LAST_SLOT_KEY = 'refill:lastSlot';
 /** このJST時刻以降のCronは手動分の取り置きを解いて余りを使う（22時台・23時台）。 */
 export const RESERVE_RELEASE_JST_HOUR = 22;
 export const MAX_REFILL_VERSION_CHARS = 64;
-/** 毎5分Cron（UTC分35以外）からDO binding経由でだけ呼ぶ予告/単社付与の内部ルート。公開ルートは無い。 */
+/** 旧WorkerからDO binding経由でだけ呼ぶ予告/単社付与の内部ルート。公開ルートは無い。 */
 export const CRON_ENRICH_PATH = '/internal/cron-enrich';
 /** 予告付与ルートへ渡すcontroller.scheduledTime（ms）。 */
 export const SCHEDULED_TIME_HEADER = 'X-Scheduled-Time';
 /** 1回の予告付与Cronで照会する最大作品数。 */
 export const ENRICH_PER_RUN = 4;
-/** 予告付与の全ユーザー合計の送信予約上限（JST日・失敗込み・旧day.soleを含む）。通常90・検証80とは独立。 */
+/** 予告付与の全ユーザー合計の送信予約上限（JST日・失敗込み・旧day.soleを含む）。通常600・検証80とは独立。 */
 export const ENRICH_DAILY_LIMIT = 1000;
 /** 同じ作品の照会失敗（429以外）をこの回数まで数え、達したら確認済み扱いで後続へ進む。 */
 export const ENRICH_MAX_FAILURES = 2;
 /** Cron 5分枠の長さ。 */
 export const CRON_SLOT_MS = 5 * 60 * 1000;
-/** 従来の毎時補充を行うUTC分。 */
+/** Cron補充の結果を公開KVへ反映するUTC分（他の枠は長期DBだけに保存し、KV書込みを毎時に抑える）。 */
 export const HOURLY_REFILL_UTC_MINUTE = 35;
 /** 予告付与の進捗（系列・確認済み作品key・失敗回数）。DO内部だけに置き、期限で消す。 */
 export const ENRICH_PROGRESS_KEY = 'enrich:progress';
@@ -97,9 +108,9 @@ export function enrichDayKey(date: string): string {
   return `${ENRICH_DAY_PREFIX}${date}`;
 }
 
-/** scheduledTimeのUTC分が35なら従来の毎時補充、それ以外は予告付与。 */
-export function cronRouteFor(scheduledTimeMs: number): 'refill' | 'enrich' {
-  return new Date(scheduledTimeMs).getUTCMinutes() === HOURLY_REFILL_UTC_MINUTE ? 'refill' : 'enrich';
+/** この枠のCron補充結果を公開KVへ反映するか（UTC分35だけ。他は長期DBだけ）。 */
+export function isKvPublishSlot(scheduledTimeMs: number): boolean {
+  return new Date(scheduledTimeMs).getUTCMinutes() === HOURLY_REFILL_UTC_MINUTE;
 }
 
 export type EnrichOutcome =
@@ -113,7 +124,7 @@ export function jstHour(nowMs: number): number {
   return new Date(nowMs + JST_OFFSET_MS).getUTCHours();
 }
 
-/** Cronが残す通常枠。日中は手動分3回を優先し、JST22/23時は0（余りを使い切る）。 */
+/** Cronが残す通常枠。日中は手動分6回を優先し、JST22/23時は0（余りを使い切る）。 */
 export function scheduledReserve(nowMs: number): number {
   return jstHour(nowMs) >= RESERVE_RELEASE_JST_HOUR ? 0 : MANUAL_RESERVE_NORMAL;
 }
@@ -182,8 +193,8 @@ export interface CloudRefillDeps {
   /** Cron用。KVの有効版の有無（未指定はunknown=登録しない）。 */
   readonly probeKv?: () => Promise<KvProbe>;
   /**
-   * 任意。長期作品DB。毎5分の予告付与・毎時Cronで最新版を解決したときに差分取り込みする。
-   * 次タスクで毎時追加した新作品だけを upsert で別途投入できる。障害は握りつぶす（現行サイトを維持）。
+   * 任意。長期作品DB。毎5分の予告付与・新規補充で最新版を解決したときに差分取り込みする。
+   * 追加した新作品だけを upsert で別途投入できる。障害は握りつぶす（現行サイトを維持）。
    */
   readonly library?: LibraryPort;
 }
@@ -283,6 +294,8 @@ export function purgeExpiredRefill(tx: StoreTx, now: number): void {
   for (const k of tx.keys(ENRICH_DAY_PREFIX)) if (k !== today) tx.delete(k);
   const todayRefresh = enrichRefreshDayKey(toJstDate(now));
   for (const k of tx.keys(ENRICH_REFRESH_DAY_PREFIX)) if (k !== todayRefresh) tx.delete(k);
+  const todayManual = manualDayKey(toJstDate(now));
+  for (const k of tx.keys(MANUAL_DAY_PREFIX)) if (k !== todayManual) tx.delete(k);
 }
 
 /** 残っているrefill種・状態・ジャンル別カーソルの最も早い期限（alarm用）。 */
@@ -311,7 +324,7 @@ export class CloudRefill {
     version: string,
     filter: Filter,
     genreId?: number | null,
-    opts: { readonly reserveNormal?: number; readonly cron?: boolean } = {},
+    opts: { readonly reserveNormal?: number; readonly cron?: boolean; readonly dbOnly?: boolean; readonly maxDiscover?: number } = {},
   ): Promise<RefillReply> {
     if (!isValidRefillVersion(version) || !isRefillFilter(filter)) return Promise.resolve({ status: 400, error: 'invalid_request' });
     if (genreId != null && !isRefillGenreFor(genreId, filter)) return Promise.resolve({ status: 400, error: 'invalid_genre' });
@@ -323,7 +336,7 @@ export class CloudRefill {
     const existing = cron ? undefined : this.inflight.get(version);
     if (existing !== undefined) return existing;
     const p = this.chain
-      .then(() => this.run(version, filter, genre, reserve, cron))
+      .then(() => this.run(version, filter, genre, reserve, cron, opts.dbOnly === true && cron, opts.maxDiscover))
       .catch((): RefillReply => ({ status: 503, error: 'refill_unavailable', retryAfterSec: 60 }));
     this.chain = p;
     // 取り置き付き（Cron）の処理には手動要求を合流させない（手動が取り置き分の429を受けないため）。
@@ -403,15 +416,29 @@ export class CloudRefill {
   }
 
   /**
-   * Cron 1回分。上流有効・有効版あり・通常ジョブ無し・notBefore外・通常枠に余り（日中は手動分3回を残す）のときだけ、
+   * Cron 1回分。上流有効・有効版あり・通常ジョブ無し・notBefore外・通常枠に余り（日中は手動分6回を残す）のときだけ、
    * 最新版（DO状態かKV）に対して handle(latest, 'all') を1回実行する。KVの未作成/期限切れが確認でき、
    * 期限内のseedも無いときだけregister指示を返す（検証は作らない。DO側でallowVerify:false）。
    */
-  async scheduled(): Promise<ScheduledOutcome> {
+  async scheduled(scheduledTimeMs?: number): Promise<ScheduledOutcome> {
     const { store } = this.deps;
     if (!this.deps.gate.enabled) return { kind: 'skip', reason: 'upstream_disabled' };
     const now = this.deps.now();
     if (!Number.isFinite(now)) return { kind: 'skip', reason: 'clock' };
+    // 枠番号付き（毎5分Cron）は同じ5分枠（またはそれ以前）の重複を永続的に抑止し、UTC分35以外は長期DBだけに保存する。
+    let dbOnly = false;
+    if (scheduledTimeMs !== undefined) {
+      if (!Number.isSafeInteger(scheduledTimeMs) || Math.abs(now - scheduledTimeMs) > DAY_MS) return { kind: 'skip', reason: 'clock' };
+      const slot = Math.floor(scheduledTimeMs / CRON_SLOT_MS);
+      const dup = store.transaction((tx): boolean => {
+        const last = tx.get(REFILL_LAST_SLOT_KEY);
+        if (typeof last === 'number' && Number.isFinite(last) && slot <= last) return true;
+        tx.put(REFILL_LAST_SLOT_KEY, slot);
+        return false;
+      });
+      if (dup) return { kind: 'skip', reason: 'duplicate' };
+      dbOnly = !isKvPublishSlot(scheduledTimeMs);
+    }
     store.transaction((tx) => purgeExpiredRefill(tx, now));
     const blocked = store.transaction((tx): string | null => {
       if (jobRunning(tx)) return 'busy';
@@ -451,14 +478,28 @@ export class CloudRefill {
     if (expiresBeforeNextJstMidnight(resolved.latest.expiresAtMs, now) && usedNormal >= normalCap(reserve, true)) {
       return { kind: 'skip', reason: 'expiring_reserve' };
     }
-    // カタログ満杯: 長期DBがあれば同じ予約経由でDiscover（最大3）を行いDBにだけ保存する（短期版は維持）。
+    // カタログ満杯: 長期DBがあれば同じ予約経由でDiscover（最大2）を行いDBにだけ保存する（短期版は維持）。
     if (catalogFull(resolved.latest.body) && this.deps.library === undefined) return { kind: 'skip', reason: 'catalog_full' };
-    const reply = await this.handle(resolved.latest.version, 'all', null, { reserveNormal: reserve, cron: true });
+    if (dbOnly && this.deps.library === undefined) return { kind: 'skip', reason: 'kv_slot' };
+    const reply = await this.handle(resolved.latest.version, 'all', null, {
+      reserveNormal: reserve,
+      cron: true,
+      dbOnly,
+      maxDiscover: CRON_DISCOVER_PER_SLOT,
+    });
     if (reply.status === 200 && reply.body !== undefined) this.syncLibrary(reply.body);
     return { kind: 'refill', reply };
   }
 
-  private async run(version: string, filter: Filter, genre: number | undefined, reserve: number, cron: boolean): Promise<RefillReply> {
+  private async run(
+    version: string,
+    filter: Filter,
+    genre: number | undefined,
+    reserve: number,
+    cron: boolean,
+    dbOnly = false,
+    maxDiscover?: number,
+  ): Promise<RefillReply> {
     const { store } = this.deps;
     const start = this.deps.now();
     store.transaction((tx) => purgeExpiredRefill(tx, start));
@@ -481,10 +522,11 @@ export class CloudRefill {
     if (!parsedLatest.ok) return { status: 503, error: 'refill_unavailable', retryAfterSec: 60 };
     const base: Catalog = parsedLatest.catalog;
     if (!this.deps.gate.enabled) return { status: 503, error: 'upstream_disabled' };
-    // 満杯なら上流・予算を使わず追加なし。ただし長期DBがある毎時Cron（全種類・ジャンルなし）だけは
+    // 満杯なら上流・予算を使わず追加なし。ただし長期DBがあるCron（全種類・ジャンルなし）だけは
     // 未取得ページの開拓を続け、結果をDBにだけ保存する（短期版・r番号は維持し、cursorだけ進める）。
+    // UTC分35以外のCron枠（dbOnly）も同じくDB専用（公開KVへの書込みを毎時に抑える）。
     const libraryOnly =
-      base.items.length >= MAX_ITEMS && cron && this.deps.library !== undefined && genre === undefined && filter === 'all';
+      (base.items.length >= MAX_ITEMS || dbOnly) && cron && this.deps.library !== undefined && genre === undefined && filter === 'all';
     if (base.items.length >= MAX_ITEMS && !libraryOnly) return { status: 204 };
 
     const pre = store.transaction((tx): RefillReply | null => {
@@ -493,7 +535,10 @@ export class CloudRefill {
       const nb = num(tx, KEYS.notBefore);
       if (now < nb) return { status: 429, error: 'rate_limited', retryAfterSec: secs(nb - now) };
       const day = tx.get(KEYS.day(toJstDate(now))) as DayRecord | undefined;
-      if (day !== undefined && (day.normal >= normalCap(reserve) || day.total >= DAILY_LIMIT)) {
+      if (
+        (day !== undefined && (day.normal >= normalCap(reserve) || day.total >= DAILY_LIMIT)) ||
+        (!cron && num(tx, manualDayKey(toJstDate(now))) >= MANUAL_DAILY_LIMIT)
+      ) {
         return { status: 429, error: 'daily_limit', retryAfterSec: secs(untilNextJstMidnight(now)) };
       }
       // 今日中に期限切れになる版は、期限後の初回取得用に未使用18回を残した範囲だけ使う（behind要求は上で最新を返済み）。
@@ -530,6 +575,12 @@ export class CloudRefill {
           return { ok: false, reason: 'budget' };
         }
         if (sole && soleUsed(day) + 1 > SOLE_LOOKUP_DAILY_LIMIT) return { ok: false, reason: 'budget' };
+        // 手動（オンデマンド）は専用のJST日上限まで（Cron分を食い尽くさない）。
+        if (!cron) {
+          const mk = manualDayKey(date);
+          if (num(tx, mk) + 1 > MANUAL_DAILY_LIMIT) return { ok: false, reason: 'budget' };
+          tx.put(mk, num(tx, mk) + 1);
+        }
         day.normal += 1;
         day.total += 1;
         if (sole) day.sole = soleUsed(day) + 1;
@@ -570,7 +621,7 @@ export class CloudRefill {
       return { ok: false, reason: 'upstream' };
     };
 
-    // 旧Cronの新規先頭1作品の複合照会は廃止（Cron・手動・閲覧ともDiscoverのみ、最大3回）。
+    // 旧Cronの新規先頭1作品の複合照会は廃止（Discoverのみ、Cronは最大2回・手動は最大3回）。
     // 照会ロジックはcreateSoleLookupに保持（次の別処理用。ここでは渡さない）。
 
     // ジャンル指定時は版系列+種類+genre別の永続カーソル（無ければ1ページ目から）。通常カーソルは使わない。
@@ -594,6 +645,9 @@ export class CloudRefill {
       animationGenreId: latest.animationGenreId,
       now: this.deps.now(),
       discover,
+      ...(maxDiscover !== undefined ? { maxDiscover } : {}),
+      // Cronは重複の少ないmovie/tvを優先し、片方が終端なら残りとアニメへ進む。
+      ...(cron ? { preferPrimary: true } : {}),
     });
 
     // 正規化した全作品を1000件/1MiBの切捨て前に長期DBへ（実取得時刻。既存作品の再発見は時刻だけ進む）。
@@ -622,7 +676,9 @@ export class CloudRefill {
       if (!jobRunning(tx)) {
         for (const s of SLOT_ORDER) {
           const c = result.cursors[s];
-          tx.put(KEYS.cursor(s), { nextPage: c.done || c.nextPage > MAX_CURSOR_PAGE ? 1 : c.nextPage });
+          const nextPage = c.done || c.nextPage > MAX_CURSOR_PAGE ? 1 : c.nextPage;
+          // 変化が無ければ書かない（毎5分のDO書込み行を抑える）。
+          if ((tx.get(KEYS.cursor(s)) as { nextPage?: unknown } | undefined)?.nextPage !== nextPage) tx.put(KEYS.cursor(s), { nextPage });
         }
       }
       return true;
@@ -650,7 +706,7 @@ export class CloudRefill {
   }
 
   /**
-   * 毎5分Cron（UTC分35以外）1回分の予告/単社付与。補充（run）と同じ直列チェーンで実行し巻き戻しを防ぐ。
+   * 毎5分Cron 1回分の予告/単社付与。補充（run）と同じ直列チェーンで実行し巻き戻しを防ぐ。
    * 最新版（DO状態かKV）の全作品を先頭から、同じ系列で未確認のものだけ最大ENRICH_PER_RUN件、
    * 既存の複合照会（providersAndTrailer）1回ずつで公式予告と単社判定を独立に付与する。
    * 予約は enrich:day:{JST日}（旧day.soleも合算してENRICH_DAILY_LIMIT）と共有lastSendAt/notBeforeだけを使い、
@@ -670,7 +726,6 @@ export class CloudRefill {
     if (!this.deps.gate.enabled) return skip('upstream_disabled');
     const now = this.deps.now();
     if (!Number.isFinite(now) || !Number.isSafeInteger(scheduledTimeMs) || Math.abs(now - scheduledTimeMs) > DAY_MS) return skip('clock');
-    if (cronRouteFor(scheduledTimeMs) !== 'enrich') return skip('hourly_slot');
     const slot = Math.floor(scheduledTimeMs / CRON_SLOT_MS);
     // 同じ5分枠（またはそれ以前）の重複Cronは永続的に抑止する。枠番号は処理前に確定する。
     const dup = store.transaction((tx): boolean => {

@@ -181,29 +181,27 @@ export class CatalogCoordinatorObject implements DurableObject {
       return new Response(null, { status: 204 });
     }
     if (url.pathname === CRON_REFILL_PATH) {
-      // Cron専用。上流無効なら何もしない。検証ジョブは作らない（allowVerify:false固定）。
-      const out = await this.refill.scheduled();
+      // Cron専用（毎5分）。上流無効なら何もしない。検証ジョブは作らない（allowVerify:false固定）。
+      // 枠時刻付きなら同じ直列チェーンで新規補充（最大2）→既存の予告付与（最大4）を毎回両方行う。
+      // 枠時刻なし（旧Worker）は補充だけ。
+      const raw = request.headers.get(SCHEDULED_TIME_HEADER);
+      if (raw !== null && !/^\d{1,16}$/.test(raw)) return new Response(null, { status: 400 });
+      const st = raw === null ? undefined : Number(raw);
+      if (st !== undefined && !Number.isSafeInteger(st)) return new Response(null, { status: 400 });
+      const out = await this.refill.scheduled(st);
       if (out.kind === 'register') await this.apply(this.coordinator.register({ allowVerify: false }));
       else if (out.kind === 'refill') await this.ensureExpiryAlarm();
       const detail = out.kind === 'skip' ? out.reason : out.kind === 'refill' ? out.reply.status : null;
       console.log(JSON.stringify({ event: 'cron_refill', kind: out.kind, detail }));
+      if (st !== undefined) await this.runEnrich(st);
       return new Response(null, { status: 204 });
     }
     if (url.pathname === CRON_ENRICH_PATH) {
-      // Cron専用（UTC分35以外の毎5分）。予告/単社付与のみ。上流無効・重複枠・予算なしは上流0。
+      // 旧Worker互換（予告/単社付与のみ）。上流無効・重複枠・予算なしは上流0。
       const raw = request.headers.get(SCHEDULED_TIME_HEADER);
       const st = raw !== null && /^\d{1,16}$/.test(raw) ? Number(raw) : NaN;
       if (!Number.isSafeInteger(st)) return new Response(null, { status: 400 });
-      const out = await this.refill.enrich(st);
-      if (out.kind === 'enriched') await this.ensureExpiryAlarm();
-      // 集計のみ（作品情報は出さない）。
-      console.log(
-        JSON.stringify(
-          out.kind === 'skip'
-            ? { event: 'cron_enrich', kind: out.kind, detail: out.reason }
-            : { event: 'cron_enrich', kind: out.kind, checked: out.checked, changed: out.changed, stopped: out.stopped },
-        ),
-      );
+      await this.runEnrich(st);
       return new Response(null, { status: 204 });
     }
     if (url.pathname === REFILL_PATH) {
@@ -221,6 +219,19 @@ export class CatalogCoordinatorObject implements DurableObject {
       return new Response(r.body ?? JSON.stringify({ error: r.error ?? 'internal_error' }), { status: r.status, headers });
     }
     return new Response(null, { status: 404 });
+  }
+
+  /** 予告/単社付与1枠（重複枠は永続抑止・補充と同じ直列チェーン）。集計だけログに出す（作品情報は出さない）。 */
+  private async runEnrich(st: number): Promise<void> {
+    const out = await this.refill.enrich(st);
+    if (out.kind === 'enriched') await this.ensureExpiryAlarm();
+    console.log(
+      JSON.stringify(
+        out.kind === 'skip'
+          ? { event: 'cron_enrich', kind: out.kind, detail: out.reason }
+          : { event: 'cron_enrich', kind: out.kind, checked: out.checked, changed: out.changed, stopped: out.stopped },
+      ),
+    );
   }
 
   /** 長期DBの読取り専用ページ（上流0・書込みなし）。障害は503（現行サイトには影響しない）。 */

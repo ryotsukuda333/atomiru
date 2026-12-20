@@ -4,8 +4,12 @@ import {
   CloudRefill,
   GENRE_CURSOR_PREFIX,
   INITIAL_JOB_RESERVE_NORMAL,
+  CRON_DISCOVER_PER_SLOT,
+  MANUAL_DAILY_LIMIT,
   MANUAL_RESERVE_NORMAL,
+  REFILL_LAST_SLOT_KEY,
   genreCursorKey,
+  manualDayKey,
   jstHour,
   nextRefillExpiry,
   probeCatalogKv,
@@ -184,8 +188,9 @@ describe('CloudRefill', () => {
     expect(d.calls).toHaveLength(0);
   });
 
-  it('通常枠は全ユーザー共通で90/JST日（初回と共有）、上限で0回・429', async () => {
-    expect(NORMAL_DAILY_LIMIT).toBe(90);
+  it('通常枠は全ユーザー共通で600/JST日（Cron 288×2+初回18+手動6）、上限で0回・429', async () => {
+    expect(NORMAL_DAILY_LIMIT).toBe(600);
+    expect(NORMAL_DAILY_LIMIT).toBe(288 * CRON_DISCOVER_PER_SLOT + NORMAL_JOB_LIMIT + MANUAL_DAILY_LIMIT);
     expect(NORMAL_JOB_LIMIT).toBe(18);
     const s = setup();
     s.store.transaction((tx) => tx.put(KEYS.day('2026-12-17'), { date: '2026-12-17', total: NORMAL_DAILY_LIMIT - 1, normal: NORMAL_DAILY_LIMIT - 1, verify: 0 }));
@@ -272,6 +277,10 @@ describe('CloudRefill', () => {
     const b = await s.r.handle(`${BASE}.r1`, 'tv', 80);
     expect(JSON.parse(b.body!).version).toBe(`${BASE}.r2`);
     expect(s.calls.slice(3).map((c) => c.kind === 'discover' && c.page)).toEqual([4, 5, 6]);
+    // 手動は全ユーザー合計6回/JST日まで（Cron分を食い尽くさない）。
+    expect(await s.r.handle(`${BASE}.r2`, 'tv')).toMatchObject({ status: 429, error: 'daily_limit' });
+    expect(s.calls).toHaveLength(6);
+    s.store.transaction((tx) => tx.delete(manualDayKey('2026-12-17')));
     const c = await s.r.handle(`${BASE}.r2`, 'tv');
     const cat = JSON.parse(c.body!) as Catalog;
     expect(cat.version).toBe(`${BASE}.r3`);
@@ -349,10 +358,10 @@ describe('CloudRefill Cron（scheduled）', () => {
     s.store.transaction((tx) => tx.put(KEYS.day(DAY), { date: DAY, total: normal, normal, verify: 0 }));
   const day = (s: ReturnType<typeof setup>) => s.store.dump()[KEYS.day(DAY)] as { normal: number; total: number } | undefined;
 
-  it('JST時刻と取り置き: 日中は手動分3回、22/23時は0', () => {
+  it('JST時刻と取り置き: 日中は手動分6回、22/23時は0', () => {
     expect(jstHour(JST('21:35'))).toBe(21);
     expect(scheduledReserve(JST('00:35'))).toBe(MANUAL_RESERVE_NORMAL);
-    expect(scheduledReserve(JST('21:35'))).toBe(3);
+    expect(scheduledReserve(JST('21:35'))).toBe(6);
     expect(scheduledReserve(JST('22:35'))).toBe(0);
     expect(scheduledReserve(JST('23:35'))).toBe(0);
   });
@@ -373,9 +382,10 @@ describe('CloudRefill Cron（scheduled）', () => {
     if (out.kind !== 'refill') return;
     expect(out.reply.status).toBe(200);
     expect(JSON.parse(out.reply.body!).version).toBe(`${BASE}.r1`);
-    // 旧Cronの作品別照会は廃止。Discoverのみ最大3回、soleは数えない。
-    expect(s.calls.map((c) => c.kind)).toEqual(['discover', 'discover', 'discover']);
-    expect(day(s)).toEqual({ date: DAY, normal: 3, total: 3, verify: 0 });
+    // 旧Cronの作品別照会は廃止。Discoverのみ最大2回（movie/tv優先）、soleは数えない。
+    expect(s.calls.map((c) => c.kind === 'discover' && c.mediaType)).toEqual(['movie', 'tv']);
+    expect(s.calls.some((c) => c.kind === 'discover' && c.japaneseAnime !== undefined)).toBe(false);
+    expect(day(s)).toEqual({ date: DAY, normal: 2, total: 2, verify: 0 });
     expect(s.puts).toHaveLength(1);
   });
 
@@ -384,26 +394,61 @@ describe('CloudRefill Cron（scheduled）', () => {
     await s.r.handle(BASE, 'all'); // KVはBASEのまま（readBase固定）、DOはr1
     const out = await s.r.scheduled();
     expect(out.kind === 'refill' && JSON.parse(out.reply.body!).version).toBe(`${BASE}.r2`);
-    expect(s.calls).toHaveLength(6);
+    expect(s.calls).toHaveLength(5);
   });
 
-  it('日中は残り3回を手動用に残す（残り5なら2回だけ使い、手動はその後3回使える）', async () => {
+  it('日中は残り6回を手動用に残す（残り7なら1回だけ使い、手動はその後1回最大3・合計6回使える）', async () => {
     const s = setup({ now: JST('13:35') });
-    setDay(s, NORMAL_DAILY_LIMIT - 5);
+    setDay(s, NORMAL_DAILY_LIMIT - 7);
     const out = await s.r.scheduled();
-    expect(out.kind === 'refill' && out.reply.status).toBe(200); // 2回分の部分追記
-    expect(s.calls.map((c) => c.kind)).toEqual(['discover', 'discover']);
+    expect(out.kind === 'refill' && out.reply.status).toBe(200); // 1回分の部分追記
+    expect(s.calls.map((c) => c.kind)).toEqual(['discover']);
     expect(day(s)!.normal).toBe(NORMAL_DAILY_LIMIT - MANUAL_RESERVE_NORMAL);
-    const manual = await s.r.handle(`${BASE}.r1`, 'all');
-    expect(manual.status).toBe(200);
-    expect(s.calls).toHaveLength(5);
+    expect((await s.r.handle(`${BASE}.r1`, 'all')).status).toBe(200);
+    expect((await s.r.handle(`${BASE}.r2`, 'all')).status).toBe(200);
+    expect(s.calls).toHaveLength(7);
     expect(s.calls.every((c) => c.kind === 'discover')).toBe(true);
     expect(day(s)!.normal).toBe(NORMAL_DAILY_LIMIT);
+    expect(s.store.dump()[manualDayKey(DAY)]).toBe(MANUAL_DAILY_LIMIT);
   });
 
-  it('日中で残り3回以下なら上流0でskip', async () => {
+  it('手動は全ユーザー合計6回/JST日まで。Cron分（通常枠の余り）があっても7回目は上流0で429', async () => {
+    const s = setup({ now: JST('13:35') });
+    expect((await s.r.handle(BASE, 'all')).status).toBe(200);
+    expect((await s.r.handle(`${BASE}.r1`, 'all')).status).toBe(200);
+    expect(await s.r.handle(`${BASE}.r2`, 'all')).toMatchObject({ status: 429, error: 'daily_limit' });
+    expect(s.calls).toHaveLength(MANUAL_DAILY_LIMIT);
+    // Cronは手動の上限と無関係に続けられる。
+    const out = await s.r.scheduled();
+    expect(out.kind === 'refill' && out.reply.status).toBe(200);
+    expect(s.calls).toHaveLength(MANUAL_DAILY_LIMIT + CRON_DISCOVER_PER_SLOT);
+    // 翌JST日は手動の数え直し（前日分は掃除）。
+    s.setClock(Date.parse('2026-12-18T09:00:00+09:00'));
+    expect((await s.r.handle(`${BASE}.r3`, 'all')).status).toBe(200);
+    expect(s.store.dump()[manualDayKey(DAY)]).toBeUndefined();
+    expect(s.store.dump()[manualDayKey('2026-12-18')]).toBe(3);
+  });
+
+  it('枠時刻付きCron: 同じ5分枠（以前の枠も）の重複は上流0で永続的にskip、次の枠は動く', async () => {
+    const st = Date.parse('2026-12-17T04:35:00Z');
+    const s = setup({ now: st + 1000 });
+    const a = await s.r.scheduled(st);
+    expect(a.kind === 'refill' && a.reply.status).toBe(200);
+    expect(s.calls).toHaveLength(2);
+    expect(s.store.dump()[REFILL_LAST_SLOT_KEY]).toBe(Math.floor(st / 300_000));
+    expect(await s.r.scheduled(st)).toEqual({ kind: 'skip', reason: 'duplicate' });
+    expect(await s.r.scheduled(st - 300_000)).toEqual({ kind: 'skip', reason: 'duplicate' });
+    expect(s.calls).toHaveLength(2);
+    expect(await s.r.scheduled(st + 300_000 * 1000)).toEqual({ kind: 'skip', reason: 'clock' });
+    // UTC分35以外の枠: 長期DBが無ければKVへ書かずに上流0でskip（KV書込みは毎時に抑える）。
+    expect(await s.r.scheduled(st + 300_000)).toEqual({ kind: 'skip', reason: 'kv_slot' });
+    expect(s.calls).toHaveLength(2);
+    expect(s.puts).toHaveLength(1);
+  });
+
+  it('日中で残り6回以下なら上流0でskip', async () => {
     const s = setup({ now: JST('21:35') });
-    setDay(s, NORMAL_DAILY_LIMIT - 3);
+    setDay(s, NORMAL_DAILY_LIMIT - 6);
     expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'budget' });
     expect(s.calls).toHaveLength(0);
   });
@@ -425,16 +470,21 @@ describe('CloudRefill Cron（scheduled）', () => {
     expect(day(t)!.normal).toBe(NORMAL_DAILY_LIMIT);
   });
 
-  it('初回18+毎時3×24で90: 1日24回のCronで72回まで使い、手動分も含め90を越えない', async () => {
-    const s = setup({ now: JST('00:05') });
-    setDay(s, NORMAL_JOB_LIMIT); // 初回ジョブで18回消化済み
-    for (let h = 0; h < 24; h++) {
-      s.setClock(Date.parse(`${DAY}T${String(h).padStart(2, '0')}:05:00+09:00`));
-      await s.r.scheduled();
-    }
-    expect(s.calls.every((c) => c.kind === 'discover')).toBe(true);
-    expect(s.calls).toHaveLength(NORMAL_DAILY_LIMIT - NORMAL_JOB_LIMIT);
+  it('初回18+Cron 2×288+手動6で600: 1日288回のCronで576回まで使い、手動分も含め600を越えない', async () => {
+    // 初回ジョブ18回＋287枠×2回を消化済み（カタログ満杯で試験が止まらないよう日次記録で再現）。
+    const s = setup({ now: JST('13:55') });
+    setDay(s, NORMAL_JOB_LIMIT + 287 * CRON_DISCOVER_PER_SLOT);
+    const last = await s.r.scheduled(); // 288枠目
+    expect(last.kind === 'refill' && last.reply.status).toBe(200);
+    expect(s.calls).toHaveLength(CRON_DISCOVER_PER_SLOT);
+    expect(day(s)!.normal).toBe(NORMAL_DAILY_LIMIT - MANUAL_DAILY_LIMIT);
+    expect(await s.r.scheduled()).toEqual({ kind: 'skip', reason: 'budget' });
+    // 手動6回（1回最大3）は残っている（Cronに食い尽くされない）。
+    expect((await s.r.handle(`${BASE}.r1`, 'all')).status).toBe(200);
+    expect((await s.r.handle(`${BASE}.r2`, 'all')).status).toBe(200);
     expect(day(s)!.normal).toBe(NORMAL_DAILY_LIMIT);
+    expect(await s.r.handle(`${BASE}.r3`, 'all')).toMatchObject({ status: 429, error: 'daily_limit' });
+    expect(s.calls).toHaveLength(CRON_DISCOVER_PER_SLOT + MANUAL_DAILY_LIMIT);
   });
 
   it('通常ジョブ中・notBefore（429）中・KV不明は上流0でskip', async () => {
@@ -483,8 +533,8 @@ describe('CloudRefill Cron（scheduled）', () => {
     const s = setup({ now: at('2026-12-20', '09:35:00') });
     const out = await s.r.scheduled();
     expect(out.kind === 'refill' && out.reply.status).toBe(200);
-    expect(s.calls).toHaveLength(3);
-    // 日中: 手動3+初回18を残す → 90-21=69で止まる。
+    expect(s.calls).toHaveLength(2);
+    // 日中: 手動6+初回18を残す → 600-24=576で止まる。
     const t = setup({ now: at('2026-12-20', '09:35:00') });
     setDayOf(t, '2026-12-20', NORMAL_DAILY_LIMIT - MANUAL_RESERVE_NORMAL - INITIAL_JOB_RESERVE_NORMAL - 2);
     const b = await t.r.scheduled();
@@ -597,13 +647,13 @@ describe('CloudRefill: 旧Cronの作品別照会（単社+予告）は廃止、�
     return JSON.parse(out.reply.body!) as Catalog;
   };
 
-  it('毎時Cronは日中・22時以降ともDiscover最大3回のみ。照会せずsoleも数えない', async () => {
+  it('Cronは日中・22時以降ともDiscover最大2回のみ。照会せずsoleも数えない', async () => {
     for (const hhmm of ['09:35', '13:35', '22:35']) {
       const s = setup({ now: JST(hhmm), wp: (req) => wpOk(req, [{ id: 8, name: 'Netflix' }], 'dQw4w9WgXcQ') });
       const cat = bodyOf(await s.r.scheduled());
-      expect(kinds(s)).toEqual(['discover', 'discover', 'discover']);
+      expect(kinds(s)).toEqual(['discover', 'discover']);
       expect(cat.items.some((w) => w.soleJpService !== undefined || w.youtubeTrailerId !== undefined)).toBe(false);
-      expect(day(s)).toEqual({ date: DAY, normal: 3, total: 3, verify: 0 });
+      expect(day(s)).toEqual({ date: DAY, normal: 2, total: 2, verify: 0 });
     }
   });
 
@@ -613,8 +663,8 @@ describe('CloudRefill: 旧Cronの作品別照会（単社+予告）は廃止、�
       s.store.transaction((tx) => tx.put(KEYS.day(DAY), { date: DAY, total: 3 * sole, normal: 3 * sole, verify: 0, sole }));
       bodyOf(await s.r.scheduled());
       bodyOf(await s.r.scheduled());
-      expect(kinds(s)).toEqual(Array(6).fill('discover'));
-      expect(day(s)).toEqual({ date: DAY, total: 3 * sole + 6, normal: 3 * sole + 6, verify: 0, sole });
+      expect(kinds(s)).toEqual(Array(4).fill('discover'));
+      expect(day(s)).toEqual({ date: DAY, total: 3 * sole + 4, normal: 3 * sole + 4, verify: 0, sole });
     }
   });
 

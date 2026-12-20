@@ -26,16 +26,16 @@ export const COORDINATOR_NAME = 'jp-netflix-catalog' as const;
 /** 初回（通常）ジョブ1件あたりの試行上限（再試行込み）。 */
 export const NORMAL_JOB_LIMIT = 18;
 /**
- * 全ユーザー共通の通常枠の日次上限（JST日）。初回ジョブ18＋毎時Cron 3×24（手動補充を含む）を想定。
- * 旧記録（DayRecord.normalに旧sole振替分を含む）もそのまま同じ枠として数える。
+ * 全ユーザー共通の通常枠の日次上限（JST日）。毎5分Cron 288枠×2＋初回ジョブ18＋手動6。
+ * DO無料枠（書込10万行/日）に収める値。旧記録（DayRecord.normalに旧sole振替分を含む）もそのまま同じ枠として数える。
  */
-export const NORMAL_DAILY_LIMIT = 90;
+export const NORMAL_DAILY_LIMIT = 600;
 export const NORMAL_RETRY_LIMIT = 3;
 export const VERIFY_JOB_LIMIT = 80;
 export const VERIFY_RETRY_LIMIT = 6;
 /** 検証の基本（再試行を除く）試行の上限。 */
 export const VERIFY_BASE_LIMIT = VERIFY_JOB_LIMIT - VERIFY_RETRY_LIMIT;
-export const DAILY_LIMIT = NORMAL_DAILY_LIMIT + VERIFY_JOB_LIMIT; // 170
+export const DAILY_LIMIT = NORMAL_DAILY_LIMIT + VERIFY_JOB_LIMIT; // 680
 export const JOB_TTL_MS = 15 * 60 * 1000;
 export const MIN_SEND_INTERVAL_MS = 1000;
 export const RETRY_DELAY_MS = 2000;
@@ -43,7 +43,7 @@ export const RETRY_JITTER_MS = 1000;
 export const WORK_TTL_MS = 72 * 60 * 60 * 1000;
 export const HISTORY_DAYS = 7;
 /**
- * 通常cursorの上限（TMDB Discoverの上限500）。初回ジョブ・毎時補充とも系列を通して
+ * 通常cursorの上限（TMDB Discoverの上限500）。初回ジョブ・定期補充とも系列を通して
  * min(500, totalPages)まで進め、末尾の次はpage1へ循環する（旧25での強制巻戻しはしない）。
  */
 export const MAX_CURSOR_PAGE = 500;

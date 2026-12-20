@@ -189,6 +189,11 @@ export interface RefillInput {
   /** Discoverの上限（任意。1〜MAX_DISCOVER_PER_REFILLに丸める。既定3）。 */
   readonly maxDiscover?: number;
   /**
+   * 任意（Cron用・全種類・ジャンルなし）。movie/tvが両方未終端ならその2枠だけ、片方が終端なら残りの枠とアニメ枠、
+   * 全枠終端なら呼ばない。
+   */
+  readonly preferPrimary?: boolean;
+  /**
    * 任意。Discoverが全て成功し新規追加があったとき、新規の先頭1作品だけに1回呼ぶ（予約は呼出し側）。
    * 単社ならそのキー、それ以外（省略・失敗・予約不可）はnull。例外もnull扱い。既存作品には呼ばない。
    * 複合照会では単社判定と公式予告を独立に返せる（片方null・不正でも他方は付与）。
@@ -282,8 +287,10 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
   let failure: Extract<RefillResult, { kind: 'error' }> | null = null;
   const md = input.maxDiscover;
   const maxDiscover = typeof md === 'number' && Number.isSafeInteger(md) ? Math.min(Math.max(md, 1), MAX_DISCOVER_PER_REFILL) : MAX_DISCOVER_PER_REFILL;
+  const live = (s: SlotName): boolean => !cursors[s].done && cursors[s].nextPage <= MAX_SLOT_PAGE;
   while (calls < maxDiscover) {
-    const slot = pickSlot(cursors, slots, used);
+    const primaryOnly = input.preferPrimary === true && genre === undefined && filter === 'all' && live('movie') && live('tv');
+    const slot = pickSlot(cursors, primaryOnly ? ['movie', 'tv'] : slots, used);
     if (slot === null) break;
     const cur = cursors[slot];
     const mediaType = SLOT_MEDIA_TYPE[slot];
