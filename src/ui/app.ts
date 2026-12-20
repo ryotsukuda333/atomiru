@@ -30,6 +30,7 @@ import type { SwipeDecision } from '../gestures/swipe';
 import { bindCardGesture } from './card-gesture';
 import { h, prefersReducedMotion } from './dom';
 import { FirstSwipeHint, firstHintElement } from './first-hint';
+import { SHOW_ACTIONS_CLASS, defaultPrefStorage, readShowActions, writeShowActions } from './action-pref';
 import { openDraw } from './draw';
 import { onFontsLoaded } from './fonts';
 import { icon } from './icons';
@@ -191,6 +192,8 @@ export class App {
     this.fetchPort = options.fetch ?? ((input, init) => fetch(input, init));
     this.localNotesEnabled = options.localNotes === true;
     this.firstHint = new FirstSwipeHint({ mode: this.mode });
+    // スマホ（狭いタッチ端末）でもスキップ・あとで観るボタンを常に表示する設定（メニューで切替）。
+    root.classList.toggle(SHOW_ACTIONS_CLASS, readShowActions(defaultPrefStorage()));
     // ヘッダー右は線画アイコンだけ（名前はaria-label、タップ領域44px）。
     this.settingsButton = h(
       'button',
@@ -1250,6 +1253,13 @@ export class App {
       },
       openInfo: (page, opener, closeSettings) => this.openInfo(page, opener, closeSettings),
       initial,
+      actionButtons: {
+        get: () => this.root.classList.contains(SHOW_ACTIONS_CLASS),
+        set: (on) => {
+          this.root.classList.toggle(SHOW_ACTIONS_CLASS, on);
+          writeShowActions(defaultPrefStorage(), on);
+        },
+      },
     });
     this.addSettingsContact();
   }
@@ -1346,6 +1356,15 @@ export class App {
     );
     // あとで観る一覧の間だけ、ヘッダーと絞り込み・ランダムを上部に追従させる（詳細・探すでは通常の流れ）。
     this.root.classList.toggle('shelf-list', this.view.querySelector('.shelf-sticky') !== null);
+    // 探すで折りたたみ中のカードがある間だけ、狭いタッチ端末ではカードを空き領域いっぱいに広げる（条件はCSSのメディア側）。
+    // 展開中は通常の流れ（ポスター2:3＋全文、縦スクロール）に戻す。
+    this.root.classList.toggle(
+      'discover-fit',
+      !booting &&
+        this.screen === 'discover' &&
+        this.view.querySelector('.ticket:not(.ticket-peek)') !== null &&
+        this.view.querySelector('.ticket-body.expanded') === null,
+    );
     this.measureChrome?.();
     this.renderActions();
     this.renderNav();

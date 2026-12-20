@@ -26,6 +26,8 @@ export interface SettingsContext {
   readonly openInfo: (page: InfoPage, opener: HTMLElement, closeSettings: () => void) => void;
   /** 最初に表示する画面（既定はメニューの項目一覧）。 */
   readonly initial?: 'menu' | 'data';
+  /** スマホでも「スキップ」「あとで観る」ボタンを常に表示する設定（未指定なら項目を出さない）。 */
+  readonly actionButtons?: { readonly get: () => boolean; readonly set: (on: boolean) => void };
 }
 
 const INFO_PAGES: readonly InfoPage[] = ['notices', 'credits', 'terms', 'privacy'];
@@ -46,6 +48,19 @@ const BACKUP_ERRORS: Record<BackupErrorCode, string> = {
 
 function n(v: number): string {
   return v.toLocaleString('ja-JP');
+}
+
+/** スマホで通常は隠すボタンを再表示するチェックボックス（キーボード・読み上げ・タップだけで操作する人向け）。 */
+function actionPref(ctx: SettingsContext): HTMLElement | null {
+  const pref = ctx.actionButtons;
+  if (!pref) return null;
+  const input = h('input', { type: 'checkbox', id: 'show-actions', 'aria-describedby': 'show-actions-note' }) as HTMLInputElement;
+  input.checked = pref.get();
+  input.addEventListener('change', () => pref.set(input.checked));
+  return h('div', { class: 'settings-pref' },
+    h('label', { for: 'show-actions', class: 'settings-check' }, input, h('span', {}, 'スキップ・あとで観るボタンを常に表示')),
+    h('p', { class: 'note', id: 'show-actions-note' }, 'スマホでは通常、カードを広く見せるためボタンを隠し、スワイプで選びます。'),
+  );
 }
 
 export function openSettings(ctx: SettingsContext): void {
@@ -244,6 +259,7 @@ export function openSettings(ctx: SettingsContext): void {
         return h('li', {}, btn);
       }),
     ),
+    actionPref(ctx),
   );
   const backBtn = h('button', { type: 'button', class: 'btn data-back', 'data-dlock': true }, '← メニューに戻る');
   const dataTitle = h('h3', { id: 'data-title', tabindex: -1 }, 'データ管理');

@@ -1826,3 +1826,106 @@ for (const vp of VIEWPORTS) {
     });
   }
 }
+
+// ---------------------------------------------------------------- スマホ（狭いタッチ端末）の探す画面
+// タッチ端末（hover: none・pointer: coarse）だけで、通常ボタンを視覚的に隠し、低い下部帯とカードの最大化を行う。
+// マウスのPC（既定のproject）は従来どおりボタンを表示する（上の各テストが担保）。
+test.describe('架空デモ: スマホ縦向きの探す画面', () => {
+  test.use({ hasTouch: true, isMobile: true });
+
+  for (const vp of [
+    { width: 360, height: 640 },
+    { width: 412, height: 760 },
+    { width: 412, height: 915 },
+  ]) {
+    test(`${vp.width}x${vp.height}: スクロール不要でカードが下部帯の上いっぱい、ボタンは隠れる`, async ({ page }) => {
+      await page.setViewportSize(vp);
+      await openApp(page);
+      expect(await page.evaluate(() => matchMedia('(hover: none) and (pointer: coarse)').matches)).toBe(true);
+      await expect(appRoot(page)).toHaveClass(/discover-fit/);
+      await expect(ticket(page)).toBeVisible();
+      await nextFrames(page);
+
+      // ボタンは読み上げ・Tab用にDOMへ残し、見た目からは外す。
+      await expect(skipButton(page)).toHaveCount(1);
+      await expect(saveButton(page)).toHaveCount(1);
+      await expectVisuallyHidden(page.locator('.discover .actions'));
+
+      const m = await page.evaluate(() => {
+        const card = document.querySelector('article.ticket')!.getBoundingClientRect();
+        const dockEl = document.querySelector('.dock')!.getBoundingClientRect();
+        return {
+          scroll: document.documentElement.scrollHeight - window.innerHeight,
+          card: { left: card.left, right: card.right, bottom: card.bottom, height: card.height },
+          dock: { top: dockEl.top, bottom: dockEl.bottom, height: dockEl.height },
+        };
+      });
+      expect(m.scroll, '縦スクロール').toBeLessThanOrEqual(1);
+      expect(m.dock.height, '下部帯の高さ').toBeLessThanOrEqual(52);
+      expect(Math.abs(m.dock.bottom - vp.height)).toBeLessThanOrEqual(1);
+      expect(m.card.bottom, 'カードは下部帯より上').toBeLessThanOrEqual(m.dock.top);
+      expect(m.dock.top - m.card.bottom, 'カードと下部帯の間の空白').toBeLessThanOrEqual(16);
+      expect(m.card.left).toBeGreaterThanOrEqual(0);
+      expect(m.card.right).toBeLessThanOrEqual(vp.width);
+      expect(m.card.right - m.card.left, 'カード幅').toBeGreaterThanOrEqual(vp.width - 24);
+      // ポスターはカード全面（比率はobject-fit: coverで保つ）。
+      const poster = await ticket(page).locator('.card-poster').evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const img = el.querySelector('img');
+        return { h: r.height, fit: img ? getComputedStyle(img).objectFit : 'cover' };
+      });
+      expect(poster.h).toBeGreaterThanOrEqual(m.card.height - 1);
+      expect(poster.fit).toBe('cover');
+      await expectNoHorizontalOverflow(page, `スマホ${vp.width}x${vp.height}`);
+    });
+  }
+
+  test('スワイプ・キー操作・focus時のボタン表示・展開後の縦スクロール・メニューからの常時表示', async ({ page }) => {
+    await useFixedOrder(page);
+    await page.setViewportSize({ width: 412, height: 760 });
+    await openApp(page);
+    const actions = page.locator('.discover .actions');
+
+    // スワイプで判断できる（ボタンなし）。
+    await decide(page, 'save', 'swipe');
+    await expect(appRoot(page)).toHaveClass(/discover-fit/);
+
+    // キーボードでボタンにfocusすると見える（focus中だけ）。
+    await skipButton(page).focus();
+    expect((await actions.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await ticket(page).focus();
+    await expectVisuallyHidden(actions);
+    await decide(page, 'skip', 'key');
+
+    // 展開中は従来の流れ（2:3のポスター＋全文、縦スクロール）。閉じると最大化に戻る。
+    await skipToExpandable(page);
+    await ticket(page).getByRole('button', { name: '続きを表示' }).focus();
+    await page.keyboard.press('Enter');
+    await expect(ticket(page).locator('.ticket-body.expanded')).toHaveCount(1);
+    await expect(appRoot(page)).not.toHaveClass(/discover-fit/);
+    expect(await page.evaluate(() => document.documentElement.scrollHeight > window.innerHeight)).toBe(true);
+    await ticket(page).getByRole('button', { name: '閉じる' }).click();
+    await expect(appRoot(page)).toHaveClass(/discover-fit/);
+
+    // メニューの設定でボタンを常に表示（再読み込み後も維持）。
+    const dialog = await openSettings(page);
+    const pref = dialog.getByRole('checkbox', { name: 'スキップ・あとで観るボタンを常に表示' });
+    await expect(pref).not.toBeChecked();
+    await pref.check();
+    await dialog.getByRole('button', { name: '閉じる' }).click();
+    await expect(skipButton(page)).toBeVisible();
+    expect((await actions.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await page.reload();
+    await expect(appRoot(page)).toHaveAttribute('data-ready', 'true');
+    await idle(page);
+    await expect(appRoot(page)).toHaveClass(/show-actions/);
+    await expect(saveButton(page)).toBeVisible();
+    // 表示してもスクロール不要で下部帯の上に収まる。
+    const card = (await ticket(page).boundingBox())!;
+    const actionBox = (await actions.boundingBox())!;
+    const dockBox = (await dock(page).boundingBox())!;
+    expect(card.y + card.height).toBeLessThanOrEqual(actionBox.y);
+    expect(actionBox.y + actionBox.height).toBeLessThanOrEqual(dockBox.y);
+    expect(await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight)).toBeLessThanOrEqual(1);
+  });
+});

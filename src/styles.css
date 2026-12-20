@@ -2043,6 +2043,27 @@ a.settings-contact {
   text-decoration: none;
 }
 
+/* メニュー内の「ボタンを常に表示」設定（チェックボックス＋短い説明）。 */
+.settings-pref {
+  margin-top: 14px;
+}
+
+.settings-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.settings-check input {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  accent-color: var(--vermilion);
+}
+
 /* ---------- 案内dialog（お知らせ・クレジット・規約・ポリシー） ---------- */
 dialog.info {
   /* モバイルでも本文を縦スクロールで最後まで読める（背後のページはスクロールさせない）。 */
@@ -2551,5 +2572,98 @@ dialog.draw::backdrop {
   }
   .swipe-badge > span {
     transform: none;
+  }
+}
+
+/* ---------- スマホ縦向き等の狭いタッチ端末（探す画面だけ） ----------
+   マウス（hover可・pointer: fine）のPCは対象外で、ボタン・下部帯・カード寸法は従来どおり。
+   1) 通常の「スキップ」「あとで観る」ボタンは見た目から外し（スワイプで選ぶ）、カードへ場所を譲る。
+      DOM・Tab順・読み上げには残し、キーボードでfocusした時は表示する。メニューの設定（.show-actions）で常に表示に戻せる。
+   2) 下部帯は安全領域（env(safe-area-inset-bottom)）だけを足した低い帯にする。
+   3) 折りたたみ中のカード（.discover-fit）は、ヘッダー・絞り込み・下部帯を除いた残りの高さ（100dvh基準）と幅いっぱいに広げる。
+      ポスターはobject-fit: coverで比率を保って切り抜く。展開中は従来の2:3＋全文（縦スクロール）に戻る。 */
+@media (hover: none) and (pointer: coarse) and (max-width: 600px) {
+  #app:not(.show-actions) .discover .actions:not(:focus-within) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  #app:has(> .view > .discover) .dock {
+    padding: 0 12px env(safe-area-inset-bottom, 0px);
+  }
+
+  #app:has(> .view > .discover) .tabs {
+    margin-top: 0;
+  }
+
+  #app:has(> .view > .discover) .tab {
+    min-height: 44px;
+  }
+
+  #app:has(> .view > .discover) .tab[aria-current='page']::after {
+    bottom: 4px;
+  }
+
+  #app.discover-fit {
+    min-height: 100dvh;
+  }
+
+  #app.discover-fit > .view {
+    display: flex;
+    flex-direction: column;
+    padding: 6px 10px 8px;
+  }
+
+  #app.discover-fit .discover {
+    flex: 1 0 auto;
+    display: flex;
+    flex-direction: column;
+  }
+
+  #app.discover-fit .filter-row {
+    margin-bottom: 8px;
+  }
+
+  #app.discover-fit .card-wrap {
+    flex: 1 0 auto;
+    align-items: stretch;
+  }
+
+  #app.discover-fit .swipe-stage {
+    flex: 1 0 auto;
+    display: flex;
+    flex-direction: column;
+    max-width: none;
+    /* 極端に低い画面でもポスターが潰れない下限（超える分は縦スクロール）。 */
+    min-height: 260px;
+  }
+
+  #app.discover-fit .swipe-stage .ticket {
+    max-width: none;
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  #app.discover-fit .swipe-stage > .ticket:not(.ticket-peek) {
+    flex: 1 0 auto;
+  }
+
+  #app.discover-fit .swipe-stage .card-poster {
+    align-self: stretch;
+    aspect-ratio: auto;
+    height: auto;
+    min-height: 0;
+  }
+
+  #app.discover-fit .swipe-stage .card-poster img {
+    position: absolute;
+    inset: 0;
   }
 }
