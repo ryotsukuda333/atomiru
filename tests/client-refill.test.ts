@@ -123,6 +123,82 @@ describe('storage: 追加版の採用', () => {
     expect(isRevisionCompatible(snap.catalog!, r2)).toBe(true);
   });
 
+  it('既存作品の予告編・単独配信先だけの追加/更新/削除は、末尾追加の有無にかかわらず追加版として採用する', async () => {
+    const s = await open();
+    const c0 = cat(BASE, 30);
+    const base = {
+      ...c0,
+      items: c0.items.map((w, i) =>
+        i === 1 ? { ...w, youtubeTrailerId: 'AAAAAAAAAAA', soleJpService: 'netflix' as const } : i === 2 ? { ...w, soleJpService: 'hulu' as const } : w,
+      ),
+    };
+    await s.adoptCatalog(base);
+    const tok0 = (await s.readSnapshot()).mutationToken;
+    const kSaved = base.items[0]!.key;
+    const kSkip = base.items[5]!.key;
+    const d1 = await s.decide(kSaved, 'saved', tok0);
+    const d2 = await s.decide(kSkip, 'skipped', d1.mutationToken);
+    const mid = await s.readSnapshot();
+    // 追加作品なし: 0に追加、1を更新+削除、2を削除。
+    const edit = (c: Catalog) =>
+      c.items.map((w, i) => {
+        if (i === 0) return { ...w, youtubeTrailerId: 'BBBBBBBBBBB', soleJpService: 'abema' as const };
+        if (i === 1) {
+          const { soleJpService: _s, ...rest } = base.items[1]!;
+          return { ...rest, youtubeTrailerId: 'CCCCCCCCCCC' };
+        }
+        if (i === 2) {
+          const { soleJpService: _s, ...rest } = base.items[2]!;
+          return rest;
+        }
+        return i < 30 ? base.items[i]! : w;
+      });
+    const r1 = { ...cat(`${BASE}.r1`, 30), items: edit(cat(`${BASE}.r1`, 30)) };
+    expect(isRevisionCompatible(mid.catalog!, r1)).toBe(true);
+    const o1 = await s.adoptCatalog(r1);
+    expect(o1.outcome).toBe('revised');
+    const s1 = await s.readSnapshot();
+    expect(s1.catalog!.items[0]).toMatchObject({ youtubeTrailerId: 'BBBBBBBBBBB', soleJpService: 'abema' });
+    expect(s1.catalog!.items[1]).not.toHaveProperty('soleJpService');
+    expect(s1.catalog!.items[1]!.youtubeTrailerId).toBe('CCCCCCCCCCC');
+    expect(s1.catalog!.items[2]).not.toHaveProperty('soleJpService');
+    expect(s1.order!.keys).toEqual(mid.order!.keys);
+    expect(s1.mutationToken).toBe(mid.mutationToken);
+    expect(s1.decisions.find((d) => d.key === kSaved)?.status).toBe('saved');
+    expect(s1.decisions.find((d) => d.key === kSkip)?.status).toBe('skipped');
+    // 同時の末尾追加も受け入れ、順列は末尾にだけ足す。
+    const r2src = cat(`${BASE}.r2`, 36);
+    const r2 = { ...r2src, items: [...s1.catalog!.items.map((w, i) => (i === 3 ? { ...w, youtubeTrailerId: 'DDDDDDDDDDD' } : w)), ...r2src.items.slice(30)] };
+    expect((await s.adoptCatalog(r2)).outcome).toBe('revised');
+    const s2 = await s.readSnapshot();
+    expect(s2.catalog!.items[3]!.youtubeTrailerId).toBe('DDDDDDDDDDD');
+    expect(s2.order!.keys.slice(0, 30)).toEqual(mid.order!.keys);
+    expect(s2.order!.keys).toHaveLength(36);
+    expect(s2.decisions.find((d) => d.key === kSaved)?.status).toBe('saved');
+    expect(s2.decisions.find((d) => d.key === kSkip)?.status).toBe('skipped');
+    await s.undo(d2.undo);
+  });
+
+  it('予告編・配信先以外の変更、順序変化、ID差し替えは2フィールド変更と同時でも拒否する', async () => {
+    const s = await open();
+    await s.adoptCatalog(cat(`${BASE}.r1`, 30));
+    const snap = await s.readSnapshot();
+    const r2 = cat(`${BASE}.r2`, 32);
+    const t = (w: Catalog['items'][number]) => ({ ...w, youtubeTrailerId: 'EEEEEEEEEEE' });
+    const bad: Catalog[] = [
+      { ...r2, items: r2.items.map((w, i) => (i === 0 ? { ...t(w), title: '変更' } : w)) },
+      { ...r2, items: [t(r2.items[1]!), r2.items[0]!, ...r2.items.slice(2)] },
+      { ...r2, items: r2.items.map((w, i) => (i === 0 ? { ...t(w), id: 999, key: makeWorkKey(w.mediaType, 999) } : w)) },
+    ];
+    for (const c of bad) {
+      expect(isRevisionCompatible(snap.catalog!, c)).toBe(false);
+      await expect(s.adoptCatalog(c)).rejects.toSatisfy((e) => isStorageError(e, 'catalog-rejected'));
+    }
+    const after = await s.readSnapshot();
+    expect(after.catalog).toEqual(snap.catalog);
+    expect(after.order).toEqual(snap.order);
+  });
+
   it('GETの初回同期で上位revisionを受けたときも追加版として保存する', async () => {
     const s = await open();
     await s.adoptCatalog(cat(BASE, 20));

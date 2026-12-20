@@ -114,9 +114,16 @@ function canonical(value: unknown): string {
     .join(',')}}`;
 }
 
+/** 追加版で既存作品に対し変更（追加・更新・削除）を許す検証済みフィールド。 */
+function revisableWorkPart(work: Work): string {
+  const { youtubeTrailerId: _t, soleJpService: _s, ...rest } = work;
+  return canonical(rest);
+}
+
 /**
  * 追加版として採用してよいか: version/items以外（取得日時・期限・画像設定等）が完全に同じで、
- * 旧itemsが新itemsの先頭に同順・同内容で並び、新規分に旧keyの重複が無い。
+ * 旧itemsが新itemsの先頭に同順・同key・同内容で並び（youtubeTrailerId/soleJpServiceの変化のみ許容）、
+ * 新規分に旧keyの重複が無い。
  */
 export function isRevisionCompatible(current: Catalog, incoming: Catalog): boolean {
   const { version: _a, items: oldItems, ...oldMeta } = current;
@@ -124,7 +131,9 @@ export function isRevisionCompatible(current: Catalog, incoming: Catalog): boole
   if (canonical(oldMeta) !== canonical(newMeta)) return false;
   if (newItems.length < oldItems.length) return false;
   for (let i = 0; i < oldItems.length; i++) {
-    if (canonical(oldItems[i]) !== canonical(newItems[i])) return false;
+    const o = oldItems[i] as Work;
+    const n = newItems[i] as Work;
+    if (o.key !== n.key || revisableWorkPart(o) !== revisableWorkPart(n)) return false;
   }
   const oldKeys = new Set(oldItems.map((w) => w.key));
   for (let i = oldItems.length; i < newItems.length; i++) {
