@@ -100,12 +100,31 @@ describe('Worker fetch', () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it('それ以外はASSETSへ', async () => {
+  it('それ以外はASSETSへ（旧ローカル構成でASSETSがある場合）', async () => {
     const w = await load();
     const m = makeEnv();
     const res = await w.handleFetch(new Request('https://x.test/index.html'), m.env);
     expect(await res.text()).toBe('asset');
     expect(m.assets).toHaveBeenCalledTimes(1);
+  });
+
+  it('ASSETSが無い（Pages構成）ときは/shareや対象外のパスを500にせず404', async () => {
+    const w = await load();
+    const m = makeEnv();
+    const { ASSETS: _omit, ...env } = m.env;
+    for (const p of ['/share', '/', '/index.html', '/brand/atomiru-share.png', '/sharex/movie/1']) {
+      for (const method of ['GET', 'HEAD', 'POST']) {
+        const res = await w.default.fetch(new Request(`https://x.test${p}`, { method }), env, {});
+        expect(res.status, `${method} ${p}`).toBe(404);
+        expect(res.headers.get('Cache-Control')).toBe('no-store');
+      }
+    }
+    // 既存ルートはASSETS無しでも従来通り動く。
+    expect((await w.handleFetch(new Request('https://x.test/share/movie/123'), env)).status).toBe(200);
+    expect((await w.handleFetch(new Request('https://x.test/api/nope'), env)).status).toBe(404);
+    expect(m.assets).not.toHaveBeenCalled();
+    expect(m.stubFetch).not.toHaveBeenCalled();
+    expect(upstream).not.toHaveBeenCalled();
   });
 });
 
@@ -287,13 +306,30 @@ describe('gate', () => {
   });
 });
 
+describe('worker/entry.ts', () => {
+  // workerdはmainの全exportをハンドラー/DOクラスとして解釈するため、定数等を公開しない。
+  it('公開exportはdefaultとCatalogCoordinatorObjectのみ', async () => {
+    const entry = '../worker/entry.ts';
+    const mod = (await import(/* @vite-ignore */ entry)) as Record<string, unknown>;
+    expect(Object.keys(mod).sort()).toEqual(['CatalogCoordinatorObject', 'default']);
+    const index = (await import(/* @vite-ignore */ WORKER_ENTRY)) as Record<string, unknown>;
+    expect(mod.default).toBe(index.default);
+    expect(mod.CatalogCoordinatorObject).toBe(index.CatalogCoordinatorObject);
+  });
+});
+
 describe('wrangler.jsonc', () => {
   const raw = readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8');
   const cfg = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, '')) as Record<string, any>;
 
-  it('main/assets/run_worker_first/cron/DO SQLite/KV', () => {
-    expect(cfg.main).toBe('worker/index.ts');
-    expect(cfg.assets).toEqual({ directory: './dist', binding: 'ASSETS', run_worker_first: ['/api/*', '/share/*'] });
+  it('main/非公開(workers_dev・preview_urls無効)/assets無し/cron/DO SQLite/KV', () => {
+    expect(cfg.name).toBe('atomiru');
+    expect(cfg.main).toBe('worker/entry.ts');
+    expect(cfg.workers_dev).toBe(false);
+    expect(cfg.preview_urls).toBe(false);
+    expect(cfg.assets).toBeUndefined(); // 静的配信はPages
+    expect(cfg.routes).toBeUndefined();
+    expect(cfg.route).toBeUndefined();
     expect(cfg.triggers.crons).toEqual([]); // T19: Cron無効（遅延register）
     expect(cfg.durable_objects.bindings).toEqual([{ name: 'CATALOG_COORDINATOR', class_name: 'CatalogCoordinatorObject' }]);
     expect(cfg.migrations).toEqual([{ tag: 'v1', new_sqlite_classes: ['CatalogCoordinatorObject'] }]);

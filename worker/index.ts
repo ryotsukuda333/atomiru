@@ -1,6 +1,6 @@
 // Workerエントリー。/api/catalog（KV read）と /api/refill（検証後に固定DOの内部ルートへ）、
 // /share/{movie|tv}/{id}（KV readだけの作品別共有ページ）を扱い、
-// それ以外の非APIはASSETSへ。任意proxy・任意URL/page・verify用の公開HTTPルートは持たない。
+// それ以外の非APIはASSETSがあればASSETSへ、無ければ404（Pages構成ではASSETSをバインドしない）。任意proxy・任意URL/page・verify用の公開HTTPルートは持たない。
 import { COORDINATOR_NAME } from './coordinator';
 import { isValidRefillVersion } from './cloud-refill';
 import { LAZY_REGISTER_PATH, REFILL_PATH, REGISTER_PATH, readGate, type Env } from './durable-object';
@@ -109,6 +109,13 @@ export async function handleFetch(request: Request, env: FetchEnv, ctx?: WaitCtx
   if (pathname === '/api' || pathname.startsWith('/api/')) return json(404, { error: 'not_found' });
   // 作品別共有ページ。KV読取りのみ（DO・更新・上流なし）。
   if (pathname.startsWith('/share/')) return handleSharePage(request, { kv: env.CATALOG_KV, now: () => Date.now() });
+  // Pages構成ではWorkerにASSETSが無い。未定義参照で500にせず404を返す。
+  if (env.ASSETS === undefined) {
+    return new Response('Not Found', {
+      status: 404,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
+    });
+  }
   return env.ASSETS.fetch(request);
 }
 

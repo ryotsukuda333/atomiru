@@ -10,7 +10,8 @@ import { createTmdbAdapter } from './tmdb-adapter';
 import type { CatalogKvMetadata } from './types';
 
 export interface Env {
-  readonly ASSETS: Fetcher;
+  /** 旧構成（Worker単体で静的配信）の互換用。Pages構成ではバインドしない。 */
+  readonly ASSETS?: Fetcher;
   readonly CATALOG_KV: KVNamespace;
   readonly CATALOG_COORDINATOR: DurableObjectNamespace;
   /** Secret。Cloudflare側にのみ置く。 */

@@ -57,7 +57,10 @@ npm run test:e2e     # Playwright（ブラウザーは各自で用意）
 
 ## Cloudflare への配備
 
-本番は **1つの Cloudflare Worker（名前 `atomiru`）+ Static Assets** で動かします。Worker は `/api/*` と `/share/*` を処理し、それ以外は `dist/` の静的ファイルを返します。KV（`CATALOG_KV`）と Durable Object（`CATALOG_COORDINATOR`）を使います。
+本番は **Cloudflare Pages（project `atomiru`、本番ブランチ `main`、`https://atomiru.pages.dev`）+ 非公開 Worker（名前 `atomiru`）** で動かします。
+
+- Pages（`pages/`）: `dist/` の静的ファイルを配信します。`/api/*` と `/share/*` だけ Pages Functions（`pages/functions/api/[[path]].js`・`pages/functions/share/[[path]].js`）が Service Binding `ATOMIRU` で元の Request をそのまま Worker へ渡します。同一オリジンのままで、それ以外のパスは静的配信のみです。
+- Worker（`wrangler.jsonc`）: `/api/*`・`/share/*` を処理し、KV（`CATALOG_KV`）と Durable Object（`CATALOG_COORDINATOR`）を使います。`workers_dev: false`・`preview_urls: false` で Worker 単体の公開 URL は持ちません。静的ファイル（assets）は持ちません。
 
 ### GitHub Actions（`.github/workflows/deploy.yml`）
 
@@ -66,19 +69,21 @@ npm run test:e2e     # Playwright（ブラウザーは各自で用意）
 | 種類 | 名前 | 内容 |
 | --- | --- | --- |
 | Variable | `DEPLOY_ENABLED` | `true` のときだけ配備 |
-| Variable | `VITE_PUBLIC_SITE_URL` | 公開 URL（https の origin）。配備時は必須 |
+| Variable | `VITE_PUBLIC_SITE_URL` | 公開 URL。配備時は必須で、Pages project 名と一致する `https://atomiru.pages.dev` 以外は CI が拒否 |
 | Variable | `CATALOG_KV_ID` | KV namespace ID（32桁の16進数）。CI で `wrangler.jsonc` の `UNSET_KV_NAMESPACE_ID` を置き換える |
 | Variable | `ENABLE_UPSTREAM` | `true` のときだけ上流取得を有効化。それ以外・未設定は `false` |
-| Secret | `CLOUDFLARE_API_TOKEN` | Workers・KV を編集できる API トークン（配備ステップだけで使用） |
+| Secret | `CLOUDFLARE_API_TOKEN` | 権限は「Workers スクリプトの編集」「Cloudflare Pages の編集」「アカウント設定の読み取り」の API トークン（配備ステップだけで使用）。既存 KV は `CATALOG_KV_ID` の ID でバインドするだけなので、KV の編集権限は付けていません |
 | Secret | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare のアカウント ID（配備ステップだけで使用） |
 
 `TMDB_API_TOKEN` は GitHub に置きません。管理者が Cloudflare の Worker Secret として設定します。
 
+配備は Worker → Pages の順で、Worker が失敗すると Pages は配備しません。Pages 配備前に CI がルートの `dist/` を `pages/dist/` へコピーし、`pages/` を作業ディレクトリにして `wrangler pages deploy` を実行します。その前に、Functions・Service Binding・Worker の非公開設定が揃っていること、`pages/dist` に `_worker.js`・`_routes.json` が無いことを確認し、静的ファイルだけの誤配備を防ぎます。
+
 ### 手順
 
-1. Cloudflare で KV namespace を作り、ID を `CATALOG_KV_ID` に設定します。
-2. 上記の Variables・Secrets を設定します（`ENABLE_UPSTREAM` は未設定のまま）。
-3. `DEPLOY_ENABLED=true` にして `main` へ push するか手動実行し、Worker を初回配備します（上流取得は無効）。
+1. Cloudflare で KV namespace を作り、ID を `CATALOG_KV_ID` に設定します。Pages project `atomiru`（本番ブランチ `main`）を Direct Upload で作ります。
+2. 上記の Variables・Secrets を設定します（`VITE_PUBLIC_SITE_URL=https://atomiru.pages.dev`、`ENABLE_UPSTREAM` は未設定のまま）。
+3. `DEPLOY_ENABLED=true` にして `main` へ push するか手動実行し、Worker と Pages を初回配備します（上流取得は無効）。
 4. 配備済みの Worker `atomiru` に、管理者が Cloudflare 上で Secret `TMDB_API_TOKEN` を設定します。
 5. 最後に `ENABLE_UPSTREAM=true` にして再配備すると、上流 API が有効になります。
 

@@ -1,0 +1,10 @@
+// アトミル Cloudflare Pages 設定（project `atomiru`・本番ブランチ main・https://atomiru.pages.dev）。
+// - 静的ファイルは ./dist（CIでリポジトリ直下の dist/ をコピー）。
+// - /api/* と /share/* だけ Pages Functions から Service Binding で非公開Worker `atomiru` へ元Requestを渡す。
+// - それ以外のパスは静的配信のみ。秘密・KV・DOはWorker側にだけ持つ。
+{
+  "name": "atomiru",
+  "pages_build_output_dir": "./dist",
+  "compatibility_date": "2026-12-01",
+  "services": [{ "binding": "ATOMIRU", "service": "atomiru" }]
+}
