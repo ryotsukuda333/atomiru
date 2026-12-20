@@ -1,0 +1,335 @@
+// 長期作品DB（GET /api/library[?before=数字]）を100件ずつ読む。全件一括では読まない。
+// 同一オリジン固定URL・redirect禁止・本文込みtimeout・1MiB上限。各作品はカタログ検証器で検査する。
+// 初回ページのcontext（短期版のitems:[]）が無い/不正/期限切れ、または初回が空なら呼出側は従来の/api/catalogへ戻る。
+import {
+  getFreshness,
+  parseIsoDateTime,
+  shuffleKeys,
+  utf8ByteLength,
+  validateCatalog,
+  type Catalog,
+  type CatalogOrder,
+  type RandomSource,
+  type Work,
+  type WorkKey,
+} from '../domain/index';
+import { Failure, FETCH_TIMEOUT_MS, readLimited, type FetchFailure, type FetchPort } from './fetch';
+
+export const LIBRARY_URL = '/api/library';
+export const LIBRARY_PAGE_LIMIT = 100;
+export const LIBRARY_MAX_BYTES = 1024 * 1024;
+/** 元取得からの保持期間（サーバーと同じ150日）。超えた作品は受け取らない。 */
+export const LIBRARY_RETENTION_MS = 150 * 24 * 60 * 60 * 1000;
+/** 単社タグは元取得72時間以内の作品だけ表示する（古い作品の単社表示は落とす）。 */
+export const LIBRARY_SOLE_TTL_MS = 72 * 60 * 60 * 1000;
+/** 絞り込み後の未判断がこの件数以下で次ページを自動で読む。 */
+export const LIBRARY_LOAD_THRESHOLD = 20;
+/** 利用者の判断を挟まない自動ページ読込の連続上限（薄いジャンルでの読み続けを防ぐ）。 */
+export const LIBRARY_MAX_AUTO_PAGES = 5;
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+const MAX_CURSOR = Number.MAX_SAFE_INTEGER;
+
+export interface LibraryEntry {
+  readonly work: Work;
+  readonly sourceFetchedAt: string;
+}
+
+export interface LibraryPage {
+  /** 初回だけ意味を持つ。null=無し/不正。 */
+  readonly context: Catalog | null;
+  readonly total: number;
+  readonly items: readonly LibraryEntry[];
+  readonly nextBefore: number | null;
+}
+
+export type LibraryFetchResult =
+  | { readonly kind: 'ok'; readonly page: LibraryPage }
+  | { readonly kind: 'error'; readonly reason: FetchFailure; readonly status?: number };
+
+const DUMMY_TIME = '2000-01-01T00:00:00Z';
+/** 単一作品をカタログ検証器で検査する（許可フィールドだけの新オブジェクト）。 */
+export function validateLibraryWork(w: unknown): Work | null {
+  const r = validateCatalog({
+    schemaVersion: 1,
+    version: 'library',
+    jobDateJst: '2000-01-01',
+    region: 'JP',
+    language: 'ja-JP',
+    providerIds: { movie: [1], tv: [1] },
+    sourceFetchedAt: DUMMY_TIME,
+    publishPreparedAt: DUMMY_TIME,
+    freshUntil: DUMMY_TIME,
+    expiresAt: DUMMY_TIME,
+    imageConfig: null,
+    items: [w],
+  });
+  return r.ok && r.catalog.items.length === 1 ? r.catalog.items[0]! : null;
+}
+
+function isCursor(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= MAX_CURSOR;
+}
+
+/**
+ * 応答本文を検証する。全体の形が不正ならnull。個々の不正作品・期限外・重複は落とす。
+ * nextBeforeは要求したbeforeより小さい（降順）こと。
+ */
+export function parseLibraryPage(raw: unknown, before: number | null, nowMs: number): LibraryPage | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const total = o['total'];
+  if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) return null;
+  const items = o['items'];
+  if (!Array.isArray(items) || items.length > LIBRARY_PAGE_LIMIT) return null;
+  const nb = o['nextBefore'];
+  if (nb !== null && !isCursor(nb)) return null;
+  if (nb !== null && before !== null && !(nb < before)) return null;
+  let context: Catalog | null = null;
+  if (before === null && o['context'] !== undefined && o['context'] !== null) {
+    const r = validateCatalog(o['context']);
+    if (r.ok && r.catalog.items.length === 0) context = r.catalog;
+  }
+  const seen = new Set<WorkKey>();
+  const out: LibraryEntry[] = [];
+  for (const e of items) {
+    if (typeof e !== 'object' || e === null) continue;
+    const at = (e as Record<string, unknown>)['sourceFetchedAt'];
+    const t = parseIsoDateTime(at);
+    if (typeof at !== 'string' || t === null) continue;
+    if (t > nowMs + MAX_FUTURE_SKEW_MS || !(nowMs - t < LIBRARY_RETENTION_MS)) continue;
+    let work = validateLibraryWork((e as Record<string, unknown>)['work']);
+    if (work === null || seen.has(work.key)) continue;
+    if (work.soleJpService !== undefined && !(nowMs - t < LIBRARY_SOLE_TTL_MS)) {
+      const { soleJpService: _drop, ...rest } = work;
+      work = rest;
+    }
+    seen.add(work.key);
+    out.push({ work, sourceFetchedAt: at });
+  }
+  return { context, total, items: out, nextBefore: nb };
+}
+
+async function runGet(fetch: FetchPort, before: number | null, signal: AbortSignal, maxBytes: number, nowMs: number): Promise<LibraryFetchResult> {
+  const url = before === null ? LIBRARY_URL : `${LIBRARY_URL}?before=${before}`;
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      redirect: 'error',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal,
+    });
+  } catch {
+    if (signal.aborted) throw new Failure('timeout');
+    throw new Failure('network');
+  }
+  if (res.redirected || res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    void res.body?.cancel().catch(() => {});
+    throw new Failure('redirect', res.status);
+  }
+  if (res.status !== 200) {
+    void res.body?.cancel().catch(() => {});
+    throw new Failure('http-status', res.status);
+  }
+  const bytes = await readLimited(res, maxBytes);
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    throw new Failure('encoding');
+  }
+  if (utf8ByteLength(text) > maxBytes) throw new Failure('too-large');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Failure('invalid-json');
+  }
+  const page = parseLibraryPage(parsed, before, nowMs);
+  if (page === null) throw new Failure('invalid-catalog');
+  return { kind: 'ok', page };
+}
+
+export interface FetchLibraryOptions {
+  readonly fetch: FetchPort;
+  readonly before: number | null;
+  readonly now: number;
+  readonly timeoutMs?: number;
+  readonly maxBytes?: number;
+}
+
+/** 1ページ読む。失敗は例外にせずerrorで返す。再試行はしない。 */
+export async function fetchLibraryPage(opts: FetchLibraryOptions): Promise<LibraryFetchResult> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Failure('timeout'));
+    }, opts.timeoutMs ?? FETCH_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([
+      runGet(opts.fetch, opts.before, controller.signal, Math.min(opts.maxBytes ?? LIBRARY_MAX_BYTES, LIBRARY_MAX_BYTES), opts.now),
+      timeout,
+    ]);
+  } catch (e) {
+    if (e instanceof Failure) {
+      return e.status === undefined ? { kind: 'error', reason: e.reason } : { kind: 'error', reason: e.reason, status: e.status };
+    }
+    return { kind: 'error', reason: controller.signal.aborted ? 'timeout' : 'network' };
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+export interface LibraryFeedDeps {
+  readonly fetch: FetchPort;
+  readonly now: () => number;
+  readonly random?: RandomSource;
+  readonly timeoutMs?: number;
+}
+
+export type LibraryStartResult =
+  | { readonly kind: 'ok'; readonly feed: LibraryFeed }
+  | { readonly kind: 'fallback'; readonly reason: 'fetch' | 'no-context' | 'expired' | 'empty' };
+
+export type LibraryLoadStatus = 'added' | 'none' | 'end' | 'busy' | 'error';
+
+/**
+ * 読み込んだページの作品をメモリー内に保持する。各ページは独立にシャッフルし、未判断の作品だけ末尾に足す。
+ * 同じカーソルは二度要求しない（ループ防止）。同時要求は1つ。
+ */
+export class LibraryFeed {
+  readonly context: Catalog;
+  total: number;
+  nextBefore: number | null;
+  private readonly entries = new Map<WorkKey, LibraryEntry>();
+  private readonly orderKeys: WorkKey[] = [];
+  private readonly requested = new Set<number>();
+  private inflight: Promise<LibraryLoadStatus> | null = null;
+  /** 判断を挟まない連続自動読込の回数。 */
+  autoPages = 0;
+  failed = false;
+  private readonly createdAt: string;
+
+  private constructor(
+    private readonly deps: LibraryFeedDeps,
+    first: LibraryPage & { readonly context: Catalog },
+    decided: ReadonlySet<WorkKey>,
+  ) {
+    this.context = first.context;
+    this.total = first.total;
+    this.nextBefore = first.nextBefore;
+    this.createdAt = new Date(deps.now()).toISOString();
+    this.add(first.items, decided);
+  }
+
+  /** 初回ページを読む。contextが無い/不正/期限切れ・作品0件ならfallback。 */
+  static async start(deps: LibraryFeedDeps, decided: ReadonlySet<WorkKey>): Promise<LibraryStartResult> {
+    const nowMs = deps.now();
+    const r = await fetchLibraryPage({ fetch: deps.fetch, before: null, now: nowMs, ...(deps.timeoutMs !== undefined ? { timeoutMs: deps.timeoutMs } : {}) });
+    if (r.kind !== 'ok') return { kind: 'fallback', reason: 'fetch' };
+    const ctx = r.page.context;
+    if (ctx === null) return { kind: 'fallback', reason: 'no-context' };
+    const st = getFreshness(ctx, nowMs).status;
+    if (st !== 'fresh' && st !== 'waiting' && st !== 'stale') return { kind: 'fallback', reason: 'expired' };
+    if (r.page.items.length === 0) return { kind: 'fallback', reason: 'empty' };
+    return { kind: 'ok', feed: new LibraryFeed(deps, { ...r.page, context: ctx }, decided) };
+  }
+
+  get loading(): boolean {
+    return this.inflight !== null;
+  }
+
+  get hasMore(): boolean {
+    return this.nextBefore !== null && !this.requested.has(this.nextBefore);
+  }
+
+  get works(): readonly Work[] {
+    return [...this.entries.values()].map((e) => e.work);
+  }
+
+  get keys(): readonly WorkKey[] {
+    return this.orderKeys;
+  }
+
+  entry(key: WorkKey): LibraryEntry | undefined {
+    return this.entries.get(key);
+  }
+
+  /** contextに今読んだ作品を入れたカタログ（版・日時・画像設定は短期版のまま）。 */
+  catalog(extra: readonly Work[] = []): Catalog {
+    const items = [...this.entries.values()].map((e) => e.work);
+    for (const w of extra) if (!this.entries.has(w.key)) items.push(w);
+    return { ...this.context, items };
+  }
+
+  order(extraKeys: readonly WorkKey[] = []): CatalogOrder {
+    const keys = [...this.orderKeys];
+    for (const k of extraKeys) if (!this.entries.has(k)) keys.push(k);
+    return { catalogVersion: this.context.version, keys, createdAt: this.createdAt };
+  }
+
+  /** 利用者の判断で連続自動読込の回数を数え直す。 */
+  noteUserProgress(): void {
+    this.autoPages = 0;
+  }
+
+  /** 自動で次を読んでよいか（残りが閾値以下・続きあり・連続上限内・失敗していない）。 */
+  shouldAutoLoad(remaining: number): boolean {
+    return remaining <= LIBRARY_LOAD_THRESHOLD && this.hasMore && !this.loading && !this.failed && this.autoPages < LIBRARY_MAX_AUTO_PAGES;
+  }
+
+  /** 連続上限または失敗で止まっていて、手動で続きを読める状態か。 */
+  needsManualContinue(remaining: number): boolean {
+    return remaining <= LIBRARY_LOAD_THRESHOLD && this.hasMore && !this.loading && (this.failed || this.autoPages >= LIBRARY_MAX_AUTO_PAGES);
+  }
+
+  /** 次ページを1回読む。manual=trueは連続上限・失敗状態を解除して読む。 */
+  loadMore(decided: ReadonlySet<WorkKey>, manual = false): Promise<LibraryLoadStatus> {
+    if (this.inflight) return Promise.resolve('busy');
+    const before = this.nextBefore;
+    if (before === null || this.requested.has(before)) return Promise.resolve('end');
+    if (manual) {
+      this.autoPages = 0;
+      this.failed = false;
+    }
+    const p = (async (): Promise<LibraryLoadStatus> => {
+      const r = await fetchLibraryPage({
+        fetch: this.deps.fetch,
+        before,
+        now: this.deps.now(),
+        ...(this.deps.timeoutMs !== undefined ? { timeoutMs: this.deps.timeoutMs } : {}),
+      });
+      if (r.kind !== 'ok') {
+        this.failed = true;
+        return 'error';
+      }
+      this.requested.add(before);
+      this.autoPages++;
+      this.total = r.page.total;
+      this.nextBefore = r.page.nextBefore;
+      const n = this.add(r.page.items, decided);
+      return n > 0 ? 'added' : this.nextBefore === null ? 'end' : 'none';
+    })().finally(() => {
+      this.inflight = null;
+    });
+    this.inflight = p;
+    return p;
+  }
+
+  private add(items: readonly LibraryEntry[], decided: ReadonlySet<WorkKey>): number {
+    const fresh: WorkKey[] = [];
+    for (const e of items) {
+      if (this.entries.has(e.work.key) || decided.has(e.work.key)) continue;
+      this.entries.set(e.work.key, e);
+      fresh.push(e.work.key);
+    }
+    this.orderKeys.push(...shuffleKeys(fresh, this.deps.random));
+    return fresh.length;
+  }
+}

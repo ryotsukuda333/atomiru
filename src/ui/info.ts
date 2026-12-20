@@ -93,6 +93,8 @@ export interface SourceInfo {
   readonly freshness: FreshnessStatus | null;
   /** 直近の最新版の確認に失敗した（保存済みの候補を表示中）。 */
   readonly checkFailed: boolean;
+  /** 長期作品DB（過去の候補を含む）から読んだ候補を表示中。 */
+  readonly library?: boolean;
 }
 
 function ageText(fetchedAt: string, nowMs: number): string | null {
@@ -227,6 +229,15 @@ function renderCredits(src: SourceInfo, nowMs: number): HTMLElement[] {
     }
   } else {
     status.append(h('p', {}, '現在、表示できる有効な候補一覧はありません。'));
+  }
+  if (src.kind === 'real' && src.library) {
+    status.append(
+      h(
+        'p',
+        { class: 'note', 'data-fid': 'library-note' },
+        '候補には、過去の取得時に配信されていた作品も含みます。過去の候補は現在も配信されているとは限りません。視聴前に各配信サービスで確認してください。',
+      ),
+    );
   }
   if (src.checkFailed) {
     status.append(h('p', { class: 'warn' }, '最新の候補を確認できませんでした。保存済みの候補を表示しています。'));
@@ -363,7 +374,7 @@ function renderPrivacy(): HTMLElement[] {
     section(
       '3. 通信について',
       list(
-        '候補一覧は、本サービスと同じサイト（同一オリジン）から取得します。',
+        '候補一覧は、本サービスと同じサイト（同一オリジン）から取得します。過去の候補は、残りが少なくなったときに100件ずつ読み込みます（全件を一度には読み込みません）。',
         '候補を追加するときは、表示中の候補一覧の版と、選択中の種類を送ります。',
         'これらの通信では、通信の仕組み上、IPアドレスやブラウザーの種類などがサーバーやホスティング事業者に届きます。',
         '作品のポスター画像を表示するときは、端末からTMDBの画像配信サーバー（image.tmdb.org）へ直接通信します。',

@@ -462,7 +462,13 @@ export class MiruStorage {
   }
 
   /** 保存/スキップ。未判断から新規なら上限を検査する。savedなら有効catalogからmetadataを作る。 */
-  async decide(key: WorkKey, status: DecisionStatus, expectedToken: string): Promise<DecisionMutationResult> {
+  async decide(
+    key: WorkKey,
+    status: DecisionStatus,
+    expectedToken: string,
+    /** 端末catalogに無い作品（長期DBの過去候補）を保存するとき、その作品と元の実取得時刻。期限は元取得から数える。 */
+    source?: { readonly work: Work; readonly sourceFetchedAt: string },
+  ): Promise<DecisionMutationResult> {
     if (!isWorkKey(key)) throw new StorageError('invalid', `invalid key: ${String(key)}`);
     if (status !== 'saved' && status !== 'skipped') throw new StorageError('invalid', 'invalid status');
     const nowMs = this.nowMs();
@@ -491,7 +497,15 @@ export class MiruStorage {
         if (status === 'saved') {
           const catalog = await this.liveCatalog(tx, nowMs);
           const work = catalog?.items.find((w) => w.key === key);
-          const fresh = work && catalog ? metadataFromWork(work, catalog, nowMs, this.ttlMs) : null;
+          let fresh = work && catalog ? metadataFromWork(work, catalog, nowMs, this.ttlMs) : null;
+          if (
+            fresh === null &&
+            source !== undefined &&
+            source.work.key === key &&
+            !isFromFuture(source.sourceFetchedAt, nowMs)
+          ) {
+            fresh = metadataFromWork(source.work, { sourceFetchedAt: source.sourceFetchedAt }, nowMs, this.ttlMs);
+          }
           const keepExisting =
             before?.status === 'saved' && beforeMetaRaw !== null && isMetadataLive(beforeMetaRaw, nowMs);
           if (fresh) metaStore.put(fresh);

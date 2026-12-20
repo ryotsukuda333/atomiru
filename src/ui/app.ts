@@ -2,6 +2,7 @@
 import {
   FRESH_MS,
   MAX_CATALOG_AGE_MS,
+  getFreshness,
   WAITING_UNTIL_MS,
   buildQueue,
   matchesFilter,
@@ -87,6 +88,7 @@ import {
   BusyGate,
   CatalogRefill,
   CatalogSync,
+  LibraryFeed,
   dbNameForMode,
   REFILL_COOLDOWN_MS,
   REFILL_THRESHOLD,
@@ -185,6 +187,16 @@ export class App {
   /** 起動時の共通キャッシュ確認が終わったか（終わるまで自動追加しない）。 */
   private initialSyncSettled = false;
   private refill: CatalogRefill | null = null;
+  /** 長期作品DBの読込状態（sharedで/api/libraryが使えた時だけ）。判断は従来どおりIndexedDB。 */
+  private library: LibraryFeed | null = null;
+  /** 起動時の/api/library初回読込中。 */
+  private libraryStarting = false;
+  /** 長期DBを最後まで読んだ後の従来カタログ確認（1回だけ）。 */
+  private legacyChecked = false;
+  /** IndexedDBから読んだままのsnapshot（library表示の重ね合わせ前）。 */
+  private baseSnap: Snapshot | null = null;
+  private libraryApplyTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly libraryStatusEl: HTMLElement = h('div', { class: 'refill-status library-status', 'data-fid': 'library-status', 'aria-live': 'polite' });
   private refillTimer: ReturnType<typeof setTimeout> | null = null;
   private refillRetries = 0;
   /** 件数の近くに出す追加取得の状態（通知欄とは別。再描画でも同じ要素を使う）。 */
@@ -370,7 +382,9 @@ export class App {
           exclusive: this.gate,
           onAdopted: () => {
             // 新しい版の採用でUndoを解除し、表示対象は保存済みの固定順列から選び直す。
+            // 長期DB表示中は短期版を補助に使うだけなので、表示中のカードは変えない。
             this.undo = null;
+            if (this.library) return;
             this.currentKey = null;
             this.expandedKey = null;
           },
@@ -382,9 +396,155 @@ export class App {
           exclusive: this.gate,
           onStatus: (s) => this.renderRefillStatus(s),
         });
+        // 長期作品DBを優先する（正常時は/api/catalogを並行取得しない）。使えなければ従来の確認へ。
+        if (await this.startLibrary()) return;
       }
       void this.checkShared();
     }
+  }
+
+  /** /api/libraryの初回ページを読む。使えればtrue（以後はページ単位で読み足す）。 */
+  private async startLibrary(): Promise<boolean> {
+    this.libraryStarting = true;
+    this.render();
+    let ok = false;
+    try {
+      const decided = new Set(this.baseSnap?.decisions.map((d) => d.key) ?? []);
+      const r = await LibraryFeed.start({ fetch: this.fetchPort, now: () => Date.now() }, decided);
+      if (r.kind === 'ok') {
+        this.library = r.feed;
+        this.sharedFailed = false;
+        this.sharedPreparing = false;
+        this.catalogProblem = false;
+        this.initialSyncSettled = true;
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    } finally {
+      this.libraryStarting = false;
+    }
+    if (!ok) return false;
+    this.applyLibrary();
+    this.scheduleRefill();
+    return true;
+  }
+
+  /** 長期DB表示: IndexedDBのsnapshotに、読込済みの作品・順列・画像設定・鮮度を重ねる（判断・保存棚はそのまま）。 */
+  private overlay(raw: Snapshot): Snapshot {
+    const lib = this.library;
+    if (!lib) return raw;
+    const nowMs = Date.now();
+    const rawLive = raw.catalog !== null && raw.order !== null && ['fresh', 'waiting', 'stale'].includes(raw.freshness?.status ?? '');
+    // 従来の短期版（最後まで見た後の追加取得分を含む）は、長期DBに無い作品だけ後ろに続ける。
+    const extra = rawLive ? (raw.catalog?.items ?? []) : [];
+    const extraKeys = rawLive ? (raw.order?.keys ?? []) : [];
+    const catalog = lib.catalog(extra);
+    const freshness = getFreshness(catalog, nowMs);
+    if (freshness.status === 'expired') return { ...raw, catalog: null, order: null, freshness: null };
+    const img = catalog.imageConfig;
+    const imgExp = parseIsoDateTime(img?.expiresAt ?? '');
+    const imageConfig = img && imgExp !== null && nowMs < imgExp ? img : raw.imageConfig;
+    return { ...raw, catalog, order: lib.order(extraKeys), freshness, imageConfig };
+  }
+
+  /** snapshotを差し替える。引き直した順列には、追加された作品を末尾に足して保つ（表示中のカードと順番を変えない）。 */
+  private setSnap(raw: Snapshot): void {
+    this.baseSnap = raw;
+    // 長期DBのcontext（短期版の日時）が期限切れになったら重ね合わせをやめ、従来の確認（もう一度確認）へ戻す。
+    if (this.library && getFreshness(this.library.context, Date.now()).status === 'expired') {
+      this.library = null;
+      this.libraryStatusEl.replaceChildren();
+    }
+    const snap = this.overlay(raw);
+    this.snap = snap;
+    const order = snap.order;
+    const deck = this.deck;
+    if (order && deck && deck.catalogVersion === order.catalogVersion && deck.keys.length !== order.keys.length) {
+      const have = new Set(deck.keys);
+      const add = order.keys.filter((k) => !have.has(k));
+      const all = new Set(order.keys);
+      this.deck = { catalogVersion: deck.catalogVersion, keys: [...deck.keys.filter((k) => all.has(k)), ...add] };
+    }
+  }
+
+  /** 読み足したページを表示へ反映する。判断の保存中・ドラッグ中は終わってから（保存完了時のrefreshでも反映される）。 */
+  private applyLibrary(): void {
+    if (!this.baseSnap) return;
+    if (this.busy || this.root.querySelector('.dragging')) {
+      if (this.libraryApplyTimer === null) {
+        this.libraryApplyTimer = setTimeout(() => {
+          this.libraryApplyTimer = null;
+          this.applyLibrary();
+        }, 300);
+      }
+      return;
+    }
+    this.setSnap(this.baseSnap);
+    this.render();
+  }
+
+  /**
+   * 長期DBの次ページ。残り（絞り込み後の未判断）が閾値以下なら読む。続きがある間はtrue（従来の追加取得はしない）。
+   * 最後まで読んだらfalseを返し、従来の短期版の確認・ジャンル追加取得へ進む。
+   */
+  private async runLibraryPage(): Promise<boolean> {
+    const lib = this.library;
+    if (!lib) return false;
+    const remaining = this.visibleQueue().length;
+    if (lib.nextBefore !== null) {
+      if (lib.shouldAutoLoad(remaining)) await this.loadLibraryPage(false);
+      else this.renderLibraryStatus();
+      return true;
+    }
+    this.renderLibraryStatus();
+    if (remaining > REFILL_THRESHOLD || !this.sync) return true;
+    if (!this.legacyChecked) {
+      // 最後まで見たときだけ従来の短期版を1回読み、そのジャンル追加取得を使えるようにする。
+      this.legacyChecked = true;
+      await this.sync.check();
+      await this.gate.run(async () => {
+        await this.cleanup();
+        await this.refresh();
+      });
+    }
+    return false;
+  }
+
+  private async loadLibraryPage(manual: boolean): Promise<void> {
+    const lib = this.library;
+    if (!lib || lib.loading) return;
+    const decided = new Set(this.snap?.decisions.map((d) => d.key) ?? []);
+    const pending = lib.loadMore(decided, manual);
+    this.renderLibraryStatus();
+    const st = await pending;
+    this.applyLibrary();
+    this.renderLibraryStatus();
+    // まだ少なければ続きへ（連続上限・同じカーソルの再要求なしで有限）。
+    if (st === 'added' || st === 'none' || st === 'end') this.scheduleRefill(100);
+  }
+
+  /** 長期DBの読込状態。追加の成功は件数で分かるため表示しない。 */
+  private renderLibraryStatus(): void {
+    const el = this.libraryStatusEl;
+    const lib = this.library;
+    el.replaceChildren();
+    if (!lib) return;
+    if (lib.loading) {
+      el.append(h('p', {}, '過去の候補を読み込んでいます…'));
+      return;
+    }
+    if (this.loading || this.dbProblem || !this.canExplore()) return;
+    const remaining = this.visibleQueue().length;
+    if (!lib.needsManualContinue(remaining)) return;
+    el.append(
+      h('p', {}, lib.failed ? '過去の候補を読み込めませんでした' : 'この条件の候補が少ないため、自動の読み込みを止めました'),
+      h(
+        'button',
+        { type: 'button', class: 'btn', 'data-fid': 'library-more', onclick: () => void this.loadLibraryPage(true) },
+        lib.failed ? 'もう一度読み込む' : 'さらに過去の候補を読み込む',
+      ),
+    );
   }
 
   /** 共通キャッシュを1回確認する（起動時と「もう一度確認」だけ）。同時要求はCatalogSyncが1つにまとめる。 */
@@ -440,11 +600,15 @@ export class App {
 
   private async runRefill(): Promise<void> {
     const refill = this.refill;
-    const snap = this.snap;
-    if (!refill || !snap?.catalog || !snap.order) return;
+    if (!refill || !this.snap?.catalog || !this.snap.order) return;
     if (!this.initialSyncSettled || this.sync?.isChecking || this.loading || this.dbProblem) return;
     if (this.screen !== 'discover' || this.detailKey || document.visibilityState === 'hidden') return;
     if (this.isDemo || !this.canExplore() || this.limitReached) return;
+    // 長期DB表示中は続きのページを優先し、最後まで読んだ後だけ従来の追加取得（端末の短期版が対象）へ進む。
+    if (this.library && (await this.runLibraryPage())) return;
+    const snap = this.library ? this.baseSnap : this.snap;
+    if (!snap?.catalog || !snap.order) return;
+    if (this.library && !['fresh', 'waiting', 'stale'].includes(snap.freshness?.status ?? '')) return;
     // ジャンル指定中はジャンル適用後の実際の未判断数で判定し、ジャンルIDを添える。全件なら従来どおり種類だけ。
     const genreId = genreRefillId(this.genre, this.filter);
     const req: RefillRequest = {
@@ -543,7 +707,7 @@ export class App {
       return;
     }
     try {
-      this.snap = await storage.readSnapshot();
+      this.setSnap(await storage.readSnapshot());
       this.dbProblem = null;
     } catch (e) {
       this.dbProblem = isStorageError(e, 'blocked') ? 'blocked' : 'unavailable';
@@ -709,6 +873,23 @@ export class App {
     const parts = [this.filter === 'all' ? null : FILTER_LABELS[this.filter], this.genre === NO_GENRE ? null : this.genre].filter(Boolean);
     const scope = parts.length ? `（${parts.join('・')}）` : '';
     const fmt = (n: number): string => n.toLocaleString('ja-JP');
+    if (this.library) {
+      // 総数は長期DB全体、残りは今読み込んだ分のうち選択中の条件で未判断の作品。
+      return h(
+        'p',
+        {
+          class: 'lead discover-count',
+          'data-fid': 'discover-count',
+          title: `計は候補データベース全体の作品数です（各配信サービスの全作品数ではありません）。残りは読み込み済みの候補のうち、選択中の種類${scope}で未判断の作品数で、表示中の1枚を含みます。少なくなると続きを読み込みます。`,
+        },
+        `計${fmt(Math.max(this.library.total, total))}作品 · 読込済みの残り${fmt(remaining)}件`,
+        h(
+          'span',
+          { class: 'visually-hidden' },
+          `${scope ? `（絞り込み${scope}）` : ''}（残りは読み込み済みの候補の未判断数。各配信サービス全体の作品数ではありません）`,
+        ),
+      );
+    }
     return h(
       'p',
       {
@@ -930,7 +1111,9 @@ export class App {
     const pushNext = animate ? { key: this.nextKeyAfter(key), startedAt: performance.now() } : null;
     if (card && animate) motion = this.flyOut(card, decision, offset);
     // 保存とアニメーションを並行し、両方が終わるまでbusyを保つ（速い書込みでも途中で消さない）。
-    const save = storage.decide(key, status, snap.mutationToken).then(
+    // 長期DBの作品は端末catalogに無いため、作品と元の取得日時を渡して棚の表示情報を作る（期限は元取得から）。
+    const source = this.library?.entry(key);
+    const save = storage.decide(key, status, snap.mutationToken, source ? { work: source.work, sourceFetchedAt: source.sourceFetchedAt } : undefined).then(
       (r) => ({ ok: true as const, r }),
       (e: unknown) => ({ ok: false as const, e }),
     );
@@ -958,6 +1141,7 @@ export class App {
       this.enterNext = peek === null;
       this.announce(label);
       this.refill?.noteUserProgress();
+      this.library?.noteUserProgress();
     } else {
       // 失敗した判断の後に前回のUndoを残すと、通知が前回の成功文言に戻り、取消対象も曖昧になる。
       this.undo = null;
@@ -1098,6 +1282,7 @@ export class App {
     this.undo = null;
     this.filter = filter;
     this.expandedKey = null;
+    this.library?.noteUserProgress();
     // 新しい種類に無い/合わないジャンル（例: 映画にTV専用のリアリティ）は解除する。
     const dropped = !genreKeptAfterKindChange(this.works.values(), this.genre, filter) ? this.genre : null;
     if (dropped !== null) this.genre = NO_GENRE;
@@ -1133,6 +1318,7 @@ export class App {
     this.render();
     // ジャンルの選び直しは利用者の操作なので自動連鎖を数え直す（版×種類×ジャンル1回・クールダウンは維持）。
     this.refill?.noteUserProgress();
+    this.library?.noteUserProgress();
     this.scheduleRefill();
   }
 
@@ -1525,6 +1711,10 @@ export class App {
     }
     sec.append(this.filterGroup('discover-filter', this.discoverCountLead()));
     if (refill) sec.append(refill);
+    if (this.library) {
+      this.renderLibraryStatus();
+      sec.append(this.libraryStatusEl);
+    }
 
     const snap = this.snap;
     if ((!snap?.catalog || !snap.order) && this.mode === 'shared' && this.sharedPreparing) {
@@ -1551,7 +1741,7 @@ export class App {
           h('h3', {}, '候補を更新できません'),
           h('p', {}, this.catalogProblem
             ? (this.mode === 'shared' ? '候補を取得できませんでした。' : '候補の準備に失敗しました。')
-            : this.sync?.isChecking ? '最新の候補を確認しています。' : '有効期限内の候補がありません。'),
+            : this.sync?.isChecking || this.libraryStarting ? '最新の候補を確認しています。' : '有効期限内の候補がありません。'),
           h('div', { class: 'row' },
             h('button', { type: 'button', class: 'btn', 'data-lock': true, onclick: () => this.recheck() }, 'もう一度確認'),
             h('button', { type: 'button', class: 'btn', 'data-lock': true, onclick: () => this.setScreen('shelf') }, 'あとで観る'),
@@ -1631,6 +1821,16 @@ export class App {
   }
 
   private emptyDiscover(): HTMLElement {
+    // 長期DBに続きがある間は「見終わり」とは言わない（自動で読むか、止まっていれば上の欄のボタンで続ける）。
+    const lib = this.library;
+    if (lib && lib.nextBefore !== null) {
+      return h(
+        'div',
+        { class: 'state-panel ticket-frame', 'data-fid': 'library-pending' },
+        h('h3', {}, lib.needsManualContinue(0) ? '読み込み済みの候補は見終わりました' : '過去の候補を読み込んでいます'),
+        lib.needsManualContinue(0) ? h('p', {}, '続きは上の「読み込む」ボタンで探せます。') : null,
+      );
+    }
     if (this.genre !== NO_GENRE && this.queue(this.filter).length > 0) {
       const scope = this.filter === 'all' ? '' : `${FILTER_LABELS[this.filter]}・`;
       const seen = this.hasAnyInScope(this.filter, this.genre);
@@ -1695,6 +1895,7 @@ export class App {
       fetchedAt: cat?.sourceFetchedAt ?? null,
       freshness: cat ? (this.snap?.freshness?.status ?? null) : null,
       checkFailed: this.mode === 'shared' && this.sharedFailed,
+      library: this.library !== null,
     };
   }
 
@@ -2276,6 +2477,16 @@ export class App {
     return el;
   }
 
+  /** 長期DB表示中に、今の一覧より前の取得時点の作品ならその取得日時（現在の配信を保証しない旨の案内用）。 */
+  private pastSourceAt(e: ShelfEntry): string | null {
+    const cat = this.library ? this.snap?.catalog : null;
+    if (!cat) return null;
+    const at = this.library?.entry(e.key)?.sourceFetchedAt ?? e.meta?.sourceFetchedAt ?? null;
+    const t = parseIsoDateTime(at ?? '');
+    const cur = parseIsoDateTime(cat.sourceFetchedAt);
+    return at !== null && t !== null && cur !== null && t < cur ? at : null;
+  }
+
   private renderDetail(e: ShelfEntry): HTMLElement {
     const title = this.entryTitle(e);
     const sec = h('section', { class: 'screen detail', 'aria-labelledby': 'detail-heading' });
@@ -2291,6 +2502,12 @@ export class App {
     if (search) sec.append(search);
     const share = this.shareAnchor(e);
     if (share) sec.append(share);
+    const past = this.pastSourceAt(e);
+    if (past) {
+      sec.append(
+        h('p', { class: 'note', 'data-fid': 'detail-past' }, `${formatJst(past)}の取得時点の候補です。現在も配信されているとは限りません。視聴前に各配信サービスで確認してください。`),
+      );
+    }
     if (e.work) {
       const meta = [mediaLabel(e.work.mediaType, e.work.isJapaneseAnime, e.work.genreIds), e.work.year !== null ? String(e.work.year) : null]
         .filter(Boolean)
