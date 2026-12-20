@@ -476,12 +476,27 @@ test('shared: ヘッダーはアトミル＋お知らせ＋メニューの1行�
   await expect(notices).toBeVisible();
   await expect(infoTitle(page)).toBeFocused();
   const items = notices.locator('.notice');
-  // 本番公開時のお知らせは「リリースしました」の1件だけ。
-  await expect(items).toHaveCount(1);
-  await expect(items.locator('.notice-title')).toHaveText('アトミルをリリースしました');
-  await expect(items.locator('time')).toHaveAttribute('datetime', '2026-12-20');
-  await expect(items).toContainText('2026/12/20');
-  await expect(notices).toContainText('スワイプ');
+  // 本番公開時のお知らせは「予告編の自動再生」と「リリースしました」の2件（同日は予告編が先）。
+  await expect(items).toHaveCount(2);
+  await expect(items.locator('.notice-title')).toHaveText(['予告編の自動再生を追加しました', 'アトミルをリリースしました']);
+  for (let i = 0; i < 2; i++) {
+    await expect(items.nth(i).locator('time')).toHaveAttribute('datetime', '2026-12-20');
+    await expect(items.nth(i).locator('.notice-date')).toHaveText('2026/12/20');
+  }
+  const trailerNotice = items.nth(0);
+  for (const t of [
+    '一部の作品では、カードを表示して3秒後にYouTubeの予告編を音声なしで自動再生します。',
+    '初期設定ではオン',
+    '右上のメニュー',
+    '「Wi-Fi接続時のみ」「オフ」に変更できます。',
+    'YouTube（Google）へ通信',
+    '利用規約とプライバシーポリシーを更新しました',
+    'メニューで「オフ」を選んでください',
+  ]) {
+    await expect(trailerNotice).toContainText(t);
+  }
+  await expect(items.nth(1)).toContainText('スワイプ');
+  await expect(items.nth(1)).toContainText('ブラウザー内だけに保存');
   // 最初のページには「戻る」を出さない（閉じるだけ）。
   await expect(notices.getByRole('button', { name: /戻る$/ })).toBeHidden();
   await expectDialogScrollable(notices, 'お知らせ');

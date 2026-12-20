@@ -1,4 +1,4 @@
-// 本番公開向け: お知らせ1件・問い合わせ先・規約/ポリシー、スワイプ色がタグへ被らない回帰テスト。
+// 本番公開向け: お知らせ2件・問い合わせ先・規約/ポリシー、スワイプ色がタグへ被らない回帰テスト。
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -29,11 +29,29 @@ describe('お知らせ（本番公開）', () => {
     expect(block.match(/\bdate:/g)).toHaveLength(2);
     expect(block.match(/date: '2026-12-20'/g)).toHaveLength(2);
     expect(block).toContain("title: 'アトミルをリリースしました'");
-    expect(block.indexOf("title: 'YouTube予告編の自動再生の設定を追加しました'")).toBeGreaterThan(-1);
-    expect(block.indexOf('YouTube予告編の自動再生の設定')).toBeLessThan(block.indexOf('アトミルをリリースしました'));
+    expect(block).toContain("title: '予告編の自動再生を追加しました'");
+    expect(block.indexOf('予告編の自動再生を追加しました')).toBeLessThan(block.indexOf('アトミルをリリースしました'));
     for (const old of ['画面をリニューアルしました', '名称を「アトミル」に変更しました', 'ジャンルで絞り込めます', 'カードのスワイプ演出', '種類の分け方と評価の星を変更しました']) {
       expect(infoSource).not.toContain(old);
     }
+  });
+
+  it('予告編のお知らせは初期オン・3秒後に音声なし・YouTubeへの通信・変更方法・規約等の更新を明記する', () => {
+    const block = infoSource.match(/title: '予告編の自動再生を追加しました',\n\s*body: \[([\s\S]*?)\n\s*\],/)![1]!;
+    for (const t of [
+      '一部の作品では、カードを表示して3秒後にYouTubeの予告編を音声なしで自動再生します。',
+      '初期設定ではオン',
+      '右上のメニュー',
+      '「Wi-Fi接続時のみ」「オフ」に変更できます。',
+      'YouTube（Google）へ通信',
+      '利用規約とプライバシーポリシーを更新しました',
+      'メニューで「オフ」を選んでください',
+    ]) {
+      expect(block).toContain(t);
+    }
+    // 一般向けの文言（内部用語・旧見出しを使わない）。
+    expect(infoSource).not.toContain('動画キー');
+    expect(infoSource).not.toContain('YouTube予告編の自動再生の設定を追加しました');
   });
 });
 
