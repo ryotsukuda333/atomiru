@@ -9,12 +9,13 @@ import {
   LAZY_REGISTER_PATH,
   LIBRARY_BEFORE_HEADER,
   LIBRARY_PATH,
+  LIBRARY_START_HEADER,
   REFILL_PATH,
   SCHEDULED_TIME_HEADER,
   readGate,
   type Env,
 } from './durable-object';
-import { parseLibraryQuery } from './library';
+import { parseLibraryRequest } from './library';
 import { readCatalog } from './read-catalog';
 import { handleSharePage } from './share-page';
 import { toJstDate } from '../src/domain/time';
@@ -122,20 +123,24 @@ async function handleRefill(request: Request, env: FetchEnv): Promise<Response> 
 }
 
 /**
- * GET /api/library[?before=数字]。長期作品DBの読取り専用ページ（新しいseqから降順・上流0・APIキー不要）。
- * 検証済みのbeforeだけを固定DOの内部ルートへヘッダーで渡す（元のquery・ヘッダー・本文は渡さない）。
+ * GET /api/library[?start=乱数][&before=数字]。長期作品DBの読取り専用ページ（上流0・APIキー不要）。
+ * startありはrkeyでランダム巡回、無しは新しいseqから降順（?before=数字は試験・検証用）。
+ * 検証済みのstart/beforeだけを固定DOの内部ルートへヘッダーで渡す（元のquery・ヘッダー・本文は渡さない）。
  */
 async function handleLibrary(request: Request, env: FetchEnv): Promise<Response> {
   if (request.method !== 'GET') return json(405, { error: 'method_not_allowed' }, { Allow: 'GET' });
-  const before = parseLibraryQuery(new URL(request.url).search);
-  if (before === undefined) return json(400, { error: 'invalid_request' });
+  const q = parseLibraryRequest(new URL(request.url).search);
+  if (q === undefined) return json(400, { error: 'invalid_request' });
+  const headers: Record<string, string> = {};
+  if (q.start !== null) headers[LIBRARY_START_HEADER] = String(q.start);
+  if (q.before !== null) headers[LIBRARY_BEFORE_HEADER] = String(q.before);
   const ns = env.CATALOG_COORDINATOR;
   if (ns === undefined) return json(503, { error: 'library_unavailable' }, { 'Retry-After': '60' });
   let res: Response;
   try {
     res = await stubOf(ns).fetch(`https://coordinator.internal${LIBRARY_PATH}`, {
       method: 'GET',
-      headers: before === null ? {} : { [LIBRARY_BEFORE_HEADER]: String(before) },
+      headers,
     });
   } catch {
     return json(503, { error: 'library_unavailable' }, { 'Retry-After': '60' });

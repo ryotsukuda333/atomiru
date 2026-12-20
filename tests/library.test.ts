@@ -7,8 +7,11 @@ import {
   LIBRARY_PAGE_LIMIT,
   LIBRARY_PATH,
   LIBRARY_RETENTION_MS,
+  LIBRARY_RKEY_SPAN,
+  LIBRARY_START_HEADER,
   SqliteLibrary,
   parseLibraryQuery,
+  parseLibraryRequest,
   type LibraryPort,
   type LibrarySql,
   type SqlValue,
@@ -18,6 +21,9 @@ import { KEYS, createMemoryStore, type RefillSeed } from '../worker/coordinator'
 import type { TmdbAdapter, TmdbRequest } from '../worker/tmdb-adapter';
 import type { Catalog, Work } from '../src/domain/types';
 import { validateCatalog } from '../src/domain/validate';
+import type { WorkKey } from '../src/domain/index';
+import { LibraryFeed } from '../src/catalog-client/library';
+import type { FetchPort } from '../src/catalog-client/fetch';
 
 const BASE = 'jp-2026-12-17-0123456789abcdef0123456789abcdef';
 const BASE2 = 'jp-2026-12-18-0123456789abcdef0123456789abcdef';
@@ -227,6 +233,143 @@ describe('parseLibraryQuery', () => {
     for (const s of ['?', '?before=', '?before=0', '?before=01', '?before=-1', '?before=1.5', '?before=1e3', '?before=1&x=1', '?x=1', '?before=1&before=2', '?before=99999999999999999', '?before=%31']) {
       expect(parseLibraryQuery(s), s).toBeUndefined();
     }
+  });
+});
+
+describe('ランダム巡回（rkey）', () => {
+  const at = new Date(T0).toISOString();
+  const NOWR = T0 + 1000;
+  const fill = (lib: SqliteLibrary, n: number, from = 1) =>
+    lib.upsert(Array.from({ length: n }, (_, i) => ({ work: work(from + i), sourceFetchedAt: at })), NOWR);
+  const tour = (lib: SqliteLibrary, start: number) => {
+    const keys: string[] = [];
+    let before: number | null = null;
+    let pages = 0;
+    for (;;) {
+      const p = lib.readPage(before, NOWR, start);
+      expect(p.items.length).toBeLessThanOrEqual(LIBRARY_PAGE_LIMIT);
+      if (before === null) expect('context' in p).toBe(true);
+      keys.push(...p.items.map((e) => e.work.key));
+      pages++;
+      if (p.nextBefore === null) break;
+      if (before !== null) expect(p.nextBefore).toBeLessThan(before);
+      expect(p.nextBefore).toBeLessThan(LIBRARY_RKEY_SPAN + start);
+      before = p.nextBefore;
+    }
+    return { keys, pages };
+  };
+
+  it('開始点より下を降順に読み、最後に1回だけ上端から開始点まで折り返す', () => {
+    const { db } = setupDb();
+    const ks = [10, 20, 30, 40, 50];
+    let i = 0;
+    const lib = new SqliteLibrary(
+      { exec: (q: string, ...b: SqlValue[]) => {
+        const st = db.prepare(q);
+        if (/^\s*SELECT/i.test(q)) {
+          const rows = st.all(...b) as Record<string, unknown>[];
+          return { toArray: () => rows };
+        }
+        st.run(...b);
+        return { toArray: () => [] };
+      } },
+      undefined,
+      () => ks[i++] ?? 0,
+    );
+    fill(lib, 5); // movie:1..5 → rkey 10..50
+    expect(lib.readPage(null, NOWR, 25).items.map((e) => e.work.id)).toEqual([2, 1, 5, 4, 3]);
+    expect(lib.readPage(null, NOWR, 1).items.map((e) => e.work.id)).toEqual([5, 4, 3, 2, 1]);
+    // 1件ずつ相当: 折り返し後の続き（論理座標 = rkey）からも重複なく進む。
+    expect(lib.readPage(40, NOWR, 25).items.map((e) => e.work.id)).toEqual([3]);
+    expect(lib.readPage(LIBRARY_RKEY_SPAN + 20, NOWR, 25).items.map((e) => e.work.id)).toEqual([1, 5, 4, 3]);
+  });
+
+  it('1000件超でも任意の開始点から最後まで重複なくページングでき、全件に当たる', () => {
+    const { lib } = setupDb();
+    fill(lib, 1234);
+    for (const start of [1, 2 ** 51, LIBRARY_RKEY_SPAN - 1, 123456789]) {
+      const { keys, pages } = tour(lib, start);
+      expect(new Set(keys).size).toBe(keys.length);
+      expect(keys.length).toBe(1234);
+      expect(pages).toBe(13);
+    }
+  });
+
+  it('初回ページは新着順の先頭100件に偏らない', () => {
+    const { lib } = setupDb();
+    fill(lib, 1000);
+    const newest = new Set(Array.from({ length: 100 }, (_, i) => `movie:${1000 - i}`));
+    const firstPages = [1, 2 ** 50, 2 ** 51, 3 * 2 ** 50].map((s) => lib.readPage(null, NOWR, s).items.map((e) => e.work.key));
+    for (const p of firstPages) {
+      expect(p).toHaveLength(100);
+      expect(p.filter((k) => newest.has(k)).length).toBeLessThan(50);
+    }
+    expect(new Set(firstPages.flat()).size).toBeGreaterThan(300);
+  });
+
+  it('rkeyは挿入時に1度だけ振り、更新では変えない', () => {
+    const { lib, db } = setupDb();
+    fill(lib, 3);
+    const before = db.prepare('SELECT wkey, rkey FROM library_works ORDER BY seq').all();
+    lib.upsert([{ work: work(2, { title: '改題' }), sourceFetchedAt: new Date(T0 + 500).toISOString() }], NOWR);
+    expect(db.prepare('SELECT wkey, rkey FROM library_works ORDER BY seq').all()).toEqual(before);
+    for (const r of before as { rkey: number }[]) expect(r.rkey >= 1 && r.rkey < LIBRARY_RKEY_SPAN).toBe(true);
+  });
+
+  it('rkey列の無い旧テーブル（第2段階）を移行し、既存行にも一意のrkeyを振る', () => {
+    const { db, lib } = (() => {
+      const r = setupDb();
+      r.db.exec(
+        'CREATE TABLE library_works (seq INTEGER PRIMARY KEY AUTOINCREMENT, wkey TEXT NOT NULL UNIQUE, fetched_ms INTEGER NOT NULL, ' +
+          'fetched_at TEXT NOT NULL, work TEXT NOT NULL, trailer TEXT, sole TEXT, sole_ms INTEGER, checked_ms INTEGER)',
+      );
+      r.db.exec('CREATE TABLE library_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+      r.db.exec("INSERT INTO library_meta (k, v) VALUES ('schema', '2')");
+      const ins = r.db.prepare('INSERT INTO library_works (wkey, fetched_ms, fetched_at, work, checked_ms) VALUES (?, ?, ?, ?, ?)');
+      for (let i = 1; i <= 150; i++) ins.run(`movie:${i}`, T0, at, JSON.stringify(work(i)), T0);
+      return r;
+    })();
+    const { keys } = tour(lib, 2 ** 51);
+    expect(new Set(keys).size).toBe(150);
+    expect((db.prepare('SELECT COUNT(DISTINCT rkey) AS n FROM library_works WHERE rkey IS NOT NULL').get() as { n: number }).n).toBe(150);
+    // 第2段階で確認済みの行は再キューしない。
+    expect((db.prepare('SELECT COUNT(*) AS n FROM library_enrich_queue').get() as { n: number }).n).toBe(0);
+    expect(lib.readPage(null, NOWR).total).toBe(150); // 連番順（?before=）も維持
+  });
+
+  it('クエリ検証: start単独・start&before（before<=2^52+start）。順序違い・範囲外は不正', () => {
+    expect(parseLibraryRequest('')).toEqual({ start: null, before: null });
+    expect(parseLibraryRequest('?before=7')).toEqual({ start: null, before: 7 });
+    expect(parseLibraryRequest('?start=5')).toEqual({ start: 5, before: null });
+    expect(parseLibraryRequest(`?start=5&before=${LIBRARY_RKEY_SPAN + 5}`)).toEqual({ start: 5, before: LIBRARY_RKEY_SPAN + 5 });
+    for (const s of ['?start=0', `?start=${LIBRARY_RKEY_SPAN}`, '?before=1&start=2', `?start=1&before=${LIBRARY_RKEY_SPAN + 2}`, '?start=1&before=0', '?start=', '?start=1&x=1']) {
+      expect(parseLibraryRequest(s), s).toBeUndefined();
+    }
+  });
+
+  it('通し: ブラウザーのLibraryFeedが2回目の利用者（判断済みあり）でも全DBを重複なく最後まで読む', async () => {
+    const { lib } = setupDb();
+    lib.syncCatalog(catalog([work(1)]), NOWR);
+    fill(lib, 1233, 2);
+    const calls: string[] = [];
+    const fetch: FetchPort = async (url) => {
+      calls.push(url);
+      const q = parseLibraryRequest(new URL(url, 'https://x.test').search);
+      if (q === undefined) return new Response('{}', { status: 400 });
+      return new Response(JSON.stringify(lib.readPage(q.before, NOWR, q.start)), { status: 200 });
+    };
+    const decided = new Set<WorkKey>(Array.from({ length: 400 }, (_, i) => `movie:${i * 3 + 1}` as WorkKey));
+    const r = await LibraryFeed.start({ fetch, now: () => NOWR }, decided);
+    if (r.kind !== 'ok') throw new Error(r.reason);
+    const feed = r.feed;
+    expect(feed.total).toBe(1234);
+    while (feed.hasMore) expect(['added', 'none']).toContain(await feed.loadMore(decided, true));
+    expect(feed.keys.length).toBe(1234 - 400);
+    expect(new Set(feed.keys).size).toBe(feed.keys.length);
+    expect(feed.keys.some((k) => decided.has(k))).toBe(false);
+    expect(calls).toHaveLength(13);
+    expect(calls.every((u) => /^\/api\/library\?start=[1-9][0-9]*(&before=[1-9][0-9]*)?$/.test(u))).toBe(true);
+    expect(new Set(calls.map((u) => /start=([0-9]+)/.exec(u)![1])).size).toBe(1);
   });
 });
 
@@ -447,6 +590,10 @@ describe('GET /api/library', () => {
     expect(m.stubFetch.mock.calls[0]![1].headers).toEqual({});
     await w.handleFetch(new Request('https://x.test/api/library?before=123', { headers: { Authorization: 'x', [LIBRARY_BEFORE_HEADER]: '5' } }), m.env);
     expect(m.stubFetch.mock.calls[1]![1].headers).toEqual({ [LIBRARY_BEFORE_HEADER]: '123' });
+    await w.handleFetch(new Request('https://x.test/api/library?start=77', { headers: { [LIBRARY_START_HEADER]: '5' } }), m.env);
+    expect(m.stubFetch.mock.calls[2]![1].headers).toEqual({ [LIBRARY_START_HEADER]: '77' });
+    await w.handleFetch(new Request('https://x.test/api/library?start=77&before=4503599627370573'), m.env);
+    expect(m.stubFetch.mock.calls[3]![1].headers).toEqual({ [LIBRARY_START_HEADER]: '77', [LIBRARY_BEFORE_HEADER]: '4503599627370573' });
     expect(upstream).not.toHaveBeenCalled();
     expect(m.kvGet).not.toHaveBeenCalled();
   });
@@ -454,7 +601,7 @@ describe('GET /api/library', () => {
   it('不正なbefore・余分なクエリは400、GET以外は405（DOへ送らない）', async () => {
     const w = await load();
     const m = env(async () => new Response('{}', { status: 200 }));
-    for (const q of ['?before=', '?before=0', '?before=abc', '?page=1', '?before=1&before=2']) {
+    for (const q of ['?before=', '?before=0', '?before=abc', '?page=1', '?before=1&before=2', '?start=0', '?before=1&start=2', '?start=1&before=4503599627370498']) {
       expect((await w.handleFetch(new Request(`https://x.test/api/library${q}`), m.env)).status, q).toBe(400);
     }
     expect((await w.handleFetch(new Request('https://x.test/api/library', { method: 'POST' }), m.env)).status).toBe(405);

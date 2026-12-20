@@ -1,4 +1,6 @@
-// 長期作品DB（GET /api/library[?before=数字]）を100件ずつ読む。全件一括では読まない。
+// 長期作品DB（GET /api/library?start=乱数[&before=数字]）を100件ずつ読む。全件一括では読まない。
+// 起動ごとにブラウザーで開始点を作り、DB全体をランダムな位置から1周する（新着順の先頭100件に偏らない）。
+// 送るのは開始点と続き位置だけ（利用者識別・判断キーは送らない。判断済みの除外はローカル）。
 // 同一オリジン固定URL・redirect禁止・本文込みtimeout・1MiB上限。各作品はカタログ検証器で検査する。
 // 初回ページのcontext（短期版のitems:[]）が無い/不正/期限切れ、または初回が空なら呼出側は従来の/api/catalogへ戻る。
 import {
@@ -28,6 +30,28 @@ export const LIBRARY_LOAD_THRESHOLD = 20;
 export const LIBRARY_MAX_AUTO_PAGES = 5;
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 const MAX_CURSOR = Number.MAX_SAFE_INTEGER;
+/** サーバーのrkey値域 [1, 2^52)。巡回の開始点はこの範囲の乱数（利用者識別・判断は含まない）。 */
+export const LIBRARY_RKEY_SPAN = 2 ** 52;
+
+/** 巡回の開始点（ブラウザー生成の乱数。起動ごとに変わる）。 */
+export function randomLibraryStart(): number {
+  const a = new Uint32Array(2);
+  for (;;) {
+    crypto.getRandomValues(a);
+    const v = (a[0]! % 2 ** 20) * 2 ** 32 + a[1]!;
+    if (v >= 1) return v;
+  }
+}
+
+function isStart(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v < LIBRARY_RKEY_SPAN;
+}
+
+/** /api/libraryのURL（startありはランダム巡回、無しは連番順の試験・検証用）。 */
+export function libraryUrl(start: number | null, before: number | null): string {
+  if (start === null) return before === null ? LIBRARY_URL : `${LIBRARY_URL}?before=${before}`;
+  return before === null ? `${LIBRARY_URL}?start=${start}` : `${LIBRARY_URL}?start=${start}&before=${before}`;
+}
 
 export interface LibraryEntry {
   readonly work: Work;
@@ -74,7 +98,7 @@ function isCursor(v: unknown): v is number {
  * 応答本文を検証する。全体の形が不正ならnull。個々の不正作品・期限外・重複は落とす。
  * nextBeforeは要求したbeforeより小さい（降順）こと。
  */
-export function parseLibraryPage(raw: unknown, before: number | null, nowMs: number): LibraryPage | null {
+export function parseLibraryPage(raw: unknown, before: number | null, nowMs: number, start: number | null = null): LibraryPage | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
   const total = o['total'];
@@ -84,6 +108,8 @@ export function parseLibraryPage(raw: unknown, before: number | null, nowMs: num
   const nb = o['nextBefore'];
   if (nb !== null && !isCursor(nb)) return null;
   if (nb !== null && before !== null && !(nb < before)) return null;
+  // ランダム巡回の論理座標は SPAN+start 未満。
+  if (nb !== null && start !== null && !(nb < LIBRARY_RKEY_SPAN + start)) return null;
   let context: Catalog | null = null;
   if (before === null && o['context'] !== undefined && o['context'] !== null) {
     const r = validateCatalog(o['context']);
@@ -109,8 +135,15 @@ export function parseLibraryPage(raw: unknown, before: number | null, nowMs: num
   return { context, total, items: out, nextBefore: nb };
 }
 
-async function runGet(fetch: FetchPort, before: number | null, signal: AbortSignal, maxBytes: number, nowMs: number): Promise<LibraryFetchResult> {
-  const url = before === null ? LIBRARY_URL : `${LIBRARY_URL}?before=${before}`;
+async function runGet(
+  fetch: FetchPort,
+  start: number | null,
+  before: number | null,
+  signal: AbortSignal,
+  maxBytes: number,
+  nowMs: number,
+): Promise<LibraryFetchResult> {
+  const url = libraryUrl(start, before);
   let res: Response;
   try {
     res = await fetch(url, {
@@ -147,7 +180,7 @@ async function runGet(fetch: FetchPort, before: number | null, signal: AbortSign
   } catch {
     throw new Failure('invalid-json');
   }
-  const page = parseLibraryPage(parsed, before, nowMs);
+  const page = parseLibraryPage(parsed, before, nowMs, start);
   if (page === null) throw new Failure('invalid-catalog');
   return { kind: 'ok', page };
 }
@@ -155,6 +188,8 @@ async function runGet(fetch: FetchPort, before: number | null, signal: AbortSign
 export interface FetchLibraryOptions {
   readonly fetch: FetchPort;
   readonly before: number | null;
+  /** ランダム巡回の開始点（省略/nullは連番順）。 */
+  readonly start?: number | null;
   readonly now: number;
   readonly timeoutMs?: number;
   readonly maxBytes?: number;
@@ -172,7 +207,7 @@ export async function fetchLibraryPage(opts: FetchLibraryOptions): Promise<Libra
   });
   try {
     return await Promise.race([
-      runGet(opts.fetch, opts.before, controller.signal, Math.min(opts.maxBytes ?? LIBRARY_MAX_BYTES, LIBRARY_MAX_BYTES), opts.now),
+      runGet(opts.fetch, opts.start ?? null, opts.before, controller.signal, Math.min(opts.maxBytes ?? LIBRARY_MAX_BYTES, LIBRARY_MAX_BYTES), opts.now),
       timeout,
     ]);
   } catch (e) {
@@ -190,6 +225,8 @@ export interface LibraryFeedDeps {
   readonly fetch: FetchPort;
   readonly now: () => number;
   readonly random?: RandomSource;
+  /** 巡回の開始点を作る（既定は暗号乱数。試験用に差し替え可）。 */
+  readonly startKey?: () => number;
   readonly timeoutMs?: number;
 }
 
@@ -218,6 +255,8 @@ export class LibraryFeed {
 
   private constructor(
     private readonly deps: LibraryFeedDeps,
+    /** この起動での巡回開始点（全ページで同じ値。DB全体を1周したら終わり）。 */
+    readonly start: number,
     first: LibraryPage & { readonly context: Catalog },
     decided: ReadonlySet<WorkKey>,
   ) {
@@ -228,17 +267,19 @@ export class LibraryFeed {
     this.add(first.items, decided);
   }
 
-  /** 初回ページを読む。contextが無い/不正/期限切れ・作品0件ならfallback。 */
+  /** 初回ページをランダムな開始点から読む。contextが無い/不正/期限切れ・作品0件ならfallback。 */
   static async start(deps: LibraryFeedDeps, decided: ReadonlySet<WorkKey>): Promise<LibraryStartResult> {
     const nowMs = deps.now();
-    const r = await fetchLibraryPage({ fetch: deps.fetch, before: null, now: nowMs, ...(deps.timeoutMs !== undefined ? { timeoutMs: deps.timeoutMs } : {}) });
+    let start = (deps.startKey ?? randomLibraryStart)();
+    if (!isStart(start)) start = randomLibraryStart();
+    const r = await fetchLibraryPage({ fetch: deps.fetch, start, before: null, now: nowMs, ...(deps.timeoutMs !== undefined ? { timeoutMs: deps.timeoutMs } : {}) });
     if (r.kind !== 'ok') return { kind: 'fallback', reason: 'fetch' };
     const ctx = r.page.context;
     if (ctx === null) return { kind: 'fallback', reason: 'no-context' };
     const st = getFreshness(ctx, nowMs).status;
     if (st !== 'fresh' && st !== 'waiting' && st !== 'stale') return { kind: 'fallback', reason: 'expired' };
     if (r.page.items.length === 0) return { kind: 'fallback', reason: 'empty' };
-    return { kind: 'ok', feed: new LibraryFeed(deps, { ...r.page, context: ctx }, decided) };
+    return { kind: 'ok', feed: new LibraryFeed(deps, start, { ...r.page, context: ctx }, decided) };
   }
 
   get loading(): boolean {
@@ -301,6 +342,7 @@ export class LibraryFeed {
     const p = (async (): Promise<LibraryLoadStatus> => {
       const r = await fetchLibraryPage({
         fetch: this.deps.fetch,
+        start: this.start,
         before,
         now: this.deps.now(),
         ...(this.deps.timeoutMs !== undefined ? { timeoutMs: this.deps.timeoutMs } : {}),

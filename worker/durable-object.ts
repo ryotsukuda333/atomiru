@@ -14,7 +14,7 @@ import {
   purgeExpiredRefill,
 } from './cloud-refill';
 import { Coordinator, type AlarmPlan, type CoordinatorStore, type StoreTx, type UpstreamGate } from './coordinator';
-import { LIBRARY_BEFORE_HEADER, LIBRARY_PATH, SqliteLibrary, parseLibraryBeforeHeader, type SqlValue } from './library';
+import { LIBRARY_BEFORE_HEADER, LIBRARY_PATH, LIBRARY_START_HEADER, SqliteLibrary, parseLibraryHeaders, type SqlValue } from './library';
 import { readCatalog } from './read-catalog';
 import { isRefillFilter, parseRefillGenre } from './refill';
 import { createTmdbAdapter } from './tmdb-adapter';
@@ -36,7 +36,7 @@ export interface Env {
 export const REGISTER_PATH = '/internal/register';
 /** 公開GETで有効版が無いときの遅延初回構築。検証ジョブは作らない。 */
 export const LAZY_REGISTER_PATH = '/internal/register-lazy';
-export { CRON_ENRICH_PATH, CRON_REFILL_PATH, LIBRARY_BEFORE_HEADER, LIBRARY_PATH, REFILL_PATH, SCHEDULED_TIME_HEADER };
+export { CRON_ENRICH_PATH, CRON_REFILL_PATH, LIBRARY_BEFORE_HEADER, LIBRARY_PATH, LIBRARY_START_HEADER, REFILL_PATH, SCHEDULED_TIME_HEADER };
 
 export function readGate(env: Pick<Env, 'TMDB_API_TOKEN' | 'ENABLE_UPSTREAM' | 'VERIFY_DATE'>): UpstreamGate {
   const token = env.TMDB_API_TOKEN;
@@ -225,11 +225,11 @@ export class CatalogCoordinatorObject implements DurableObject {
 
   /** 長期DBの読取り専用ページ（上流0・書込みなし）。障害は503（現行サイトには影響しない）。 */
   private handleLibrary(request: Request): Response {
-    const before = parseLibraryBeforeHeader(request.headers.get(LIBRARY_BEFORE_HEADER));
+    const q = parseLibraryHeaders(request.headers.get(LIBRARY_START_HEADER), request.headers.get(LIBRARY_BEFORE_HEADER));
     const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
-    if (before === undefined) return new Response(JSON.stringify({ error: 'invalid_request' }), { status: 400, headers });
+    if (q === undefined) return new Response(JSON.stringify({ error: 'invalid_request' }), { status: 400, headers });
     try {
-      const page = this.library.readPage(before, Date.now());
+      const page = this.library.readPage(q.before, Date.now(), q.start);
       return new Response(JSON.stringify(page), { status: 200, headers });
     } catch {
       return new Response(JSON.stringify({ error: 'library_unavailable' }), { status: 503, headers: { ...headers, 'Retry-After': '60' } });

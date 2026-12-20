@@ -531,18 +531,18 @@ export class App {
     el.replaceChildren();
     if (!lib) return;
     if (lib.loading) {
-      el.append(h('p', {}, '過去の候補を読み込んでいます…'));
+      el.append(h('p', {}, '続きの候補を読み込んでいます…'));
       return;
     }
     if (this.loading || this.dbProblem || !this.canExplore()) return;
     const remaining = this.visibleQueue().length;
     if (!lib.needsManualContinue(remaining)) return;
     el.append(
-      h('p', {}, lib.failed ? '過去の候補を読み込めませんでした' : 'この条件の候補が少ないため、自動の読み込みを止めました'),
+      h('p', {}, lib.failed ? '続きの候補を読み込めませんでした' : 'この条件の候補が少ないため、自動の読み込みを止めました'),
       h(
         'button',
         { type: 'button', class: 'btn', 'data-fid': 'library-more', onclick: () => void this.loadLibraryPage(true) },
-        lib.failed ? 'もう一度読み込む' : 'さらに過去の候補を読み込む',
+        lib.failed ? 'もう一度読み込む' : 'さらに候補を読み込む',
       ),
     );
   }
@@ -880,9 +880,9 @@ export class App {
         {
           class: 'lead discover-count',
           'data-fid': 'discover-count',
-          title: `計は候補データベース全体の作品数です（各配信サービスの全作品数ではありません）。残りは読み込み済みの候補のうち、選択中の種類${scope}で未判断の作品数で、表示中の1枚を含みます。少なくなると続きを読み込みます。`,
+          title: `計は候補データベース全体の作品数です（各配信サービスの全作品数ではありません）。残りは読み込み済みの候補のうち、選択中の種類${scope}で未判断の作品数で、表示中の1枚を含みます。候補は全体からランダムな順に読み込み、少なくなると続きを読み込みます。`,
         },
-        `計${fmt(Math.max(this.library.total, total))}作品 · 読込済みの残り${fmt(remaining)}件`,
+        `全体 計${fmt(Math.max(this.library.total, total))}作品 · 読込済みの残り${fmt(remaining)}件`,
         h(
           'span',
           { class: 'visually-hidden' },
@@ -1827,7 +1827,7 @@ export class App {
       return h(
         'div',
         { class: 'state-panel ticket-frame', 'data-fid': 'library-pending' },
-        h('h3', {}, lib.needsManualContinue(0) ? '読み込み済みの候補は見終わりました' : '過去の候補を読み込んでいます'),
+        h('h3', {}, lib.needsManualContinue(0) ? '読み込み済みの候補は見終わりました' : '続きの候補を読み込んでいます'),
         lib.needsManualContinue(0) ? h('p', {}, '続きは上の「読み込む」ボタンで探せます。') : null,
       );
     }

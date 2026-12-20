@@ -157,21 +157,24 @@ describe('fetchLibraryPage', () => {
 });
 
 describe('LibraryFeed', () => {
+  const S = 42;
+  const P = `/api/library?start=${S}`;
+  const startKey = (): number => S;
   const seq = (): (() => number) => {
     let i = 0;
     return () => ((i++ * 0.37) % 1);
   };
 
   it('context無し・初回空・期限切れcontext・失敗はfallback', async () => {
-    const mk = (body: unknown) => server({ '/api/library': () => json(body) }).fetch;
-    const deps = (body: unknown) => ({ fetch: mk(body), now: () => NOW });
+    const mk = (body: unknown) => server({ [P]: () => json(body) }).fetch;
+    const deps = (body: unknown) => ({ fetch: mk(body), now: () => NOW, startKey });
     expect(await LibraryFeed.start(deps({ total: 1, items: [entry(1)], nextBefore: null }), new Set())).toEqual({ kind: 'fallback', reason: 'no-context' });
     expect(await LibraryFeed.start(deps({ context: null, total: 1, items: [entry(1)], nextBefore: null }), new Set())).toEqual({ kind: 'fallback', reason: 'no-context' });
     expect(await LibraryFeed.start(deps({ context: context(), total: 0, items: [], nextBefore: null }), new Set())).toEqual({ kind: 'fallback', reason: 'empty' });
     // 取得から72時間を過ぎたcontext（端末時刻が進んだ場合）は使わない。作品は保持期間内。
     expect(
       await LibraryFeed.start(
-        { fetch: mk({ context: context(), total: 1, items: [entry(1)], nextBefore: null }), now: () => NOW + 80 * HOUR_MS },
+        { fetch: mk({ context: context(), total: 1, items: [entry(1)], nextBefore: null }), now: () => NOW + 80 * HOUR_MS, startKey },
         new Set(),
       ),
     ).toEqual({ kind: 'fallback', reason: 'expired' });
@@ -180,11 +183,11 @@ describe('LibraryFeed', () => {
 
   it('ページごとにシャッフルして未判断だけを末尾に足し、既存の順番を変えない。同じカーソルは再要求しない', async () => {
     const s = server({
-      '/api/library': () => json({ context: context(), total: 300, items: [1, 2, 3, 4, 5].map((i) => entry(i)), nextBefore: 50 }),
-      '/api/library?before=50': () => json({ total: 300, items: [3, 6, 7, 8].map((i) => entry(i)).concat([entry(6, undefined, 'tv')]), nextBefore: 10 }),
-      '/api/library?before=10': () => json({ total: 300, items: [entry(9)], nextBefore: null }),
+      [P]: () => json({ context: context(), total: 300, items: [1, 2, 3, 4, 5].map((i) => entry(i)), nextBefore: 50 }),
+      [`${P}&before=50`]: () => json({ total: 300, items: [3, 6, 7, 8].map((i) => entry(i)).concat([entry(6, undefined, 'tv')]), nextBefore: 10 }),
+      [`${P}&before=10`]: () => json({ total: 300, items: [entry(9)], nextBefore: null }),
     });
-    const r = await LibraryFeed.start({ fetch: s.fetch, now: () => NOW, random: seq() }, new Set<WorkKey>(['movie:2']));
+    const r = await LibraryFeed.start({ fetch: s.fetch, now: () => NOW, random: seq(), startKey }, new Set<WorkKey>(['movie:2']));
     if (r.kind !== 'ok') throw new Error('fallback');
     const feed = r.feed;
     const first = [...feed.keys];
@@ -198,7 +201,7 @@ describe('LibraryFeed', () => {
     expect(await feed.loadMore(new Set())).toBe('added');
     expect(feed.nextBefore).toBeNull();
     expect(await feed.loadMore(new Set())).toBe('end');
-    expect(s.calls).toEqual(['/api/library', '/api/library?before=50', '/api/library?before=10']);
+    expect(s.calls).toEqual([P, `${P}&before=50`, `${P}&before=10`]);
     expect(feed.entry('movie:9')?.sourceFetchedAt).toBe(iso(NOW - HOUR_MS));
   });
 
@@ -208,12 +211,12 @@ describe('LibraryFeed', () => {
     const calls: string[] = [];
     const fetch: FetchPort = async (url) => {
       calls.push(url);
-      if (url === '/api/library') return json({ context: context(), total: 9999, items: [entry(1)], nextBefore: n });
+      if (url === P) return json({ context: context(), total: 9999, items: [entry(1)], nextBefore: n });
       if (fail) return new Response('x', { status: 503 });
       n -= 1;
       return json({ total: 9999, items: [], nextBefore: n });
     };
-    const r = await LibraryFeed.start({ fetch, now: () => NOW }, new Set());
+    const r = await LibraryFeed.start({ fetch, now: () => NOW, startKey }, new Set());
     if (r.kind !== 'ok') throw new Error('fallback');
     const feed = r.feed;
     const a = feed.loadMore(new Set());
@@ -235,7 +238,26 @@ describe('LibraryFeed', () => {
     expect(feed.needsManualContinue(0)).toBe(true);
     fail = false;
     expect(await feed.loadMore(new Set(), true)).toBe('none');
-    expect(calls.filter((u) => u === '/api/library')).toHaveLength(1);
+    expect(calls.filter((u) => u === P)).toHaveLength(1);
+    expect(calls.every((u) => u.startsWith(P))).toBe(true);
+  });
+
+  it('既定の開始点は起動ごとの乱数（[1, 2^52)）で、URLにはstartとbefore以外を付けない', async () => {
+    const calls: string[] = [];
+    const fetch: FetchPort = async (url) => {
+      calls.push(url);
+      return json({ context: context(), total: 1, items: [entry(1)], nextBefore: null });
+    };
+    await LibraryFeed.start({ fetch, now: () => NOW }, new Set());
+    await LibraryFeed.start({ fetch, now: () => NOW }, new Set());
+    const starts = calls.map((u) => /^\/api\/library\?start=([1-9][0-9]*)$/.exec(u)?.[1]).map(Number);
+    expect(starts.every((v) => Number.isSafeInteger(v) && v >= 1 && v < 2 ** 52)).toBe(true);
+    expect(starts[0]).not.toBe(starts[1]);
+  });
+
+  it('ランダム巡回のnextBeforeは2^52+start未満だけ受け付ける', () => {
+    expect(parseLibraryPage({ total: 1, items: [], nextBefore: 2 ** 52 + S }, null, NOW, S)).toBeNull();
+    expect(parseLibraryPage({ total: 1, items: [], nextBefore: 2 ** 52 + S - 1 }, null, NOW, S)?.nextBefore).toBe(2 ** 52 + S - 1);
   });
 });
 

@@ -16,6 +16,14 @@ import { parseRefillVersion } from './refill';
 
 export const LIBRARY_PATH = '/internal/library';
 export const LIBRARY_BEFORE_HEADER = 'X-Library-Before';
+/** ランダム巡回の開始点（rkey空間内・利用者識別を含まない乱数）。 */
+export const LIBRARY_START_HEADER = 'X-Library-Start';
+/**
+ * rkeyの値域 [1, SPAN)。挿入時に1度だけ振る不変の一意乱数。巡回の論理座標は
+ * 開始点Sより下（rkey<S）を rkey+SPAN、S以上を rkey に写し、降順に読む（最後に1回だけ折り返す）。
+ * 論理座標の最大は SPAN+S-1 < 2^53 で安全な整数に収まる。
+ */
+export const LIBRARY_RKEY_SPAN = 2 ** 52;
 export const LIBRARY_TABLE = 'library_works';
 export const LIBRARY_META_TABLE = 'library_meta';
 /** 予告/単社の未確認キュー（seqが主キーのみ。追加インデックスなし。空なら照会は即終了）。 */
@@ -26,7 +34,7 @@ export const LIBRARY_SOLE_TTL_MS = 72 * 60 * 60 * 1000;
 export const LIBRARY_QUEUE_SCAN = 50;
 /** 照会失敗（429以外）をこの回数で確認済み扱い。 */
 export const LIBRARY_ENRICH_MAX_FAILURES = 2;
-const SCHEMA_VERSION = '2';
+const SCHEMA_VERSION = '3';
 /** 元取得からの保持期間。 */
 export const LIBRARY_RETENTION_MS = 150 * 24 * 60 * 60 * 1000;
 export const LIBRARY_PAGE_LIMIT = 100;
@@ -153,7 +161,18 @@ export class SqliteLibrary implements LibraryPort {
     private readonly sql: LibrarySql,
     /** transactionSync相当（同期closureを原子的に確定）。 */
     private readonly transact: <T>(fn: () => T) => T = (fn) => fn(),
+    /** rkey用の乱数（[1, SPAN)の整数。範囲外・使用済みは引き直す）。 */
+    private readonly randomKey: () => number = defaultRandomKey,
   ) {}
+
+  /** 未使用のrkey（一意索引で1件照会）。 */
+  private freshRkey(): number {
+    for (;;) {
+      const k = this.randomKey();
+      if (!isRkey(k)) continue;
+      if (this.sql.exec(`SELECT 1 AS x FROM ${LIBRARY_TABLE} WHERE rkey = ?`, k).toArray().length === 0) return k;
+    }
+  }
 
   /** 既存テーブル・KVには触れない。別テーブルだけをCREATE IF NOT EXISTS。 */
   private init(): void {
@@ -165,22 +184,34 @@ export class SqliteLibrary implements LibraryPort {
         'wkey TEXT NOT NULL UNIQUE, ' +
         'fetched_ms INTEGER NOT NULL, ' +
         'fetched_at TEXT NOT NULL, ' +
-        'work TEXT NOT NULL, trailer TEXT, sole TEXT, sole_ms INTEGER, checked_ms INTEGER)',
+        'work TEXT NOT NULL, trailer TEXT, sole TEXT, sole_ms INTEGER, checked_ms INTEGER, rkey INTEGER)',
     );
     s.exec(`CREATE INDEX IF NOT EXISTS ${LIBRARY_TABLE}_fetched ON ${LIBRARY_TABLE} (fetched_ms)`);
     s.exec(`CREATE TABLE IF NOT EXISTS ${LIBRARY_META_TABLE} (k TEXT PRIMARY KEY, v TEXT NOT NULL)`);
     s.exec(`CREATE TABLE IF NOT EXISTS ${LIBRARY_QUEUE_TABLE} (seq INTEGER PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0)`);
-    if (this.getMeta('schema') !== SCHEMA_VERSION) {
-      // 第2段階以前の表へ列を追加（既にあればエラーを無視）。既存行は1度だけ未確認キューへ。
-      for (const col of ['trailer TEXT', 'sole TEXT', 'sole_ms INTEGER', 'checked_ms INTEGER']) {
+    const schema = this.getMeta('schema');
+    if (schema !== SCHEMA_VERSION) {
+      // 旧段階の表へ列を追加（既にあればエラーを無視）。
+      for (const col of ['trailer TEXT', 'sole TEXT', 'sole_ms INTEGER', 'checked_ms INTEGER', 'rkey INTEGER']) {
         try {
           s.exec(`ALTER TABLE ${LIBRARY_TABLE} ADD COLUMN ${col}`);
         } catch {
           // 既存列
         }
       }
+    }
+    s.exec(`CREATE UNIQUE INDEX IF NOT EXISTS ${LIBRARY_TABLE}_rkey ON ${LIBRARY_TABLE} (rkey)`);
+    if (schema !== SCHEMA_VERSION) {
       this.transact(() => {
-        s.exec(`INSERT OR IGNORE INTO ${LIBRARY_QUEUE_TABLE} (seq, fails) SELECT seq, 0 FROM ${LIBRARY_TABLE} WHERE checked_ms IS NULL`);
+        // 第2段階より前の既存行は1度だけ未確認キューへ（'2'からの移行では済んでいる）。
+        if (schema !== '2') {
+          s.exec(`INSERT OR IGNORE INTO ${LIBRARY_QUEUE_TABLE} (seq, fails) SELECT seq, 0 FROM ${LIBRARY_TABLE} WHERE checked_ms IS NULL`);
+        }
+        // rkeyの無い既存行へ1度だけ振る（以後不変）。
+        for (const r of s.exec(`SELECT seq FROM ${LIBRARY_TABLE} WHERE rkey IS NULL`).toArray()) {
+          const seq = int(r['seq']);
+          if (seq !== null) s.exec(`UPDATE ${LIBRARY_TABLE} SET rkey = ? WHERE seq = ?`, this.freshRkey(), seq);
+        }
         this.setMeta('schema', SCHEMA_VERSION);
       });
     }
@@ -318,7 +349,7 @@ export class SqliteLibrary implements LibraryPort {
       if (cur === undefined) {
         // 同時投入の重複にも備え、一意制約で無視する（seqは消費しない）。新規は未確認キューへ。
         this.sql.exec(
-          `INSERT INTO ${LIBRARY_TABLE} (wkey, fetched_ms, fetched_at, work, trailer, sole, sole_ms) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(wkey) DO NOTHING`,
+          `INSERT INTO ${LIBRARY_TABLE} (wkey, fetched_ms, fetched_at, work, trailer, sole, sole_ms, rkey) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(wkey) DO NOTHING`,
           key,
           e.ms,
           e.at,
@@ -326,6 +357,7 @@ export class SqliteLibrary implements LibraryPort {
           e.trailer,
           e.sole,
           e.sole === null ? null : e.ms,
+          this.freshRkey(),
         );
         this.sql.exec(`INSERT OR IGNORE INTO ${LIBRARY_QUEUE_TABLE} (seq, fails) SELECT seq, 0 FROM ${LIBRARY_TABLE} WHERE wkey = ?`, key);
         inserted++;
@@ -496,8 +528,12 @@ export class SqliteLibrary implements LibraryPort {
     }
   }
 
-  /** 読取り専用（書込みなし。初回のテーブル作成だけはCREATE IF NOT EXISTS）。新しいseqから降順。 */
-  readPage(before: number | null, now: number): LibraryPage {
+  /**
+   * 読取り専用（書込みなし。初回のテーブル作成だけはCREATE IF NOT EXISTS）。
+   * startなし: 新しいseqから降順（試験・検証用）。startあり: rkeyの論理座標で降順に巡回
+   * （rkey<startを先に、続けてrkey>=startを。全件に当たるまで重複なし）。beforeは前ページのnextBefore。
+   */
+  readPage(before: number | null, now: number, start: number | null = null): LibraryPage {
     this.init();
     const cutoff = now - LIBRARY_RETENTION_MS;
     return this.transact(() => {
@@ -511,22 +547,56 @@ export class SqliteLibrary implements LibraryPort {
         : Number(this.sql.exec(`SELECT COUNT(*) AS n FROM ${LIBRARY_TABLE}`).toArray()[0]?.['n'] ?? 0);
       const total = Math.max(0, base - expired);
       const head = before === null ? { context: this.readContext(now) } : {};
-      const rows = this.sql
-        .exec(
-          `SELECT seq, fetched_ms, fetched_at, work, trailer, sole, sole_ms FROM ${LIBRARY_TABLE} WHERE seq < ? AND fetched_ms > ? ORDER BY seq DESC LIMIT ?`,
+      const cols = 'seq, fetched_ms, fetched_at, work, trailer, sole, sole_ms, rkey';
+      const want = LIBRARY_PAGE_LIMIT + 1;
+      // 各行を続き位置（論理座標）とともに読む。
+      const rows: { cur: number; r: Record<string, unknown> }[] = [];
+      const take = (query: string, toCur: (r: Record<string, unknown>) => number | null, ...b: SqlValue[]): void => {
+        for (const r of this.sql.exec(query, ...b, want - rows.length).toArray()) {
+          const cur = toCur(r);
+          if (cur !== null) rows.push({ cur, r });
+        }
+      };
+      if (start === null) {
+        take(
+          `SELECT ${cols} FROM ${LIBRARY_TABLE} WHERE seq < ? AND fetched_ms > ? ORDER BY seq DESC LIMIT ?`,
+          (r) => int(r['seq']),
           before ?? Number.MAX_SAFE_INTEGER,
           cutoff,
-          LIBRARY_PAGE_LIMIT + 1,
-        )
-        .toArray();
+        );
+      } else {
+        const span = LIBRARY_RKEY_SPAN;
+        const b = before ?? span + start;
+        const rk = (add: number) => (r: Record<string, unknown>) => {
+          const k = int(r['rkey']);
+          return k === null ? null : k + add;
+        };
+        // 第1区間: rkey < start（論理座標 rkey+span）。
+        if (b > span) {
+          take(
+            `SELECT ${cols} FROM ${LIBRARY_TABLE} WHERE rkey < ? AND fetched_ms > ? ORDER BY rkey DESC LIMIT ?`,
+            rk(span),
+            Math.min(b - span, start),
+            cutoff,
+          );
+        }
+        // 第2区間（1回だけ折り返す）: start <= rkey < min(b, span)。
+        if (rows.length < want) {
+          take(
+            `SELECT ${cols} FROM ${LIBRARY_TABLE} WHERE rkey >= ? AND rkey < ? AND fetched_ms > ? ORDER BY rkey DESC LIMIT ?`,
+            rk(0),
+            start,
+            Math.min(b, span),
+            cutoff,
+          );
+        }
+      }
       const items: LibraryEntry[] = [];
       // 末尾の `"nextBefore":<最大桁>` 分も見込む。
       let bytes = utf8ByteLength(JSON.stringify({ ...head, total, items: [], nextBefore: Number.MAX_SAFE_INTEGER }));
       let lastSeq: number | null = null;
       let more = rows.length > LIBRARY_PAGE_LIMIT;
-      for (const r of rows.slice(0, LIBRARY_PAGE_LIMIT)) {
-        const seq = r['seq'];
-        if (typeof seq !== 'number') continue;
+      for (const { cur, r } of rows.slice(0, LIBRARY_PAGE_LIMIT)) {
         let entry: LibraryEntry | null = null;
         try {
           const raw = typeof r['work'] === 'string' ? (JSON.parse(r['work']) as Record<string, unknown>) : null;
@@ -558,7 +628,7 @@ export class SqliteLibrary implements LibraryPort {
           bytes += add;
           items.push(entry);
         }
-        lastSeq = seq; // 壊れた行も飛ばして続きへ進む
+        lastSeq = cur; // 壊れた行も飛ばして続きへ進む
       }
       return { ...head, total, items, nextBefore: more && lastSeq !== null ? lastSeq : null };
     });
@@ -572,6 +642,48 @@ export function parseLibraryQuery(search: string): number | null | undefined {
   if (m === null) return undefined;
   const n = Number(m[1]);
   return Number.isSafeInteger(n) ? n : undefined;
+}
+
+function isRkey(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v < LIBRARY_RKEY_SPAN;
+}
+
+/** [1, 2^52) の一様乱数（crypto。0は呼出側で引き直す）。 */
+function defaultRandomKey(): number {
+  const a = new Uint32Array(2);
+  crypto.getRandomValues(a);
+  return (a[0]! % 2 ** 20) * 2 ** 32 + a[1]!;
+}
+
+export interface LibraryRequest {
+  /** ランダム巡回の開始点（nullは連番順）。 */
+  readonly start: number | null;
+  readonly before: number | null;
+}
+
+/** start/beforeの範囲検査（startあり: 1<=start<SPAN、1<=before<=SPAN+start）。 */
+function checkRequest(start: number | null, before: number | null): LibraryRequest | undefined {
+  if (start !== null && !isRkey(start)) return undefined;
+  if (before !== null && !(Number.isSafeInteger(before) && before >= 1)) return undefined;
+  if (start !== null && before !== null && before > LIBRARY_RKEY_SPAN + start) return undefined;
+  return { start, before };
+}
+
+/** /api/libraryのクエリの厳密検証。'' / ?before=N（連番順・試験用）/ ?start=S / ?start=S&before=N。不正はundefined。 */
+export function parseLibraryRequest(search: string): LibraryRequest | undefined {
+  if (search === '') return { start: null, before: null };
+  const m = /^\?(?:before=([1-9][0-9]{0,15})|start=([1-9][0-9]{0,15})(?:&before=([1-9][0-9]{0,15}))?)$/.exec(search);
+  if (m === null) return undefined;
+  if (m[1] !== undefined) return checkRequest(null, Number(m[1]));
+  return checkRequest(Number(m[2]), m[3] === undefined ? null : Number(m[3]));
+}
+
+/** 内部ヘッダー（start/before）の検証。 */
+export function parseLibraryHeaders(start: string | null, before: string | null): LibraryRequest | undefined {
+  const s = parseLibraryBeforeHeader(start);
+  const b = parseLibraryBeforeHeader(before);
+  if (s === undefined || b === undefined) return undefined;
+  return checkRequest(s, b);
 }
 
 /** 内部ヘッダー値（数字のみ）。 */
