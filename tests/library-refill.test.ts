@@ -64,8 +64,12 @@ function setupDb() {
     }
   };
   const lib = new SqliteLibrary(sql, transact);
-  const row = (key: string) => db.prepare('SELECT fetched_at, work FROM library_works WHERE wkey = ?').get(key) as { fetched_at: string; work: string } | undefined;
-  return { lib, row };
+  const row = (key: string) =>
+    db.prepare('SELECT seq, fetched_at, work, trailer, sole, sole_ms, checked_ms FROM library_works WHERE wkey = ?').get(key) as
+      | { seq: number; fetched_at: string; work: string; trailer: string | null; sole: string | null; sole_ms: number | null; checked_ms: number | null }
+      | undefined;
+  const queue = () => (db.prepare('SELECT seq FROM library_enrich_queue ORDER BY seq DESC').all() as { seq: number }[]).map((r) => r.seq);
+  return { lib, row, queue, db };
 }
 
 /** 枠ごとに重ならないID（既存カタログのmovie:1..1000とも重ならない）。 */
@@ -245,8 +249,7 @@ describe('満杯後の毎時Cron（長期DBだけに保存）', () => {
     await s.r.scheduled();
     const r7 = s.db!.row('movie:7')!;
     expect(r7.fetched_at).toBe(new Date(s.sentAt[0]!).toISOString());
-    expect(JSON.parse(r7.work).youtubeTrailerId).toBe(TRAILER);
-    // 実取得の無い作品は元カタログの取得時刻のまま（推測で延長しない）
+    expect(r7.trailer).toBe(TRAILER);    // 実取得の無い作品は元カタログの取得時刻のまま（推測で延長しない）
     expect(s.db!.row('movie:8')!.fetched_at).toBe(new Date(T0).toISOString());
     s.setClock(T0 + 10 * DAY_MS);
     s.db!.lib.syncCatalog(catalog(items), T0 + 10 * DAY_MS);

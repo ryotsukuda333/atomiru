@@ -43,7 +43,7 @@ import {
 import { candidateKeys, checkKvMetadata } from './read-catalog';
 import { soleJpServiceFromWatchProviders, type TmdbAdapter } from './tmdb-adapter';
 import { catalogKvKey, type CatalogKvMetadata, type KvReadPort } from './types';
-import type { LibraryPort } from './library';
+import type { LibraryEnrichTarget, LibraryPort } from './library';
 
 export const REFILL_PATH = '/internal/refill';
 /** Cron（scheduled）からDO binding経由でだけ呼ぶ内部ルート。公開ルートは無い。 */
@@ -702,7 +702,17 @@ export class CloudRefill {
         : { base: series, expiresAtMs: latest.expiresAtMs, done: [], failed: {} };
     const doneSet = new Set(progress.done);
     const targets = base.items.filter((w) => !doneSet.has(w.key)).slice(0, ENRICH_PER_RUN);
-    if (targets.length === 0) return skip('all_checked'); // 全件確認済み: 上流0
+    // 短期分を優先し、余った枠だけ長期DBの未確認キュー（短期版にある作品は除外）を照会する。
+    let dbTargets: LibraryEnrichTarget[] = [];
+    const lib = this.deps.library;
+    if (lib !== undefined && targets.length < ENRICH_PER_RUN) {
+      try {
+        dbTargets = lib.nextEnrich(ENRICH_PER_RUN - targets.length, now, new Set(base.items.map((w) => w.key)), doneSet);
+      } catch {
+        dbTargets = [];
+      }
+    }
+    if (targets.length === 0 && dbTargets.length === 0) return skip('all_checked'); // 全件確認済み: 上流0
 
     let adapter: TmdbAdapter | null = null;
     // クロージャ内で更新するためholderに置く（undefined=未予約）。
@@ -727,9 +737,14 @@ export class CloudRefill {
     });
 
     const found = new Map<string, SoleLookup>();
+    const newlyDone: string[] = [];
     let checked = 0;
     let stopped: string | null = null;
-    for (const w of targets) {
+    const runTargets: { work: Work; seq: number | null }[] = [
+      ...targets.map((w) => ({ work: w, seq: null })),
+      ...dbTargets.map((t) => ({ work: t.work, seq: t.seq })),
+    ];
+    for (const { work: w, seq } of runTargets) {
       io.reserveOut = undefined;
       let r: SoleLookup | null;
       try {
@@ -748,18 +763,29 @@ export class CloudRefill {
         stopped = 'rate_limited'; // 429: 共有notBeforeへ反映済み。この作品は未確認のまま即停止。
         break;
       }
+      if (seq !== null) {
+        // 長期DBだけの作品: 予告/単社の列へ即反映（失敗は2回で確認済み）。短期版・進捗は変えない。
+        try {
+          lib?.applyEnrich(seq, r, this.deps.now());
+        } catch {
+          // 長期DBの障害は付与処理に影響させない。
+        }
+        continue;
+      }
       if (r === null) {
         // 失敗（429以外）。上限回数で確認済み扱いにし、後続が永久に止まらないようにする。
         const n = (progress.failed[w.key] ?? 0) + 1;
         if (n >= ENRICH_MAX_FAILURES) {
           delete progress.failed[w.key];
           progress.done.push(w.key);
+          newlyDone.push(w.key);
         } else progress.failed[w.key] = n;
         continue;
       }
       found.set(w.key, r);
       delete progress.failed[w.key];
       progress.done.push(w.key);
+      newlyDone.push(w.key);
     }
 
     // 付与（既存の有効値は照会で得られなければ維持）。1MiBを越える付与は捨てる。
@@ -802,6 +828,14 @@ export class CloudRefill {
     if (saved && out !== null) {
       await this.publishKv(out.catalog, out.body, latest.expiresAtMs);
       this.syncLibrary(out.catalog);
+    }
+    // 短期側で確認した作品は長期DBの未確認キューから外す（同じ取得で二重に照会しない）。
+    if (saved && lib !== undefined && newlyDone.length > 0) {
+      try {
+        lib.markChecked(newlyDone, this.deps.now());
+      } catch {
+        // 長期DBの障害は付与処理に影響させない。
+      }
     }
     return { kind: 'enriched', checked, changed: saved ? changed : 0, stopped };
   }

@@ -17,6 +17,7 @@ import { CloudRefill } from '../worker/cloud-refill';
 import { KEYS, createMemoryStore, type RefillSeed } from '../worker/coordinator';
 import type { TmdbAdapter, TmdbRequest } from '../worker/tmdb-adapter';
 import type { Catalog, Work } from '../src/domain/types';
+import { validateCatalog } from '../src/domain/validate';
 
 const BASE = 'jp-2026-12-17-0123456789abcdef0123456789abcdef';
 const BASE2 = 'jp-2026-12-18-0123456789abcdef0123456789abcdef';
@@ -51,7 +52,9 @@ function setupDb() {
         const rows = st.all(...bindings) as Record<string, unknown>[];
         return { toArray: () => rows };
       }
-      if (/^\s*(INSERT|UPDATE|DELETE)/i.test(query) && !query.includes('library_meta')) writes.push(query.split(' ')[0]!);
+      if (/^\s*(INSERT|UPDATE|DELETE)/i.test(query) && !query.includes('library_meta') && !/^\s*\S+\s+(OR IGNORE\s+)?(INTO|FROM)\s+library_enrich_queue/i.test(query)) {
+        writes.push(query.split(' ')[0]!);
+      }
       st.run(...bindings);
       return { toArray: () => [] };
     },
@@ -73,7 +76,7 @@ function setupDb() {
 }
 
 describe('SqliteLibrary', () => {
-  it('正常系: 1作品1行・新しいseqから降順・実取得時刻を保持・soleJpServiceは省略', () => {
+  it('正常系: 1作品1行・新しいseqから降順・実取得時刻を保持・soleJpServiceは元取得72時間以内だけ', () => {
     const { lib, db } = setupDb();
     lib.syncCatalog(catalog([work(1), work(2, { soleJpService: 'netflix', youtubeTrailerId: TRAILER }), work(3)]), T0 + 1000);
     const page = lib.readPage(null, T0 + 1000);
@@ -82,8 +85,11 @@ describe('SqliteLibrary', () => {
     expect(page.items.map((e) => e.work.key)).toEqual(['movie:3', 'movie:2', 'movie:1']);
     expect(page.items.every((e) => e.sourceFetchedAt === new Date(T0).toISOString())).toBe(true);
     expect(page.items[1]!.work.youtubeTrailerId).toBe(TRAILER);
-    expect('soleJpService' in page.items[1]!.work).toBe(false);
-    expect(JSON.stringify(page)).not.toContain('netflix');
+    expect(page.items[1]!.work.soleJpService).toBe('netflix');
+    // 72時間後は単社を省略（予告は残る）
+    const old = lib.readPage(null, T0 + 3 * DAY);
+    expect(old.items[1]!.work.youtubeTrailerId).toBe(TRAILER);
+    expect(JSON.stringify(old.items)).not.toContain('netflix');
     // 既存テーブルを作らない・壊さない（別テーブルだけ）
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((t) => t.name);
     expect(tables).toContain('library_works');
@@ -230,7 +236,7 @@ describe('CloudRefillと長期DB', () => {
     version: BASE, animationGenreId: 16, expiresAtMs: T0 + 3 * DAY,
     cursors: { movie: { nextPage: 4, done: false }, tv: { nextPage: 4, done: false }, animeMovie: { nextPage: 3, done: false }, animeTv: { nextPage: 3, done: false } },
   };
-  function setup(library: LibraryPort | undefined, enabled = true) {
+  function setup(library: LibraryPort | undefined, enabled = true, respond?: (id: number) => unknown) {
     const store = createMemoryStore();
     store.transaction((tx) => tx.put(KEYS.refillSeed, SEED));
     let clock = ST + 1000;
@@ -240,6 +246,8 @@ describe('CloudRefillと長期DB', () => {
         calls.push(req);
         clock += 300;
         if (req.kind !== 'providersAndTrailer') throw new Error('unexpected');
+        const custom = respond?.(req.id);
+        if (custom !== undefined) return custom;
         return { ok: true, value: { mediaType: req.mediaType, id: req.id, youtubeTrailerId: TRAILER, watchProviders: null } };
       }) as TmdbAdapter['execute'],
     };
@@ -287,6 +295,15 @@ describe('CloudRefillと長期DB', () => {
       purge: vi.fn(() => {
         throw new Error('db down');
       }),
+      nextEnrich: vi.fn(() => {
+        throw new Error('db down');
+      }),
+      applyEnrich: vi.fn(() => {
+        throw new Error('db down');
+      }),
+      markChecked: vi.fn(() => {
+        throw new Error('db down');
+      }),
     };
     const a = setup(broken);
     const b = setup(undefined);
@@ -304,6 +321,95 @@ describe('CloudRefillと長期DB', () => {
     expect(await r.enrich(ST)).toEqual({ kind: 'skip', reason: 'rate_limited' });
     expect(calls).toHaveLength(0);
     expect(lib.readPage(null, ST).total).toBe(6);
+  });
+
+  const SLOT = 5 * 60 * 1000;
+  const ids = (calls: TmdbRequest[]) => calls.map((c) => (c.kind === 'providersAndTrailer' ? c.id : -1));
+
+  it('短期分を優先し、全件済み（余り枠）でDBだけの未確認を新しい順に照会。同じ取得で重複照会しない・時刻は延長しない', async () => {
+    const { lib, db } = setupDb();
+    const { r, calls } = setup(lib);
+    // 短期版の外（満杯後にDBだけへ追加された作品）
+    lib.upsert([101, 102, 103].map((id) => ({ work: work(id), sourceFetchedAt: new Date(ST).toISOString() })), ST);
+    await r.enrich(ST);
+    expect(ids(calls)).toEqual([1, 2, 3, 4]);
+    await r.enrich(ST + SLOT);
+    expect(ids(calls).slice(4)).toEqual([5, 6, 103, 102]);
+    await r.enrich(ST + 2 * SLOT);
+    expect(ids(calls).slice(8)).toEqual([101]);
+    // 未確認なし: 上流0（キューは空）
+    expect(await r.enrich(ST + 3 * SLOT)).toEqual({ kind: 'skip', reason: 'all_checked' });
+    expect(calls).toHaveLength(9);
+    const page = lib.readPage(null, ST + 4 * SLOT);
+    for (const id of [101, 102, 103]) {
+      const e = page.items.find((x) => x.work.key === `movie:${id}`)!;
+      expect(e.work.youtubeTrailerId).toBe(TRAILER);
+      expect(e.sourceFetchedAt).toBe(new Date(ST).toISOString()); // 予告だけの更新で延長しない
+    }
+    // キューは主キー順に読むだけ（作品表の全走査なし）
+    const plan = (db.prepare(
+      'EXPLAIN QUERY PLAN SELECT q.seq AS seq, w.wkey AS wkey, w.work AS work, w.fetched_ms AS fetched_ms FROM library_enrich_queue q JOIN library_works w ON w.seq = q.seq ORDER BY q.seq DESC LIMIT 50',
+    ).all() as { detail: string }[]).map((p) => p.detail).join('\n');
+    expect(plan).not.toMatch(/SCAN w\b|SCAN library_works/);
+  });
+
+  it('DB作品の照会: 失敗(429以外)は2回で確認済み、429は数えず停止・共有notBeforeへ', async () => {
+    const { lib } = setupDb();
+    let mode: 'fail' | '429' = '429';
+    const { r, calls, store } = setup(lib, true, (id) =>
+      id < 100 ? undefined : mode === '429' ? { ok: false, error: { kind: 'rate_limited', retryAt: ST + DAY } } : { ok: false, error: { kind: 'http', status: 500 } },
+    );
+    lib.upsert([work(101)].map((w) => ({ work: w, sourceFetchedAt: new Date(ST).toISOString() })), ST);
+    await r.enrich(ST);
+    const out = await r.enrich(ST + SLOT);
+    expect(out).toMatchObject({ kind: 'enriched', stopped: 'rate_limited' });
+    expect(store.dump()[KEYS.notBefore]).toBe(ST + DAY);
+    store.transaction((tx) => tx.delete(KEYS.notBefore));
+    mode = 'fail';
+    await r.enrich(ST + 2 * SLOT);
+    await r.enrich(ST + 3 * SLOT);
+    expect(ids(calls).filter((i) => i === 101)).toHaveLength(3); // 429の1回 + 失敗2回
+    expect(await r.enrich(ST + 4 * SLOT)).toEqual({ kind: 'skip', reason: 'all_checked' });
+  });
+
+  it('単社は元取得72時間以内の確認済みだけ。再発見・短期同期で予告/単社が消えず、新しい取得の値を使う', () => {
+    const { lib, seqOf } = setupDb();
+    lib.upsert([{ work: work(201), sourceFetchedAt: new Date(T0).toISOString() }], T0);
+    lib.applyEnrich(seqOf('movie:201'), { youtubeTrailerId: TRAILER, soleJpService: 'netflix' }, T0 + 1000);
+    const get = (now: number) => lib.readPage(null, now).items.find((e) => e.work.key === 'movie:201')!;
+    expect(get(T0 + 2000).work).toMatchObject({ youtubeTrailerId: TRAILER, soleJpService: 'netflix' });
+    expect(get(T0 + 2000).sourceFetchedAt).toBe(new Date(T0).toISOString());
+    expect(get(T0 + 3 * DAY).work.soleJpService).toBeUndefined(); // 古い作品は省略
+    // 予告なしの再発見（新しい取得）: 題名は新しい値、予告は保持
+    lib.upsert([{ work: work(201, { title: '新題名' }), sourceFetchedAt: new Date(T0 + 3600e3).toISOString() }], T0 + 3600e3);
+    const e = get(T0 + 3600e3 + 1000);
+    expect(e.work).toMatchObject({ title: '新題名', youtubeTrailerId: TRAILER, soleJpService: 'netflix' });
+    // 確認から72時間以内の再発見は再照会キューへ入れない
+    expect(lib.nextEnrich(4, T0 + 3600e3, new Set(), new Set())).toHaveLength(0);
+  });
+
+  it('短期版へ後から付いた単社も同じ系列の新しい版で取り込む', () => {
+    const { lib } = setupDb();
+    const items = [work(1), work(2)];
+    lib.syncCatalog(catalog(items, `${BASE}.r1`), T0 + 1000);
+    lib.syncCatalog(catalog([work(1), work(2, { soleJpService: 'netflix' })], `${BASE}.r2`), T0 + 2000);
+    expect(lib.readPage(null, T0 + 3000).items.find((e) => e.work.key === 'movie:2')!.work.soleJpService).toBe('netflix');
+  });
+
+  it('context: 初回だけ最新の有効な短期版（items:[]・validateCatalog可）、期限切れはnull', () => {
+    const { lib } = setupDb();
+    lib.syncCatalog(catalog([work(1)], BASE), T0 + 1000);
+    const page = lib.readPage(null, T0 + 2000);
+    expect(page.context).not.toBeNull();
+    expect(page.context!.items).toEqual([]);
+    expect(page.context!.version).toBe(BASE);
+    const v = validateCatalog(JSON.parse(JSON.stringify(page.context)));
+    expect(v.ok).toBe(true);
+    expect('context' in lib.readPage(Number.MAX_SAFE_INTEGER, T0 + 2000)).toBe(false);
+    expect(lib.readPage(null, T0 + 3 * DAY).context).toBeNull();
+    // 新しい系列で置き換わる
+    lib.syncCatalog(catalog([work(1)], BASE2, T0 + DAY), T0 + DAY + 1000);
+    expect(lib.readPage(null, T0 + DAY + 2000).context!.version).toBe(BASE2);
   });
 });
 
