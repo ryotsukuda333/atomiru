@@ -102,18 +102,28 @@ const savedCount = (p: Page): Locator => shelfTab(p).locator('.count');
 /** 種類の切替（✓は付けない。旧表示の「✓ 」付きも許す）。 */
 const filterRadio = (p: Page, label: string): Locator =>
   p.getByRole('radio', { name: new RegExp(`^(?:✓\\s*)?${label}$`) });
-const discoverCount = (p: Page): Locator => p.locator('section.discover p.discover-count');
 /**
- * ジャンル行の右の「計N作品 · 残りM件」と、読み上げ用の隠し文「（絞り込み（種類・ジャンル））」を読む。
- * 隠し文はtextContentに含まれる（innerTextは見える文だけ）。表示が更新されるまで待つ。
+ * メニュー→「設定」の作品数を読み、閉じる（探すTOPには件数を出さない）。架空デモは従来モード。
+ * total=今回の候補一覧、remaining=選択中の条件で未判断（絞り込みなしは全体の未判断）、remainingAll=全種類の未判断。
  */
-async function discoverCounts(p: Page): Promise<{ total: number; remaining: number; scope: string | null }> {
-  const re = /^計([\d,]+)作品 · 残り([\d,]+)件(?:（絞り込み（(.+?)））)?（今回読み込んだ候補の一部/;
-  await expect(discoverCount(p)).toHaveText(re);
-  const m = re.exec((await discoverCount(p).textContent()) ?? '');
-  if (!m) throw new Error('件数表示が見つからない');
-  const n = (s: string): number => Number(s.replace(/,/g, ''));
-  return { total: n(m[1]!), remaining: n(m[2]!), scope: m[3] ?? null };
+async function discoverCounts(p: Page): Promise<{ total: number; remaining: number; remainingAll: number; scope: string | null }> {
+  await idle(p);
+  const d = await openPrefs(p);
+  const box = d.locator('[data-fid="work-counts"]');
+  await expect(box.getByRole('heading', { name: '作品数' })).toBeVisible();
+  const rows = await box.locator('dl > div').evaluateAll((els) =>
+    els.map((el): [string, string] => [el.querySelector('dt')?.textContent ?? '', el.querySelector('dd')?.textContent ?? '']),
+  );
+  await d.getByRole('button', { name: '閉じる' }).click();
+  await expect(d).toHaveCount(0);
+  const n = (s: string): number => Number(s.replace(/[^\d]/g, ''));
+  const get = (k: string): string | undefined => rows.find(([dt]) => dt === k)?.[1];
+  expect(rows.map(([k]) => k).join(), '従来モードは「全体」を名乗らない').not.toContain('全体');
+  const total = n(get('今回の候補一覧（読み込み済み）')!);
+  const remainingAll = n(get('うち未判断')!);
+  const scoped = rows.find(([dt]) => dt.startsWith('うち選択中の条件'));
+  const scope = scoped ? /（(.+)）/.exec(scoped[0])![1]! : null;
+  return { total, remaining: scoped ? n(scoped[1]) : remainingAll, remainingAll, scope };
 }
 const shelfItems = (p: Page): Locator => p.locator('section.shelf').getByRole('list').getByRole('listitem');
 const settingsButton = (p: Page): Locator => p.getByRole('button', { name: 'メニュー', exact: true });
@@ -244,6 +254,14 @@ async function openSettings(p: Page): Promise<Locator> {
   return d;
 }
 
+/** メニュー→「設定」（同じdialog内の独立画面。作品数と表示設定）。 */
+async function openPrefs(p: Page): Promise<Locator> {
+  const d = await openSettings(p);
+  await d.getByRole('button', { name: '設定', exact: true }).click();
+  await expect(d.getByRole('heading', { name: '設定', exact: true })).toBeFocused();
+  return d;
+}
+
 /** メニュー→「データ管理」（同じdialog内の独立画面）。 */
 async function openDataManagement(p: Page): Promise<Locator> {
   const d = await openSettings(p);
@@ -320,10 +338,14 @@ test.describe('架空デモ: 判断と棚', () => {
     // 架空デモは件数を固定値にしない。読み込んだ一覧の件数で、未判断なら残り＝総数。
     expect(loadedTotal).toBeGreaterThan(0);
     expect(first.remaining).toBe(loadedTotal);
-    await expect(discoverCount(page)).toHaveAttribute('title', /各配信サービスの全作品数ではありません/);
+    expect(first.scope, '絞り込みなしでは条件の行を出さない').toBeNull();
+    // 探すTOPには件数を出さない（ジャンル行の右も空けない）。
+    await expect(page.locator('section.discover')).not.toContainText(/計[\d,]+作品|残り[\d,]+件/);
+    await expect(page.locator('section.discover .discover-count')).toHaveCount(0);
     const expectCounts = async (saved: number, skipped: number, filter: string): Promise<void> => {
       const c = await discoverCounts(page);
       expect(c.total, '今回の一覧の総数は判断・戻る・絞り込みで変わらない').toBe(loadedTotal);
+      expect(c.remainingAll, '未判断（全種類）＝総数−判断済み').toBe(loadedTotal - saved - skipped);
       if (filter === 'すべて') expect(c.remaining, '残り＝総数−判断済み').toBe(loadedTotal - saved - skipped);
       else {
         expect(c.scope).toBe(filter);
@@ -382,7 +404,8 @@ test.describe('架空デモ: 判断と棚', () => {
       if (d === 'save') saved++;
       else skipped++;
       await expect(savedCount(page)).toHaveText(String(saved));
-      await expectCounts(saved, skipped, filter);
+      // 件数はメニュー→設定で確かめる（毎回開くと長くなるため間引く。Undoの前後は必ず確かめる）。
+      if (i % 10 === 0 || i === 12 || i === 57 || i === 88) await expectCounts(saved, skipped, filter);
 
       // 途中でUndo: 記録が戻り、同じカードが再表示される。
       if (i === 12 || i === 57 || i === 88) {
@@ -1010,6 +1033,20 @@ test.describe('架空デモ: キー操作とアクセシビリティ', () => {
     await d2.getByRole('button', { name: 'データ管理', exact: true }).click();
     await d2.getByRole('button', { name: '← メニューに戻る' }).click();
     await expect(d2.getByRole('button', { name: 'データ管理', exact: true })).toBeFocused();
+    // 設定画面も同じ独立画面: Escape・「← メニューに戻る」でメニューへ戻り、「設定」へfocus。矢印では判断しない。
+    await d2.getByRole('button', { name: '設定', exact: true }).click();
+    await expect(d2.getByRole('heading', { name: '設定', exact: true })).toBeFocused();
+    await expect(d2.getByRole('button', { name: 'JSONに書き出す' })).toBeHidden();
+    await expect(d2.getByRole('heading', { name: '作品数' })).toBeVisible();
+    await page.keyboard.press('ArrowRight');
+    expect(await total()).toBe(n);
+    await page.keyboard.press('Escape');
+    await expect(d2).toBeVisible();
+    await expect(d2.getByRole('button', { name: '設定', exact: true })).toBeFocused();
+    await expect(d2.getByRole('checkbox', { name: 'ポスターをゆっくり拡大する' })).toBeHidden();
+    await d2.getByRole('button', { name: '設定', exact: true }).click();
+    await d2.getByRole('button', { name: '← メニューに戻る' }).click();
+    await expect(d2.getByRole('button', { name: '設定', exact: true })).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(d2).toHaveCount(0);
     await expect(settingsButton(page)).toBeFocused();
@@ -1628,7 +1665,7 @@ test.describe('架空デモ: 確定後の送り出し', () => {
     await openApp(page);
     await settleFirstHint(page);
     // オフ：下敷きは出るが静止。
-    const dialog = await openSettings(page);
+    const dialog = await openPrefs(page);
     await dialog.getByRole('checkbox', { name: 'ポスターをゆっくり拡大する' }).uncheck();
     await dialog.getByRole('button', { name: '閉じる' }).click();
     await startPushSampler(page);
@@ -1641,7 +1678,7 @@ test.describe('架空デモ: 確定後の送り出し', () => {
     await idle(page);
     // reduced-motion：送り出し・下敷きなし、正式カードも静止。
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    const dialog2 = await openSettings(page);
+    const dialog2 = await openPrefs(page);
     await dialog2.getByRole('checkbox', { name: 'ポスターをゆっくり拡大する' }).check();
     await dialog2.getByRole('button', { name: '閉じる' }).click();
     await startPushSampler(page);
@@ -1968,8 +2005,15 @@ for (const vp of VIEWPORTS) {
       await shot('detail', true);
       await page.getByRole('button', { name: '← あとで観るに戻る' }).click();
       const dialog = await openSettings(page);
-      await expectNoHorizontalOverflow(page, '設定');
+      await expectNoHorizontalOverflow(page, 'メニュー');
       await shot('settings');
+      // あとで観る画面からもメニュー→設定（作品数・表示設定）を開ける。
+      await dialog.getByRole('button', { name: '設定', exact: true }).click();
+      await expect(dialog.getByRole('heading', { name: '設定', exact: true })).toBeFocused();
+      await expect(dialog.getByRole('heading', { name: '作品数' })).toBeVisible();
+      await expect(dialog.getByRole('checkbox', { name: 'ポスターをゆっくり拡大する' })).toBeVisible();
+      await expectNoHorizontalOverflow(page, '設定');
+      await shot('prefs');
       await dialog.getByRole('button', { name: '閉じる' }).click();
     });
   }
@@ -2146,7 +2190,7 @@ test.describe('架空デモ: スマホ縦向きの探す画面', () => {
     await expect(appRoot(page)).toHaveClass(/discover-fit/);
 
     // メニューの設定でボタンを常に表示（再読み込み後も維持）。
-    const dialog = await openSettings(page);
+    const dialog = await openPrefs(page);
     const pref = dialog.getByRole('checkbox', { name: 'スキップ・あとで観るボタンを常に表示' });
     await expect(pref).not.toBeChecked();
     await pref.check();

@@ -290,10 +290,10 @@ describe('App: 長期DBの組込み（ソース確認）', () => {
     );
   });
 
-  it('「追加しました」は表示しない。総数はDB全体、残りは読込済み', () => {
+  it('「追加しました」は表示しない。総数はDB全体、残りは読込済み（設定画面の作品数）', () => {
     expect(appSource).not.toMatch(/追加しました/);
-    expect(appSource).toContain('読込済みの残り');
     expect(appSource).toContain('this.library.total');
+    expect(appSource).toContain("remaining: this.queue('all').length");
   });
 
   it('長期DBを最後まで読んだ後だけ従来のジャンル追加取得へ進む', () => {

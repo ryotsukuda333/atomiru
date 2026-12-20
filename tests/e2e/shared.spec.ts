@@ -37,6 +37,37 @@ async function idle(p: Page): Promise<void> {
   await expect(appRoot(p)).not.toHaveAttribute('aria-busy');
 }
 
+/**
+ * メニュー→「設定」の作品数（[項目, 値]の行）を読み、閉じてメニューボタンへfocusが戻ることを確かめる。
+ * 作品数は探すTOPには出さない。
+ */
+async function workCountRows(p: Page): Promise<string[][]> {
+  await idle(p);
+  const menuBtn = p.getByRole('button', { name: 'メニュー', exact: true });
+  await menuBtn.click();
+  const d = p.getByRole('dialog', { name: 'メニュー' });
+  await d.getByRole('button', { name: '設定', exact: true }).click();
+  await expect(d.getByRole('heading', { name: '設定', exact: true })).toBeFocused();
+  const rows = await d.locator('[data-fid="work-counts"] dl > div').evaluateAll((els) =>
+    els.map((el) => [el.querySelector('dt')?.textContent ?? '', el.querySelector('dd')?.textContent ?? '']),
+  );
+  await d.getByRole('button', { name: '閉じる' }).click();
+  await expect(d).toHaveCount(0);
+  await expect(menuBtn).toBeFocused();
+  return rows;
+}
+
+/** 従来モード（今回の候補一覧）の作品数の行。scopeは絞り込み名（なしはnull）。 */
+function legacyRows(loaded: number, remaining: number, scope: string | null = null, inScope = 0): string[][] {
+  const f = (n: number): string => n.toLocaleString('ja-JP');
+  const rows = [
+    ['今回の候補一覧（読み込み済み）', `${f(loaded)}作品`],
+    ['うち未判断', `${f(remaining)}件`],
+  ];
+  if (scope) rows.push([`うち選択中の条件（${scope}）で未判断`, `${f(inScope)}件`]);
+  return rows;
+}
+
 test('shared: 初期の共通キャッシュ確認1回、その後100判断（Undo/フィルター/棚/設定を含む）で追加取得0', async ({
   page,
   context,
@@ -75,14 +106,17 @@ test('shared: 初期の共通キャッシュ確認1回、その後100判断（Un
   await expect(ticket(page)).toBeVisible();
   await idle(page);
   // 件数は読み込んだ有効な候補から算出（固定値でない）。未判断なので残り＝総数、0作品にならない。
-  const countLead = page.locator('section.discover p.discover-count');
-  await expect(countLead).toHaveText(/^計[\d,]+作品 · 残り[\d,]+件/);
+  // 探すTOPには件数を出さず、メニュー→設定で確かめる。
+  await expect(page.locator('section.discover .discover-count')).toHaveCount(0);
+  await expect(page.locator('section.discover')).not.toContainText(/計[\d,]+作品|残り[\d,]+件/);
   {
-    const m = /^計([\d,]+)作品 · 残り([\d,]+)件/.exec(await countLead.innerText());
-    const total = Number(m![1]!.replace(/,/g, ''));
+    const rows = await workCountRows(page);
+    expect(rows).toHaveLength(2);
+    const total = Number(rows[0]![1]!.replace(/[^\d]/g, ''));
+    expect(rows[0]![0]).toBe('今回の候補一覧（読み込み済み）');
     expect(total).toBeGreaterThan(0);
     expect(total).toBeLessThanOrEqual((JSON.parse(body) as { items: unknown[] }).items.length);
-    expect(Number(m![2]!.replace(/,/g, ''))).toBe(total);
+    expect(rows[1]).toEqual(['うち未判断', `${total.toLocaleString('ja-JP')}件`]);
   }
   // 配信元・更新日時は探す画面に出さない（案内の「配信情報・クレジット」へ移動）。
   await expect(page.locator('section.discover')).not.toContainText('JustWatch');
@@ -184,8 +218,7 @@ test('shared: 残り21→20で POST /api/refill を1回だけ送り、互換.r1�
   await expect(appRoot(page)).toHaveAttribute('data-ready', 'true');
   await expect(ticket(page)).toBeVisible();
   await idle(page);
-  const countLead = page.locator('section.discover p.discover-count');
-  await expect(countLead).toHaveText('計21作品 · 残り21件（今回読み込んだ候補の一部。各配信サービス全体の作品数ではありません）');
+  expect(await workCountRows(page)).toEqual(legacyRows(21, 21));
   // 残り21（閾値20より多い）では送らない。
   await page.waitForTimeout(500);
   expect(refills, '残り21での追加取得').toHaveLength(0);
@@ -199,8 +232,8 @@ test('shared: 残り21→20で POST /api/refill を1回だけ送り、互換.r1�
   // 残り20で1回だけ。版・種類のheader付きPOST。
   await expect.poll(() => refills.length).toBe(1);
   expect(refills[0]).toEqual({ method: 'POST', version: baseVersion, filter: 'all' });
-  await expect(countLead).toHaveText('計65作品 · 残り64件（今回読み込んだ候補の一部。各配信サービス全体の作品数ではありません）');
   await idle(page);
+  await expect.poll(() => workCountRows(page)).toEqual(legacyRows(65, 64));
   // 追加成功は件数の更新だけで伝え、メッセージも表示領域も出さない。
   const refillStatus = page.locator('section.discover .refill-status');
   await expect(refillStatus).toHaveText('');
@@ -217,7 +250,7 @@ test('shared: 残り21→20で POST /api/refill を1回だけ送り、互換.r1�
   await idle(page);
   await expect(statusLine(page)).toHaveText('前の作品に戻りました');
   await expect(ticket(page).getByRole('heading', { level: 3 })).toHaveText(firstTitle);
-  await expect(countLead).toHaveText('計65作品 · 残り65件（今回読み込んだ候補の一部。各配信サービス全体の作品数ではありません）');
+  expect(await workCountRows(page)).toEqual(legacyRows(65, 65));
   expect(refills).toHaveLength(1);
   expect(external).toEqual([]);
 });
@@ -240,7 +273,6 @@ test('shared: ジャンルのみ・種類との積・解除で件数と札が一
   const movieGenre = valid.filter((k) => k.startsWith('movie:') && matchesGenre(byKey.get(k)?.genreIds, genre)).length;
   expect(genreOnly).toBeGreaterThan(0);
   expect(movieGenre).toBeGreaterThan(0);
-  const fmt = (n: number): string => n.toLocaleString('ja-JP');
 
   const refills: string[] = [];
   await context.route(
@@ -268,26 +300,20 @@ test('shared: ジャンルのみ・種類との積・解除で件数と札が一
   await expect(appRoot(page)).toHaveAttribute('data-ready', 'true');
   await expect(ticket(page)).toBeVisible();
   await idle(page);
-  const countLead = page.locator('section.discover p.discover-count');
   const select = page.getByRole('combobox', { name: 'ジャンル', exact: true });
   const tags = ticket(page).locator('.poster-genre');
 
   // 未選択の見える表示は「ジャンル」、選択時はジャンル名（ネイティブselectを透明に重ねる）。
   const genreDisplay = page.locator('section.discover .genre-display');
   await expect(genreDisplay).toHaveText('ジャンル');
-  // ジャンルのみ：見える文に絞り込み名を重ねない（読み上げ用の隠し文とtitleには残す）。
+  // ジャンルのみ：探すTOPには件数を出さず、設定の作品数で全体の未判断と条件の未判断を別行に出す。
   await select.selectOption(genre);
   await idle(page);
   await expect(genreDisplay).toHaveText(genre);
-  await expect(countLead).toHaveText(new RegExp(`^計${fmt(valid.length)}作品 · 残り${fmt(genreOnly)}件（絞り込み（${genre}））`));
-  // innerTextは.visually-hiddenの読み上げ用の文まで含むため、見えている先頭のテキストノードだけで判定する。
-  const visibleCount = await countLead.evaluate((el) => {
-    const first = Array.from(el.childNodes).find((n) => n.nodeType === Node.TEXT_NODE);
-    return first?.textContent ?? '';
-  });
-  expect(visibleCount).toBe(`計${fmt(valid.length)}作品 · 残り${fmt(genreOnly)}件`);
-  expect(visibleCount).not.toContain(genre);
-  await expect(countLead).toHaveAttribute('title', new RegExp(`（${genre}）`));
+  await expect(page.locator('section.discover .discover-count')).toHaveCount(0);
+  expect(await workCountRows(page)).toEqual(legacyRows(valid.length, valid.length, genre, genreOnly));
+  // 設定を閉じてもジャンル選択は保たれる。
+  await expect(genreDisplay).toHaveText(genre);
   await expect(tags.first()).toHaveText(genre);
   expect(await tags.count()).toBeLessThanOrEqual(2);
 
@@ -331,18 +357,21 @@ test('shared: ジャンルのみ・種類との積・解除で件数と札が一
   // 種類との積。
   await filterRadio(page, '映画').check();
   await idle(page);
-  await expect(countLead).toHaveText(new RegExp(`^計${fmt(valid.length)}作品 · 残り${fmt(movieGenre)}件（絞り込み（映画・${genre}））`));
-  await expect(countLead).toHaveAttribute('title', new RegExp(`（映画・${genre}）`));
+  expect(await workCountRows(page)).toEqual(legacyRows(valid.length, valid.length, `映画・${genre}`, movieGenre));
   await expect(tags.first()).toHaveText(genre);
 
   // 解除すると種類だけの表記に戻る。
   await select.selectOption({ label: 'ジャンル指定なし' });
   await idle(page);
   await expect(genreDisplay).toHaveText('ジャンル');
-  await expect(countLead).toHaveText(/^計[\d,]+作品 · 残り[\d,]+件（絞り込み（映画））/);
+  {
+    const rows = await workCountRows(page);
+    expect(rows.slice(0, 2)).toEqual(legacyRows(valid.length, valid.length));
+    expect(rows[2]![0]).toBe('うち選択中の条件（映画）で未判断');
+  }
   await filterRadio(page, 'すべて').check();
   await idle(page);
-  await expect(countLead).toHaveText(new RegExp(`^計${fmt(valid.length)}作品 · 残り${fmt(valid.length)}件（今回読み込んだ`));
+  expect(await workCountRows(page), '絞り込みなしでは条件の行を出さない').toEqual(legacyRows(valid.length, valid.length));
 
   // ジャンル選択では（絞り込み後の残りが閾値以下でも）自動追加を送らない。
   await page.waitForTimeout(500);
@@ -538,7 +567,11 @@ test('shared: ヘッダーはアトミル＋お知らせ＋メニューの1行�
   await expect(settings).not.toContainText('予定');
   await expect(settings).not.toContainText('開発段階');
   // メニューは項目一覧（データ管理・案内・問い合わせ）。データ操作は「データ管理」画面にだけある。
+  await expect(settings.getByRole('button', { name: '設定', exact: true })).toBeVisible();
   await expect(settings.getByRole('button', { name: 'データ管理', exact: true })).toBeVisible();
+  // 表示設定はメニュー一覧ではなく「設定」画面にだけ置く。
+  await expect(settings.getByRole('checkbox', { name: 'ポスターをゆっくり拡大する' })).toBeHidden();
+  await expect(settings.getByRole('combobox', { name: 'YouTube予告編の自動再生' })).toBeHidden();
   await expect(settings.locator('[data-fid="contact"]')).toBeVisible();
   await expect(settings.getByRole('button', { name: 'JSONに書き出す' })).toBeHidden();
   const creditsLink = settings.getByRole('button', { name: '配信情報・クレジット', exact: true });

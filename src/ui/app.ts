@@ -83,7 +83,7 @@ import { runtimePublicUrl, shareIntentUrl } from './share';
 
 // 共有に添える公開URL。ビルド時のVITE_PUBLIC_SITE_URLだけを使い、現在のURL（location）は使わない。
 const PUBLIC_SITE_URL = runtimePublicUrl(import.meta.env['VITE_PUBLIC_SITE_URL']);
-import { openSettings } from './settings';
+import { openSettings, type WorkCounts } from './settings';
 import {
   BusyGate,
   CatalogRefill,
@@ -859,51 +859,24 @@ export class App {
   }
 
   /**
-   * ジャンル行の右の件数（「計N作品 · 残りM件」）。総数は今回の一覧、残りは選択中の種類・ジャンルで
-   * 未判断の作品（表示中の1枚を含む）。絞り込み名は種類の選択とジャンル欄で見えるため、見える文には重ねず
-   * 読み上げ用の隠し文とtitleに残す。
+   * 設定画面の作品数（探すTOPには出さない）。全体（長期DBのみ）・読み込み済み・読み込み済みの未判断（全種類）と、
+   * 絞り込み中だけ選択中の種類・ジャンルで未判断の件数（いずれも表示中の1枚を含む）。
    */
-  private discoverCountLead(): HTMLElement {
-    const total = this.loadedCount();
-    if (total === null) {
-      const text = this.loading ? '今回の一覧を読み込み中' : '今回の一覧の作品数を表示できません';
-      return h('p', { class: 'lead discover-count', 'data-fid': 'discover-count' }, text);
-    }
-    const remaining = this.visibleQueue().length;
-    const parts = [this.filter === 'all' ? null : FILTER_LABELS[this.filter], this.genre === NO_GENRE ? null : this.genre].filter(Boolean);
-    const scope = parts.length ? `（${parts.join('・')}）` : '';
-    const fmt = (n: number): string => n.toLocaleString('ja-JP');
-    if (this.library) {
-      // 総数は長期DB全体、残りは今読み込んだ分のうち選択中の条件で未判断の作品。
-      return h(
-        'p',
-        {
-          class: 'lead discover-count',
-          'data-fid': 'discover-count',
-          title: `計は候補データベース全体の作品数です（各配信サービスの全作品数ではありません）。残りは読み込み済みの候補のうち、選択中の種類${scope}で未判断の作品数で、表示中の1枚を含みます。候補は全体からランダムな順に読み込み、少なくなると続きを読み込みます。`,
-        },
-        `全体 計${fmt(Math.max(this.library.total, total))}作品 · 読込済みの残り${fmt(remaining)}件`,
-        h(
-          'span',
-          { class: 'visually-hidden' },
-          `${scope ? `（絞り込み${scope}）` : ''}（残りは読み込み済みの候補の未判断数。各配信サービス全体の作品数ではありません）`,
-        ),
-      );
-    }
-    return h(
-      'p',
-      {
-        class: 'lead discover-count',
-        'data-fid': 'discover-count',
-        title: `今回読み込んだ候補一覧の作品数です（各配信サービスの全作品数ではありません）。残りは選択中の種類${scope}で未判断の作品数で、表示中の1枚を含みます。`,
-      },
-      `計${fmt(total)}作品 · 残り${fmt(remaining)}件`,
-      h(
-        'span',
-        { class: 'visually-hidden' },
-        `${scope ? `（絞り込み${scope}）` : ''}（今回読み込んだ候補の一部。各配信サービス全体の作品数ではありません）`,
-      ),
+  private workCounts(): WorkCounts {
+    const loaded = this.loadedCount();
+    if (loaded === null) return { state: this.loading ? 'loading' : 'unavailable' };
+    const parts = [this.filter === 'all' ? null : FILTER_LABELS[this.filter], this.genre === NO_GENRE ? null : this.genre].filter(
+      (p): p is string => Boolean(p),
     );
+    return {
+      state: 'ready',
+      library: this.library !== null,
+      total: this.library ? this.library.total : loaded,
+      loaded,
+      remaining: this.queue('all').length,
+      scope: parts.length ? parts.join('・') : null,
+      remainingInScope: this.visibleQueue().length,
+    };
   }
 
   private shelfEntries(): ShelfEntry[] {
@@ -1485,6 +1458,7 @@ export class App {
       },
       openInfo: (page, opener, closeSettings) => this.openInfo(page, opener, closeSettings),
       initial,
+      getWorkCounts: () => this.workCounts(),
       actionButtons: {
         get: () => this.root.classList.contains(SHOW_ACTIONS_CLASS),
         set: (on) => {
@@ -1705,11 +1679,12 @@ export class App {
     const refill = this.mode === 'shared' ? this.refillStatusEl : null;
 
     if (this.loading || this.dbProblem) {
-      sec.append(h('div', { class: 'discover-head' }, this.discoverCountLead(), refill));
+      // 件数は設定画面へ移した。自動追加の状態がある時だけ行を置く（空の行で余白を作らない）。
+      if (refill) sec.append(h('div', { class: 'discover-head' }, refill));
       sec.append(this.loading ? h('div', { class: 'state-panel ticket-frame' }, h('p', {}, '候補を読み込んでいます')) : this.dbProblemPanel());
       return sec;
     }
-    sec.append(this.filterGroup('discover-filter', this.discoverCountLead()));
+    sec.append(this.filterGroup('discover-filter'));
     if (refill) sec.append(refill);
     if (this.library) {
       this.renderLibraryStatus();

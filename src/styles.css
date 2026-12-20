@@ -385,7 +385,7 @@ select:disabled {
   cursor: pointer;
 }
 
-/* 2行目：左にジャンル、右に件数（探す）。 */
+/* 2行目：ジャンル（作品数は探すに出さず、メニューの「設定」に置く）。 */
 .filter-sub {
   display: flex;
   align-items: center;
@@ -461,16 +461,6 @@ select:disabled {
   cursor: pointer;
 }
 
-.discover-count {
-  flex: none;
-  margin: 0;
-  font-size: 0.75rem;
-  color: var(--ink-2);
-  letter-spacing: 0.02em;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
 /* 文字拡大・狭い幅では、種類を2×2に、2行目は折り返す。 */
 @container (max-width: 19rem) {
   .filters {
@@ -478,9 +468,6 @@ select:disabled {
   }
   .filter-sub {
     flex-wrap: wrap;
-  }
-  .discover-count {
-    white-space: normal;
   }
 }
 
@@ -2301,8 +2288,53 @@ dialog section[data-screen][hidden] {
   margin-bottom: 10px;
 }
 
-#data-title:focus {
+#data-title:focus,
+#prefs-title:focus {
   outline: none;
+}
+
+/* 設定画面: 作品数（項目と件数を1行ずつ、件数は右寄せの等幅数字）と表示設定の小見出し。 */
+.work-counts h4,
+.prefs-sub {
+  margin: 14px 0 4px;
+  font-size: 0.875rem;
+}
+
+.work-counts-list {
+  margin: 0;
+  border-top: 1px dashed var(--vermilion);
+}
+
+.work-counts-list > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 12px;
+  padding: 8px 0;
+  border-bottom: 1px dashed var(--vermilion);
+}
+
+.work-counts-list dt {
+  min-width: 0;
+}
+
+.work-counts-list dd {
+  margin: 0 0 0 auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.work-counts .note {
+  margin: 6px 0 0;
+}
+
+.prefs-sub {
+  margin-top: 20px;
+}
+
+.prefs-saved {
+  margin-top: 14px;
 }
 
 /* メニュー内の項目一覧（データ管理・案内ページ・問い合わせ） */
