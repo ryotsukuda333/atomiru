@@ -14,6 +14,7 @@ import {
   purgeExpiredRefill,
 } from './cloud-refill';
 import { Coordinator, type AlarmPlan, type CoordinatorStore, type StoreTx, type UpstreamGate } from './coordinator';
+import { LIBRARY_BEFORE_HEADER, LIBRARY_PATH, SqliteLibrary, parseLibraryBeforeHeader, type SqlValue } from './library';
 import { readCatalog } from './read-catalog';
 import { isRefillFilter, parseRefillGenre } from './refill';
 import { createTmdbAdapter } from './tmdb-adapter';
@@ -35,7 +36,7 @@ export interface Env {
 export const REGISTER_PATH = '/internal/register';
 /** 公開GETで有効版が無いときの遅延初回構築。検証ジョブは作らない。 */
 export const LAZY_REGISTER_PATH = '/internal/register-lazy';
-export { CRON_ENRICH_PATH, CRON_REFILL_PATH, REFILL_PATH, SCHEDULED_TIME_HEADER };
+export { CRON_ENRICH_PATH, CRON_REFILL_PATH, LIBRARY_BEFORE_HEADER, LIBRARY_PATH, REFILL_PATH, SCHEDULED_TIME_HEADER };
 
 export function readGate(env: Pick<Env, 'TMDB_API_TOKEN' | 'ENABLE_UPSTREAM' | 'VERIFY_DATE'>): UpstreamGate {
   const token = env.TMDB_API_TOKEN;
@@ -85,6 +86,8 @@ export class CatalogCoordinatorObject implements DurableObject {
   private readonly coordinator: Coordinator;
   private readonly store: SqliteCoordinatorStore;
   private readonly refill: CloudRefill;
+  /** 長期作品DB（別テーブル。既存テーブル・KVとは独立）。 */
+  private readonly library: SqliteLibrary;
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -93,6 +96,11 @@ export class CatalogCoordinatorObject implements DurableObject {
     const gate = readGate(env);
     const store = new SqliteCoordinatorStore(ctx.storage);
     this.store = store;
+    const sql = ctx.storage.sql;
+    this.library = new SqliteLibrary(
+      { exec: (query: string, ...bindings: SqlValue[]) => sql.exec<Record<string, SqlStorageValue>>(query, ...bindings) },
+      (fn) => ctx.storage.transactionSync(fn),
+    );
     const createAdapter = () => {
       if (!gate.enabled || env.TMDB_API_TOKEN === undefined) throw new Error('upstream disabled');
       return createTmdbAdapter({
@@ -141,6 +149,7 @@ export class CatalogCoordinatorObject implements DurableObject {
       kvPut: (key, value, options) => env.CATALOG_KV.put(key, value, options),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       probeKv: () => probeCatalogKv(env.CATALOG_KV, Date.now()),
+      library: this.library,
     });
   }
 
@@ -165,6 +174,7 @@ export class CatalogCoordinatorObject implements DurableObject {
   /** Worker からDO binding経由でだけ呼ばれる内部ルート。 */
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (request.method === 'GET' && url.pathname === LIBRARY_PATH) return this.handleLibrary(request);
     if (request.method !== 'POST') return new Response(null, { status: 404 });
     if (url.pathname === REGISTER_PATH || url.pathname === LAZY_REGISTER_PATH) {
       await this.apply(this.coordinator.register({ allowVerify: url.pathname === REGISTER_PATH }));
@@ -213,10 +223,28 @@ export class CatalogCoordinatorObject implements DurableObject {
     return new Response(null, { status: 404 });
   }
 
+  /** 長期DBの読取り専用ページ（上流0・書込みなし）。障害は503（現行サイトには影響しない）。 */
+  private handleLibrary(request: Request): Response {
+    const before = parseLibraryBeforeHeader(request.headers.get(LIBRARY_BEFORE_HEADER));
+    const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+    if (before === undefined) return new Response(JSON.stringify({ error: 'invalid_request' }), { status: 400, headers });
+    try {
+      const page = this.library.readPage(before, Date.now());
+      return new Response(JSON.stringify(page), { status: 200, headers });
+    } catch {
+      return new Response(JSON.stringify({ error: 'library_unavailable' }), { status: 503, headers: { ...headers, 'Retry-After': '60' } });
+    }
+  }
+
   /** 進行はalarmのみ。再配信・自動再試行されても永続attemptで再送しない。 */
   async alarm(): Promise<void> {
     const now = Date.now();
     this.store.transaction((tx) => purgeExpiredRefill(tx, now));
+    try {
+      this.library.purge(now);
+    } catch {
+      // 長期DBの掃除失敗は既存の進行に影響させない（次回Cronでも掃除する）。
+    }
     await this.apply(await this.coordinator.onAlarm());
   }
 }

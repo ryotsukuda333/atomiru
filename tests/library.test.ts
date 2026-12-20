@@ -1,0 +1,372 @@
+// T100: 長期作品DB（第1段階）。node:sqliteでDO SQLiteを模して試験する。実通信・上流なし。
+import { DatabaseSync } from 'node:sqlite';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  LIBRARY_BEFORE_HEADER,
+  LIBRARY_MAX_PAGE_BYTES,
+  LIBRARY_PAGE_LIMIT,
+  LIBRARY_PATH,
+  LIBRARY_RETENTION_MS,
+  SqliteLibrary,
+  parseLibraryQuery,
+  type LibraryPort,
+  type LibrarySql,
+  type SqlValue,
+} from '../worker/library';
+import { CloudRefill } from '../worker/cloud-refill';
+import { KEYS, createMemoryStore, type RefillSeed } from '../worker/coordinator';
+import type { TmdbAdapter, TmdbRequest } from '../worker/tmdb-adapter';
+import type { Catalog, Work } from '../src/domain/types';
+
+const BASE = 'jp-2026-12-17-0123456789abcdef0123456789abcdef';
+const BASE2 = 'jp-2026-12-18-0123456789abcdef0123456789abcdef';
+const T0 = Date.parse('2026-12-17T03:00:00Z');
+const DAY = 24 * 3600e3;
+const TRAILER = 'abcdefghijk';
+
+function work(id: number, extra: Partial<Work> = {}): Work {
+  return {
+    key: `movie:${id}`, id, mediaType: 'movie', title: `作品${id}`, overview: '', posterPath: null,
+    year: 2020, genreIds: [18], isJapaneseAnime: false, ...extra,
+  };
+}
+function catalog(items: Work[], version = BASE, fetched = T0): Catalog {
+  const d = new Date(fetched + 9 * 3600e3).toISOString().slice(0, 10);
+  return {
+    schemaVersion: 1, version, jobDateJst: d, region: 'JP', language: 'ja-JP',
+    providerIds: { movie: [8], tv: [8] },
+    sourceFetchedAt: new Date(fetched).toISOString(), publishPreparedAt: new Date(fetched + 1000).toISOString(),
+    freshUntil: new Date(fetched + DAY).toISOString(), expiresAt: new Date(fetched + 3 * DAY).toISOString(),
+    imageConfig: null, items,
+  };
+}
+
+function setupDb() {
+  const db = new DatabaseSync(':memory:');
+  const writes: string[] = [];
+  const sql: LibrarySql = {
+    exec(query: string, ...bindings: SqlValue[]) {
+      const st = db.prepare(query);
+      if (/^\s*SELECT/i.test(query)) {
+        const rows = st.all(...bindings) as Record<string, unknown>[];
+        return { toArray: () => rows };
+      }
+      if (/^\s*(INSERT|UPDATE|DELETE)/i.test(query) && !query.includes('library_meta')) writes.push(query.split(' ')[0]!);
+      st.run(...bindings);
+      return { toArray: () => [] };
+    },
+  };
+  const transact = <T>(fn: () => T): T => {
+    db.exec('BEGIN');
+    try {
+      const r = fn();
+      db.exec('COMMIT');
+      return r;
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+  };
+  const lib = new SqliteLibrary(sql, transact);
+  const seqOf = (key: string) => (db.prepare('SELECT seq FROM library_works WHERE wkey = ?').get(key) as { seq: number }).seq;
+  return { db, lib, writes, seqOf };
+}
+
+describe('SqliteLibrary', () => {
+  it('正常系: 1作品1行・新しいseqから降順・実取得時刻を保持・soleJpServiceは省略', () => {
+    const { lib, db } = setupDb();
+    lib.syncCatalog(catalog([work(1), work(2, { soleJpService: 'netflix', youtubeTrailerId: TRAILER }), work(3)]), T0 + 1000);
+    const page = lib.readPage(null, T0 + 1000);
+    expect(page.total).toBe(3);
+    expect(page.nextBefore).toBeNull();
+    expect(page.items.map((e) => e.work.key)).toEqual(['movie:3', 'movie:2', 'movie:1']);
+    expect(page.items.every((e) => e.sourceFetchedAt === new Date(T0).toISOString())).toBe(true);
+    expect(page.items[1]!.work.youtubeTrailerId).toBe(TRAILER);
+    expect('soleJpService' in page.items[1]!.work).toBe(false);
+    expect(JSON.stringify(page)).not.toContain('netflix');
+    // 既存テーブルを作らない・壊さない（別テーブルだけ）
+    const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((t) => t.name);
+    expect(tables).toContain('library_works');
+    expect(tables).not.toContain('coordinator_state');
+  });
+
+  it('同じ版の読み直しは書込み0・期限延長なし', () => {
+    const { lib, writes } = setupDb();
+    const c = catalog([work(1), work(2)]);
+    lib.syncCatalog(c, T0 + 1000);
+    expect(writes).toHaveLength(2);
+    lib.syncCatalog(c, T0 + 10 * DAY);
+    lib.syncCatalog(c, T0 + 20 * DAY);
+    expect(writes).toHaveLength(2);
+    expect(lib.readPage(null, T0 + 20 * DAY).items[0]!.sourceFetchedAt).toBe(new Date(T0).toISOString());
+  });
+
+  it('同じ系列の新しい版は新しい末尾分と予告付与の変更分だけ差分UPSERT（seqは安定）', () => {
+    const { lib, writes, seqOf } = setupDb();
+    const items = Array.from({ length: 10 }, (_, i) => work(i + 1));
+    lib.syncCatalog(catalog(items), T0 + 1000);
+    const s3 = seqOf('movie:3');
+    writes.length = 0;
+    const r1 = items.map((w) => (w.id === 3 ? { ...w, youtubeTrailerId: TRAILER } : w));
+    lib.syncCatalog(catalog([...r1, work(11), work(12)], `${BASE}.r1`), T0 + 2000);
+    expect(writes.sort()).toEqual(['INSERT', 'INSERT', 'UPDATE']);
+    expect(seqOf('movie:3')).toBe(s3);
+    expect(seqOf('movie:12')).toBeGreaterThan(seqOf('movie:10'));
+    const page = lib.readPage(null, T0 + 2000);
+    expect(page.total).toBe(12);
+    expect(page.items.find((e) => e.work.key === 'movie:3')!.work.youtubeTrailerId).toBe(TRAILER);
+    // 予告あり作品は変化なしなら書かない
+    writes.length = 0;
+    lib.syncCatalog(catalog([...r1, work(11), work(12)], `${BASE}.r2`), T0 + 3000);
+    expect(writes).toEqual([]);
+    // 古い版で巻き戻さない
+    lib.syncCatalog(catalog(items, BASE), T0 + 4000);
+    expect(lib.readPage(null, T0 + 4000).items.find((e) => e.work.key === 'movie:3')!.work.youtubeTrailerId).toBe(TRAILER);
+  });
+
+  it('新しい系列（実際の再取得）は取得時刻を進めるがseqは変えない。古い取得では戻さない', () => {
+    const { lib, seqOf } = setupDb();
+    lib.syncCatalog(catalog([work(1), work(2)]), T0 + 1000);
+    const s1 = seqOf('movie:1');
+    lib.syncCatalog(catalog([work(1), work(3)], BASE2, T0 + DAY), T0 + DAY + 1000);
+    expect(seqOf('movie:1')).toBe(s1);
+    const page = lib.readPage(null, T0 + DAY + 1000);
+    expect(page.total).toBe(3);
+    expect(page.items.find((e) => e.work.key === 'movie:1')!.sourceFetchedAt).toBe(new Date(T0 + DAY).toISOString());
+    expect(page.items.find((e) => e.work.key === 'movie:2')!.sourceFetchedAt).toBe(new Date(T0).toISOString());
+    lib.upsert([{ work: work(1, { title: '古い' }), sourceFetchedAt: new Date(T0).toISOString() }], T0 + DAY + 2000);
+    expect(lib.readPage(null, T0 + DAY + 2000).items.find((e) => e.work.key === 'movie:1')!.work.title).toBe('作品1');
+  });
+
+  it('重複: 入力内・再投入とも1行、件数も重複しない。不正作品・未来/不正時刻は捨てる', () => {
+    const { lib } = setupDb();
+    const at = new Date(T0).toISOString();
+    const r = lib.upsert(
+      [
+        { work: work(1), sourceFetchedAt: at },
+        { work: work(1), sourceFetchedAt: at },
+        { work: { ...work(2), key: 'movie:999' } as Work, sourceFetchedAt: at },
+        { work: work(3), sourceFetchedAt: 'yesterday' },
+        { work: work(4), sourceFetchedAt: new Date(T0 + DAY).toISOString() },
+      ],
+      T0 + 1000,
+    );
+    expect(r.inserted).toBe(1);
+    expect(lib.upsert([{ work: work(1), sourceFetchedAt: at }], T0 + 2000)).toEqual({ inserted: 0, updated: 0, skipped: 1 });
+    expect(lib.readPage(null, T0 + 2000).total).toBe(1);
+  });
+
+  it('期限: 元取得から150日で読取り対象外、掃除で削除し件数も減る。150日超の投入は拒否', () => {
+    const { lib, db } = setupDb();
+    lib.syncCatalog(catalog([work(1), work(2)]), T0 + 1000);
+    lib.syncCatalog(catalog([work(3)], BASE2, T0 + 10 * DAY), T0 + 10 * DAY);
+    const t = T0 + LIBRARY_RETENTION_MS;
+    const page = lib.readPage(null, t);
+    expect(page.total).toBe(1);
+    expect(page.items.map((e) => e.work.key)).toEqual(['movie:3']);
+    expect(lib.purge(t)).toBe(2);
+    expect((db.prepare('SELECT COUNT(*) AS n FROM library_works').get() as { n: number }).n).toBe(1);
+    expect(lib.readPage(null, t).total).toBe(1);
+    expect(lib.upsert([{ work: work(9), sourceFetchedAt: new Date(T0).toISOString() }], t).inserted).toBe(0);
+  });
+
+  it('1000件超も保持し、100件ずつnextBeforeで重複なく辿れる', () => {
+    const { lib } = setupDb();
+    const at = new Date(T0).toISOString();
+    lib.upsert(Array.from({ length: 1234 }, (_, i) => ({ work: work(i + 1), sourceFetchedAt: at })), T0 + 1000);
+    const seen = new Set<string>();
+    let before: number | null = null;
+    let pages = 0;
+    for (;;) {
+      const p = lib.readPage(before, T0 + 1000);
+      expect(p.total).toBe(1234);
+      expect(p.items.length).toBeLessThanOrEqual(LIBRARY_PAGE_LIMIT);
+      for (const e of p.items) seen.add(e.work.key);
+      pages++;
+      if (p.nextBefore === null) break;
+      before = p.nextBefore;
+    }
+    expect(pages).toBe(13);
+    expect(seen.size).toBe(1234);
+    expect(lib.readPage(null, T0 + 1000).items[0]!.work.key).toBe('movie:1234');
+  });
+
+  it('1ページは1MiB以内（大きい作品で途中で切り、続きはnextBefore）', () => {
+    const { lib } = setupDb();
+    const at = new Date(T0).toISOString();
+    const big = 'あ'.repeat(4000);
+    lib.upsert(Array.from({ length: 150 }, (_, i) => ({ work: work(i + 1, { overview: big, title: 'い'.repeat(300) }), sourceFetchedAt: at })), T0 + 1000);
+    const p = lib.readPage(null, T0 + 1000);
+    expect(new TextEncoder().encode(JSON.stringify(p)).byteLength).toBeLessThanOrEqual(LIBRARY_MAX_PAGE_BYTES);
+    expect(p.items.length).toBeLessThan(LIBRARY_PAGE_LIMIT);
+    expect(p.nextBefore).not.toBeNull();
+    const next = lib.readPage(p.nextBefore, T0 + 1000);
+    expect(next.items[0]!.work.id).toBe(p.items[p.items.length - 1]!.work.id - 1);
+  });
+
+  it('壊れた行は出力せず飛ばす', () => {
+    const { lib, db } = setupDb();
+    lib.syncCatalog(catalog([work(1), work(2)]), T0 + 1000);
+    db.prepare("UPDATE library_works SET work = '<script>' WHERE wkey = 'movie:2'").run();
+    const p = lib.readPage(null, T0 + 1000);
+    expect(p.items.map((e) => e.work.key)).toEqual(['movie:1']);
+  });
+});
+
+describe('parseLibraryQuery', () => {
+  it('初回はクエリなし、beforeは正の整数だけ（厳密）', () => {
+    expect(parseLibraryQuery('')).toBeNull();
+    expect(parseLibraryQuery('?before=1')).toBe(1);
+    expect(parseLibraryQuery('?before=9007199254740991')).toBe(9007199254740991);
+    for (const s of ['?', '?before=', '?before=0', '?before=01', '?before=-1', '?before=1.5', '?before=1e3', '?before=1&x=1', '?x=1', '?before=1&before=2', '?before=99999999999999999', '?before=%31']) {
+      expect(parseLibraryQuery(s), s).toBeUndefined();
+    }
+  });
+});
+
+describe('CloudRefillと長期DB', () => {
+  const ST = Date.parse('2026-12-17T04:40:00Z');
+  const SEED: RefillSeed = {
+    version: BASE, animationGenreId: 16, expiresAtMs: T0 + 3 * DAY,
+    cursors: { movie: { nextPage: 4, done: false }, tv: { nextPage: 4, done: false }, animeMovie: { nextPage: 3, done: false }, animeTv: { nextPage: 3, done: false } },
+  };
+  function setup(library: LibraryPort | undefined, enabled = true) {
+    const store = createMemoryStore();
+    store.transaction((tx) => tx.put(KEYS.refillSeed, SEED));
+    let clock = ST + 1000;
+    const calls: TmdbRequest[] = [];
+    const adapter: TmdbAdapter = {
+      execute: (async (req: TmdbRequest) => {
+        calls.push(req);
+        clock += 300;
+        if (req.kind !== 'providersAndTrailer') throw new Error('unexpected');
+        return { ok: true, value: { mediaType: req.mediaType, id: req.id, youtubeTrailerId: TRAILER, watchProviders: null } };
+      }) as TmdbAdapter['execute'],
+    };
+    let kvBody = JSON.stringify(catalog(Array.from({ length: 6 }, (_, i) => work(i + 1))));
+    const meta = { schemaVersion: 1, version: BASE, jobDateJst: '2026-12-17', region: 'JP', sourceFetchedAt: catalog([]).sourceFetchedAt, freshUntil: catalog([]).freshUntil, expiresAt: catalog([]).expiresAt, byteLength: 10 };
+    let metaNow: unknown = meta;
+    const r = new CloudRefill({
+      store,
+      now: () => clock,
+      gate: { enabled, verifyDate: null },
+      createAdapter: () => adapter,
+      readBase: async () => kvBody,
+      kvGetMetadata: async () => metaNow,
+      kvPut: async (_k, v, o) => {
+        kvBody = v;
+        metaNow = o.metadata;
+      },
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      ...(library !== undefined ? { library } : {}),
+    });
+    return { r, calls, store };
+  }
+
+  it('毎5分のenrichで現在のカタログと予告付与後の版を取り込む（上流は従来どおり）', async () => {
+    const { lib } = setupDb();
+    const { r, calls } = setup(lib);
+    const out = await r.enrich(ST);
+    expect(out.kind).toBe('enriched');
+    expect(calls).toHaveLength(4);
+    const page = lib.readPage(null, ST + DAY);
+    expect(page.total).toBe(6);
+    expect(page.items.filter((e) => e.work.youtubeTrailerId === TRAILER)).toHaveLength(4);
+  });
+
+  it('長期DBが毎回障害でもenrichの結果は変わらない', async () => {
+    const broken: LibraryPort = {
+      syncCatalog: vi.fn(() => {
+        throw new Error('db down');
+      }),
+      upsert: vi.fn(() => {
+        throw new Error('db down');
+      }),
+      purge: vi.fn(() => {
+        throw new Error('db down');
+      }),
+    };
+    const a = setup(broken);
+    const b = setup(undefined);
+    const oa = await a.r.enrich(ST);
+    const ob = await b.r.enrich(ST);
+    expect(oa).toEqual(ob);
+    expect(broken.syncCatalog).toHaveBeenCalled();
+    expect(a.store.dump()).toEqual(b.store.dump());
+  });
+
+  it('上流を使えない枠（予算・429待機）でも取り込みだけは進む（上流0）', async () => {
+    const { lib } = setupDb();
+    const { r, calls, store } = setup(lib);
+    store.transaction((tx) => tx.put(KEYS.notBefore, ST + DAY));
+    expect(await r.enrich(ST)).toEqual({ kind: 'skip', reason: 'rate_limited' });
+    expect(calls).toHaveLength(0);
+    expect(lib.readPage(null, ST).total).toBe(6);
+  });
+});
+
+// worker/index.tsはCloudflare型で検査するため型なし動的import（worker.test.tsと同じ）。
+const WORKER_ENTRY = '../worker/index.ts';
+interface WorkerModule {
+  handleFetch(request: Request, env: unknown): Promise<Response>;
+}
+const load = async (): Promise<WorkerModule> => (await import(/* @vite-ignore */ WORKER_ENTRY)) as WorkerModule;
+
+describe('GET /api/library', () => {
+  function env(res: () => Promise<Response>) {
+    const stubFetch = vi.fn(async (_input: string, _init: RequestInit) => res());
+    const kvGet = vi.fn(async () => ({ value: null, metadata: null }));
+    return {
+      env: { CATALOG_KV: { getWithMetadata: kvGet }, CATALOG_COORDINATOR: { idFromName: (n: string) => ({ n }), get: () => ({ fetch: stubFetch }) } },
+      stubFetch,
+      kvGet,
+    };
+  }
+  const body = { total: 1, items: [{ work: work(1), sourceFetchedAt: new Date(T0).toISOString() }], nextBefore: null };
+  const upstream = vi.fn(async () => new Response('should not be called'));
+  vi.stubGlobal('fetch', upstream);
+
+  it('初回・beforeありを同一DOの内部読取りルートへ検証済み値だけで転送（APIキー不要・上流0）', async () => {
+    const w = await load();
+    const m = env(async () => new Response(JSON.stringify(body), { status: 200 }));
+    const r1 = await w.handleFetch(new Request('https://x.test/api/library'), m.env);
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get('Content-Type')).toContain('application/json');
+    expect(r1.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(await r1.json()).toEqual(body);
+    expect(m.stubFetch.mock.calls[0]![0]).toBe(`https://coordinator.internal${LIBRARY_PATH}`);
+    expect(m.stubFetch.mock.calls[0]![1].method).toBe('GET');
+    expect(m.stubFetch.mock.calls[0]![1].headers).toEqual({});
+    await w.handleFetch(new Request('https://x.test/api/library?before=123', { headers: { Authorization: 'x', [LIBRARY_BEFORE_HEADER]: '5' } }), m.env);
+    expect(m.stubFetch.mock.calls[1]![1].headers).toEqual({ [LIBRARY_BEFORE_HEADER]: '123' });
+    expect(upstream).not.toHaveBeenCalled();
+    expect(m.kvGet).not.toHaveBeenCalled();
+  });
+
+  it('不正なbefore・余分なクエリは400、GET以外は405（DOへ送らない）', async () => {
+    const w = await load();
+    const m = env(async () => new Response('{}', { status: 200 }));
+    for (const q of ['?before=', '?before=0', '?before=abc', '?page=1', '?before=1&before=2']) {
+      expect((await w.handleFetch(new Request(`https://x.test/api/library${q}`), m.env)).status, q).toBe(400);
+    }
+    expect((await w.handleFetch(new Request('https://x.test/api/library', { method: 'POST' }), m.env)).status).toBe(405);
+    expect(m.stubFetch).not.toHaveBeenCalled();
+  });
+
+  it('DO障害は503（Retry-After）。/api/catalogには影響しない', async () => {
+    const w = await load();
+    const m = env(async () => {
+      throw new Error('down');
+    });
+    const r = await w.handleFetch(new Request('https://x.test/api/library'), m.env);
+    expect(r.status).toBe(503);
+    expect(r.headers.get('Retry-After')).toBe('60');
+    const m2 = env(async () => new Response('x', { status: 500 }));
+    expect((await w.handleFetch(new Request('https://x.test/api/library'), m2.env)).status).toBe(503);
+    const c = await w.handleFetch(new Request('https://x.test/api/catalog'), m.env);
+    expect(c.status).toBe(503); // 有効版なし（KVのみ）＝従来どおり
+    expect(m.kvGet).toHaveBeenCalled();
+  });
+});

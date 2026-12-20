@@ -7,11 +7,14 @@ import {
   CRON_ENRICH_PATH,
   CRON_REFILL_PATH,
   LAZY_REGISTER_PATH,
+  LIBRARY_BEFORE_HEADER,
+  LIBRARY_PATH,
   REFILL_PATH,
   SCHEDULED_TIME_HEADER,
   readGate,
   type Env,
 } from './durable-object';
+import { parseLibraryQuery } from './library';
 import { readCatalog } from './read-catalog';
 import { handleSharePage } from './share-page';
 import { toJstDate } from '../src/domain/time';
@@ -118,10 +121,40 @@ async function handleRefill(request: Request, env: FetchEnv): Promise<Response> 
   return new Response(res.status === 204 ? null : res.body, { status: res.status, headers });
 }
 
+/**
+ * GET /api/library[?before=数字]。長期作品DBの読取り専用ページ（新しいseqから降順・上流0・APIキー不要）。
+ * 検証済みのbeforeだけを固定DOの内部ルートへヘッダーで渡す（元のquery・ヘッダー・本文は渡さない）。
+ */
+async function handleLibrary(request: Request, env: FetchEnv): Promise<Response> {
+  if (request.method !== 'GET') return json(405, { error: 'method_not_allowed' }, { Allow: 'GET' });
+  const before = parseLibraryQuery(new URL(request.url).search);
+  if (before === undefined) return json(400, { error: 'invalid_request' });
+  const ns = env.CATALOG_COORDINATOR;
+  if (ns === undefined) return json(503, { error: 'library_unavailable' }, { 'Retry-After': '60' });
+  let res: Response;
+  try {
+    res = await stubOf(ns).fetch(`https://coordinator.internal${LIBRARY_PATH}`, {
+      method: 'GET',
+      headers: before === null ? {} : { [LIBRARY_BEFORE_HEADER]: String(before) },
+    });
+  } catch {
+    return json(503, { error: 'library_unavailable' }, { 'Retry-After': '60' });
+  }
+  if (res.status !== 200) {
+    await res.body?.cancel().catch(() => {});
+    return json(res.status === 400 ? 400 : 503, { error: res.status === 400 ? 'invalid_request' : 'library_unavailable' }, res.status === 400 ? {} : { 'Retry-After': '60' });
+  }
+  return new Response(res.body, {
+    status: 200,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
+  });
+}
+
 export async function handleFetch(request: Request, env: FetchEnv, ctx?: WaitCtx): Promise<Response> {
   const { pathname } = new URL(request.url);
   if (pathname === '/api/catalog') return handleCatalog(request, env, ctx);
   if (pathname === '/api/refill') return handleRefill(request, env);
+  if (pathname === '/api/library') return handleLibrary(request, env);
   if (pathname === '/api' || pathname.startsWith('/api/')) return json(404, { error: 'not_found' });
   // 作品別共有ページ。KV読取りのみ（DO・更新・上流なし）。
   if (pathname.startsWith('/share/')) return handleSharePage(request, { kv: env.CATALOG_KV, now: () => Date.now() });

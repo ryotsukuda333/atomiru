@@ -43,6 +43,7 @@ import {
 import { candidateKeys, checkKvMetadata } from './read-catalog';
 import { soleJpServiceFromWatchProviders, type TmdbAdapter } from './tmdb-adapter';
 import { catalogKvKey, type CatalogKvMetadata, type KvReadPort } from './types';
+import type { LibraryPort } from './library';
 
 export const REFILL_PATH = '/internal/refill';
 /** Cron（scheduled）からDO binding経由でだけ呼ぶ内部ルート。公開ルートは無い。 */
@@ -170,6 +171,11 @@ export interface CloudRefillDeps {
   readonly sleep: (ms: number) => Promise<void>;
   /** Cron用。KVの有効版の有無（未指定はunknown=登録しない）。 */
   readonly probeKv?: () => Promise<KvProbe>;
+  /**
+   * 任意。長期作品DB。毎5分の予告付与・毎時Cronで最新版を解決したときに差分取り込みする。
+   * 次タスクで毎時追加した新作品だけを upsert で別途投入できる。障害は握りつぶす（現行サイトを維持）。
+   */
+  readonly library?: LibraryPort;
 }
 
 export interface RefillReply {
@@ -318,6 +324,25 @@ export class CloudRefill {
     return p;
   }
 
+  /** 長期DBへ差分取り込み（任意・失敗しても何もしない）。 */
+  private syncLibrary(catalog: Catalog | string | null): void {
+    const lib = this.deps.library;
+    if (lib === undefined || catalog === null) return;
+    try {
+      let cat: Catalog;
+      if (typeof catalog === 'string') {
+        const p = parseCatalogJson(catalog);
+        if (!p.ok) return;
+        cat = p.catalog;
+      } else cat = catalog;
+      const now = this.deps.now();
+      lib.syncCatalog(cat, now);
+      lib.purge(now);
+    } catch {
+      // 長期DBの障害は現行の補充・付与に影響させない。
+    }
+  }
+
   /** 現在のKV有効版と、DO状態/seedから決まる最新の累積版（無ければnull）。 */
   private async resolveLatest(): Promise<Resolved> {
     const { store } = this.deps;
@@ -389,6 +414,7 @@ export class CloudRefill {
 
     const resolved = await this.resolveLatest();
     if (resolved.kind !== 'ok' || resolved.latest === null) return { kind: 'skip', reason: 'no_latest' };
+    this.syncLibrary(resolved.latest.body);
     // 今日（JST）中に期限が来る版なら、次の初回バッチ用に未使用18回だけ残して続ける。
     if (expiresBeforeNextJstMidnight(resolved.latest.expiresAtMs, now) && usedNormal >= normalCap(reserve, true)) {
       return { kind: 'skip', reason: 'expiring_reserve' };
@@ -396,6 +422,7 @@ export class CloudRefill {
     // カタログ満杯なら上流を使わない。
     if (catalogFull(resolved.latest.body)) return { kind: 'skip', reason: 'catalog_full' };
     const reply = await this.handle(resolved.latest.version, 'all', null, { reserveNormal: reserve, cron: true });
+    if (reply.status === 200 && reply.body !== undefined) this.syncLibrary(reply.body);
     return { kind: 'refill', reply };
   }
 
@@ -614,7 +641,14 @@ export class CloudRefill {
       if (enrichUsed(tx, toJstDate(now)) >= ENRICH_DAILY_LIMIT) return 'budget';
       return null;
     });
-    if (blocked !== null) return skip(blocked);
+    if (blocked !== null) {
+      // 上流を使えない枠でも、長期DBへの取り込み（KV読取りのみ）は進める。
+      if (this.deps.library !== undefined) {
+        const r = await this.resolveLatest().catch(() => null);
+        if (r?.kind === 'ok' && r.latest !== null) this.syncLibrary(r.latest.body);
+      }
+      return skip(blocked);
+    }
 
     const resolved = await this.resolveLatest();
     if (resolved.kind !== 'ok' || resolved.latest === null) return skip('no_latest');
@@ -625,6 +659,7 @@ export class CloudRefill {
     const next = nextRefillVersion(latest.version);
     if (!parsed.ok || series === null || next === null) return skip('invalid_base');
     const base = parsed.catalog;
+    this.syncLibrary(base);
 
     const stored = store.transaction((tx) => tx.get(ENRICH_PROGRESS_KEY) as EnrichProgress | undefined);
     const progress: EnrichProgress =
@@ -730,7 +765,10 @@ export class CloudRefill {
       tx.put(ENRICH_PROGRESS_KEY, progress);
       return true;
     });
-    if (saved && out !== null) await this.publishKv(out.catalog, out.body, latest.expiresAtMs);
+    if (saved && out !== null) {
+      await this.publishKv(out.catalog, out.body, latest.expiresAtMs);
+      this.syncLibrary(out.catalog);
+    }
     return { kind: 'enriched', checked, changed: saved ? changed : 0, stopped };
   }
 
