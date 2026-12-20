@@ -8,7 +8,7 @@
 // Cloudflare型に依存しない構造型だけを使う（tests/はブラウザー側tsconfigでも型検査されるため）。
 import { parseIsoDateTime } from '../src/domain/time';
 import type { Catalog, Work } from '../src/domain/types';
-import { MAX_CATALOG_BYTES, utf8ByteLength, validateCatalog } from '../src/domain/validate';
+import { MAX_CATALOG_BYTES, isYoutubeTrailerId, utf8ByteLength, validateCatalog } from '../src/domain/validate';
 import { parseRefillVersion } from './refill';
 
 export const LIBRARY_PATH = '/internal/library';
@@ -94,6 +94,16 @@ function fetchedMs(iso: string, now: number): number | null {
   if (t > now + MAX_FUTURE_SKEW_MS) return null;
   if (!(now - t < LIBRARY_RETENTION_MS)) return null;
   return t;
+}
+
+/** 保存済み行の有効な予告ID（無ければnull）。 */
+function storedTrailer(json: string): string | null {
+  try {
+    const v = (JSON.parse(json) as { youtubeTrailerId?: unknown }).youtubeTrailerId;
+    return isYoutubeTrailerId(v) ? v : null;
+  } catch {
+    return null;
+  }
 }
 
 interface SyncMarker {
@@ -239,6 +249,14 @@ export class SqliteLibrary implements LibraryPort {
         );
         inserted++;
         continue;
+      }
+      // Discoverの再発見は予告を持たない。保存済みの予告IDは引き継ぐ（予告の付与・更新は別処理）。
+      if (e.work.youtubeTrailerId === undefined && e.ms >= cur.ms) {
+        const kept = storedTrailer(cur.json);
+        if (kept !== null) {
+          e.work = { ...e.work, youtubeTrailerId: kept };
+          e.json = JSON.stringify(e.work);
+        }
       }
       // 実取得が新しい場合だけ時刻を進める。同じ取得なら内容差分だけ書く（期限は延ばさない）。
       if (e.ms > cur.ms || (e.ms === cur.ms && e.json !== cur.json)) {

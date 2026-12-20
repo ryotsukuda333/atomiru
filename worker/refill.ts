@@ -10,8 +10,11 @@ import type { MediaType } from '../src/domain/types';
 
 /** 1回のrefillで呼ぶDiscoverの上限。 */
 export const MAX_DISCOVER_PER_REFILL = 3;
-/** 1枠で辿るページの上限（TMDBの上限500より十分小さく、無限要求を防ぐ）。 */
-export const MAX_SLOT_PAGE = 100;
+/**
+ * 1枠で辿るページの上限（TMDB Discoverの上限500）。実際はmin(500, totalPages)まで系列を通して進み、
+ * 末尾に達した枠はその系列では呼ばず（done）、次の系列（翌日の初回版）でpage1から循環する。
+ */
+export const MAX_SLOT_PAGE = 500;
 
 export const SLOT_ORDER: readonly SlotName[] = ['movie', 'tv', 'animeMovie', 'animeTv'];
 
@@ -199,6 +202,10 @@ export interface SoleLookup {
   readonly youtubeTrailerId?: string | null;
 }
 
+/**
+ * normalized: 今回取得したページを正規化した全作品（既存カタログとの重複除外・1000件/1MiBの切捨て前）。
+ * 長期DBへの保存用（取りこぼし防止）。上流を呼ばなかった・正規化できなかった場合は省略。
+ */
 export type RefillResult =
   | {
       readonly kind: 'catalog';
@@ -207,15 +214,17 @@ export type RefillResult =
       readonly cursors: RefillCursors;
       readonly added: number;
       readonly calls: number;
+      readonly normalized?: readonly Work[];
     }
   /** 追加できる作品が無い（終端・上限・新規0件）。 */
-  | { readonly kind: 'exhausted'; readonly cursors: RefillCursors; readonly calls: number }
+  | { readonly kind: 'exhausted'; readonly cursors: RefillCursors; readonly calls: number; readonly normalized?: readonly Work[] }
   | {
       readonly kind: 'error';
       readonly reason: 'invalid_base' | 'expired' | 'budget' | 'rate_limited' | 'upstream' | 'invalid_output';
       readonly cursors: RefillCursors;
       readonly calls: number;
       readonly retryAt?: number;
+      readonly normalized?: readonly Work[];
     };
 
 /** 1〜10個・正の安全整数・重複なしのときだけ配列を返す。 */
@@ -305,6 +314,7 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
   // 2) 新ページだけを既存のbuilderで正規化（分類・除外・評価の扱いは初回と同じ）。
   const existing = new Set<WorkKey>(base.items.map((w) => w.key));
   let fresh: Work[] = [];
+  let normalized: Work[] = [];
   if (pages.size > 0) {
     const fetched = Date.parse(base.sourceFetchedAt);
     const built = await buildCatalog({
@@ -317,7 +327,10 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
       slots: SLOT_ORDER.filter((s) => pages.has(s)).map((s) => ({ slot: s, pages: pages.get(s) ?? [] })),
       maxItems: MAX_ITEMS,
     });
-    if (built.ok) fresh = built.catalog.items.filter((w) => !existing.has(w.key));
+    if (built.ok) {
+      normalized = [...built.catalog.items];
+      fresh = normalized.filter((w) => !existing.has(w.key));
+    }
     else if (built.reason !== 'empty') return err('invalid_output');
   }
 
@@ -333,16 +346,17 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
     items.push(w);
   }
   const added = items.length - base.items.length;
+  const norm = normalized.length > 0 ? { normalized } : {};
   if (added === 0) {
-    if (failure !== null) return { ...failure, cursors: snapshot(), calls };
-    return { kind: 'exhausted', cursors: snapshot(), calls };
+    if (failure !== null) return { ...failure, cursors: snapshot(), calls, ...norm };
+    return { kind: 'exhausted', cursors: snapshot(), calls, ...norm };
   }
 
   const catalog: Catalog = { ...base, version: next, items };
   const body = JSON.stringify(catalog);
   const check = parseCatalogJson(body);
-  if (!check.ok || utf8ByteLength(body) > MAX_CATALOG_BYTES) return err('invalid_output');
-  const plain: RefillResult = { kind: 'catalog', catalog: check.catalog, body, cursors: snapshot(), added, calls };
+  if (!check.ok || utf8ByteLength(body) > MAX_CATALOG_BYTES) return { ...err('invalid_output'), ...norm } as RefillResult;
+  const plain: RefillResult = { kind: 'catalog', catalog: check.catalog, body, cursors: snapshot(), added, calls, ...norm };
 
   // 4) 任意: 新規の先頭1作品だけ単社判定（失敗・省略でも通常補充はそのまま返す）。
   if (input.lookupSole === undefined || failure !== null) return plain;
@@ -367,5 +381,5 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
   const body2 = JSON.stringify({ ...catalog, items: tagged } satisfies Catalog);
   const check2 = parseCatalogJson(body2);
   if (!check2.ok || utf8ByteLength(body2) > MAX_CATALOG_BYTES) return plain;
-  return { kind: 'catalog', catalog: check2.catalog, body: body2, cursors: snapshot(), added, calls };
+  return { kind: 'catalog', catalog: check2.catalog, body: body2, cursors: snapshot(), added, calls, ...norm };
 }

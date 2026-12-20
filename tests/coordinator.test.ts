@@ -17,6 +17,7 @@ import {
   type PublishRecord,
   type StoreTx,
   type VerifySamplePlan,
+  MAX_CURSOR_PAGE,
   MAX_LIVE_EXECUTION_MS,
   MAX_WORK_STATE_BYTES,
 } from '../worker/coordinator';
@@ -385,13 +386,31 @@ describe('cursor', () => {
     expect(cursors(env)).toEqual({ movie: 3, tv: 1, animeMovie: 1, animeTv: 5 });
   });
 
-  it('cursorが25を超えないよう循環する', async () => {
+  it('cursorは25で巻き戻さず、毎時補充で進んだ位置から初回ジョブが引き継ぐ', async () => {
+    expect(MAX_CURSOR_PAGE).toBe(500);
     const env = setup(tmdbHandler({ totalPages: () => 100 }));
     env.store.transaction((tx) => tx.put(KEYS.cursor('movie'), { nextPage: 24 }));
+    env.store.transaction((tx) => tx.put(KEYS.cursor('tv'), { nextPage: 120 })); // 旧上限25超・totalPages超
     const c = env.make();
     await drain(env, c, c.register());
-    expect(discoverPages(env, 'movie')).toEqual([24, 25, 1]);
-    expect(cursors(env).movie).toBe(2);
+    expect(discoverPages(env, 'movie')).toEqual([24, 25, 26]);
+    expect(cursors(env).movie).toBe(27);
+    expect(discoverPages(env, 'tv')[0]).toBe(120);
+  });
+
+  it('min(500, totalPages)の末尾の次はpage1へ循環する', async () => {
+    const env = setup(tmdbHandler({ totalPages: (s) => (s === 'movie' ? 1000 : 60) }));
+    env.store.transaction((tx) => {
+      tx.put(KEYS.cursor('movie'), { nextPage: 499 });
+      tx.put(KEYS.cursor('tv'), { nextPage: 59 });
+      tx.put(KEYS.cursor('animeTv'), { nextPage: 501 }); // 上限超の不正値は1から
+    });
+    const c = env.make();
+    await drain(env, c, c.register());
+    expect(discoverPages(env, 'movie')).toEqual([499, 500, 1]);
+    expect(discoverPages(env, 'tv')).toEqual([59, 60, 1]);
+    expect(discoverPages(env, 'animeTv')).toEqual([1, 2]);
+    expect(cursors(env)).toMatchObject({ movie: 2, tv: 2 });
   });
 
   it('正常200の範囲縮小は枠を終えて翌日cursor1、補充取得なしで公開', async () => {

@@ -42,7 +42,11 @@ export const RETRY_DELAY_MS = 2000;
 export const RETRY_JITTER_MS = 1000;
 export const WORK_TTL_MS = 72 * 60 * 60 * 1000;
 export const HISTORY_DAYS = 7;
-export const MAX_CURSOR_PAGE = 25;
+/**
+ * 通常cursorの上限（TMDB Discoverの上限500）。初回ジョブ・毎時補充とも系列を通して
+ * min(500, totalPages)まで進め、末尾の次はpage1へ循環する（旧25での強制巻戻しはしない）。
+ */
+export const MAX_CURSOR_PAGE = 500;
 /** KV expirationの残りがこれ未満なら書かない。 */
 export const MIN_KV_EXPIRATION_REMAINING_MS = 60_000;
 export const SLOT_ORDER: readonly SlotName[] = ['movie', 'tv', 'animeMovie', 'animeTv'];

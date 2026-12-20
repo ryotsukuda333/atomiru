@@ -343,6 +343,26 @@ export class CloudRefill {
     }
   }
 
+  /**
+   * Discoverで実際に取得・正規化した作品を長期DBへ（任意・失敗しても何もしない）。
+   * 時刻は成功した最も早い送信時刻。既存カタログ由来の予告IDは引き継ぐ（Discoverは予告を持たない）。
+   */
+  private saveDiscovered(works: readonly Work[] | undefined, fetchedAt: number | null, base: Catalog): void {
+    const lib = this.deps.library;
+    if (lib === undefined || works === undefined || works.length === 0 || fetchedAt === null) return;
+    try {
+      const at = new Date(fetchedAt).toISOString();
+      const known = new Map(base.items.map((w) => [w.key, w] as const));
+      const entries = works.map((w) => {
+        const trailer = known.get(w.key)?.youtubeTrailerId;
+        return { work: w.youtubeTrailerId === undefined && trailer !== undefined ? { ...w, youtubeTrailerId: trailer } : w, sourceFetchedAt: at };
+      });
+      lib.upsert(entries, this.deps.now());
+    } catch {
+      // 長期DBの障害は現行の補充に影響させない。
+    }
+  }
+
   /** 現在のKV有効版と、DO状態/seedから決まる最新の累積版（無ければnull）。 */
   private async resolveLatest(): Promise<Resolved> {
     const { store } = this.deps;
@@ -419,8 +439,8 @@ export class CloudRefill {
     if (expiresBeforeNextJstMidnight(resolved.latest.expiresAtMs, now) && usedNormal >= normalCap(reserve, true)) {
       return { kind: 'skip', reason: 'expiring_reserve' };
     }
-    // カタログ満杯なら上流を使わない。
-    if (catalogFull(resolved.latest.body)) return { kind: 'skip', reason: 'catalog_full' };
+    // カタログ満杯: 長期DBがあれば同じ予約経由でDiscover（最大3）を行いDBにだけ保存する（短期版は維持）。
+    if (catalogFull(resolved.latest.body) && this.deps.library === undefined) return { kind: 'skip', reason: 'catalog_full' };
     const reply = await this.handle(resolved.latest.version, 'all', null, { reserveNormal: reserve, cron: true });
     if (reply.status === 200 && reply.body !== undefined) this.syncLibrary(reply.body);
     return { kind: 'refill', reply };
@@ -449,8 +469,11 @@ export class CloudRefill {
     if (!parsedLatest.ok) return { status: 503, error: 'refill_unavailable', retryAfterSec: 60 };
     const base: Catalog = parsedLatest.catalog;
     if (!this.deps.gate.enabled) return { status: 503, error: 'upstream_disabled' };
-    // 満杯なら上流・予算を使わず追加なし。
-    if (base.items.length >= MAX_ITEMS) return { status: 204 };
+    // 満杯なら上流・予算を使わず追加なし。ただし長期DBがある毎時Cron（全種類・ジャンルなし）だけは
+    // 未取得ページの開拓を続け、結果をDBにだけ保存する（短期版・r番号は維持し、cursorだけ進める）。
+    const libraryOnly =
+      base.items.length >= MAX_ITEMS && cron && this.deps.library !== undefined && genre === undefined && filter === 'all';
+    if (base.items.length >= MAX_ITEMS && !libraryOnly) return { status: 204 };
 
     const pre = store.transaction((tx): RefillReply | null => {
       const now = this.deps.now();
@@ -471,6 +494,8 @@ export class CloudRefill {
 
     let adapter: TmdbAdapter | null = null;
     let expiringAt: number | null = null;
+    /** 成功したDiscoverの最も早い送信時刻（長期DBの実取得時刻。推測で後ろへ延ばさない）。 */
+    let fetchedAt: number | null = null;
     /** 最短送信間隔を守って待つ（直列化しているのでここで待ってよい）。 */
     const pace = async (): Promise<void> => {
       const wait = store.transaction((tx) => num(tx, KEYS.lastSendAt) + MIN_SEND_INTERVAL_MS - this.deps.now());
@@ -510,6 +535,7 @@ export class CloudRefill {
       await pace();
       const reserved = reserveSend(false);
       if (reserved !== null) return reserved;
+      const sentAt = this.deps.now();
       let out;
       try {
         adapter ??= this.deps.createAdapter();
@@ -524,7 +550,10 @@ export class CloudRefill {
       } catch {
         return { ok: false, reason: 'upstream' };
       }
-      if (out.ok) return { ok: true, page: out.value };
+      if (out.ok) {
+        fetchedAt = fetchedAt === null ? sentAt : Math.min(fetchedAt, sentAt);
+        return { ok: true, page: out.value };
+      }
       if (out.error.kind === 'rate_limited') return { ok: false, reason: 'rate_limited', retryAt: backoff(out.error.retryAt) };
       return { ok: false, reason: 'upstream' };
     };
@@ -545,7 +574,8 @@ export class CloudRefill {
     }
 
     const result = await refillCatalog({
-      base,
+      // DB専用: 既存作品を空にして件数上限で止めずにDiscoverする（出力カタログは使わない）。
+      base: libraryOnly ? { ...base, items: [] } : base,
       filter,
       cursors,
       ...(genre !== undefined ? { genreId: genre } : {}),
@@ -553,6 +583,9 @@ export class CloudRefill {
       now: this.deps.now(),
       discover,
     });
+
+    // 正規化した全作品を1000件/1MiBの切捨て前に長期DBへ（実取得時刻。既存作品の再発見は時刻だけ進む）。
+    this.saveDiscovered(result.normalized, fetchedAt, base);
 
     const cur = latest;
     const saved = store.transaction((tx): boolean => {
@@ -569,7 +602,7 @@ export class CloudRefill {
         return true;
       }
       const next: RefillState =
-        result.kind === 'catalog'
+        result.kind === 'catalog' && !libraryOnly
           ? { ...cur, version: result.catalog.version, body: result.body, cursors: result.cursors }
           : { ...cur, cursors: result.cursors };
       tx.put(KEYS.refillState, next);
@@ -583,6 +616,7 @@ export class CloudRefill {
       return true;
     });
 
+    if (libraryOnly && result.kind !== 'error') return { status: 204 }; // 短期版は変えない
     if (result.kind === 'catalog') {
       if (saved) await this.publishKv(result.catalog, result.body, cur.expiresAtMs);
       return { status: 200, body: result.body };
