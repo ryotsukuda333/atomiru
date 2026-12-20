@@ -36,6 +36,7 @@ import { FirstSwipeHint, firstHintElement } from './first-hint';
 import {
   SHOW_ACTIONS_CLASS,
   TRAILER_MODE_EVENT,
+  canAutoplayTrailer,
   defaultPrefStorage,
   readPosterZoom,
   readShowActions,
@@ -46,6 +47,7 @@ import {
   type TrailerMode,
 } from './action-pref';
 import { openDraw } from './draw';
+import { TrailerController, defaultTrailerEnv, navigatorConnection, trailerAllowed, type TrailerTarget } from './trailer';
 import { onFontsLoaded } from './fonts';
 import { icon, serviceBadge, tmdbFilmIcon } from './icons';
 import {
@@ -196,6 +198,8 @@ export class App {
   private posterZoom = readPosterZoom(defaultPrefStorage());
   /** YouTube予告編の自動再生モード（メニューで変更。再生側はTRAILER_MODE_EVENTで追従する）。 */
   private trailerMode: TrailerMode = readTrailerMode(defaultPrefStorage());
+  /** 「探す」現在カードの予告編（常に最大1つ。対象外・3秒未満はYouTubeへ通信しない）。 */
+  private readonly trailer = new TrailerController(defaultTrailerEnv((t) => this.trailerAllowedFor(t)));
   /** 直近に描いた現在カードのポスター（再オン時にその場で開始するため）。 */
   private posterPushCurrent: { readonly key: WorkKey; readonly poster: HTMLElement } | null = null;
   /** 次の1枚だけのポスター先読み（既存のポスターCDNのみ・上流APIは呼ばない）。同じURLは重ねない。 */
@@ -911,6 +915,8 @@ export class App {
       this.announce(this.errorText({ code: 'limit' }));
       return;
     }
+    // 判断の確定で予告編を破棄（スワイプ開始時はカード側の監視で既に破棄済み）。
+    this.trailer.detach();
     const status: DecisionStatus = decision === 'save' ? 'saved' : 'skipped';
     const title = this.works.get(key)?.title || '作品名未登録';
     this.setBusy(true, '保存中…');
@@ -1274,6 +1280,7 @@ export class App {
       return;
     }
     const storage = this.storage;
+    this.trailer.stop();
     openSettings({
       opener: this.settingsButton,
       storage,
@@ -1388,6 +1395,8 @@ export class App {
 
     this.unbindGesture?.();
     this.unbindGesture = null;
+    // 再描画では予告編を必ず破棄してポスターに戻す（現在カードなら renderCard で登録し直す）。
+    this.trailer.detach();
     const booting = this.booting;
     // 初期HTMLと同じ要素・位置の「読み込み中」。ヘッダー・下部帯は.bootingで隠す。
     this.root.classList.toggle('booting', booting);
@@ -1687,6 +1696,7 @@ export class App {
   }
 
   private openInfo(page: InfoPage, opener: HTMLElement, closeSettings?: () => void): void {
+    this.trailer.stop();
     openInfo(
       {
         opener,
@@ -1817,6 +1827,31 @@ export class App {
     this.trailerMode = mode;
     writeTrailerMode(defaultPrefStorage(), mode);
     document.dispatchEvent(new CustomEvent<{ mode: TrailerMode }>(TRAILER_MODE_EVENT, { detail: { mode } }));
+  }
+
+  /** 予告編の状態条件。設定・接続（wifiはtype==='wifi'時だけ、saveData不可）・実作品・非デモ・非期限切れ・操作可能な時だけ。 */
+  private trailerAllowedFor(t: TrailerTarget): boolean {
+    const work = this.works.get(t.key as WorkKey);
+    return (
+      this.screen === 'discover' &&
+      this.detailKey === null &&
+      this.currentKey === t.key &&
+      !this.limitReached &&
+      this.canExplore() &&
+      trailerAllowed({
+        mode: this.trailerMode,
+        connectionAllows: canAutoplayTrailer(this.trailerMode, navigatorConnection()),
+        videoId: work?.youtubeTrailerId === t.videoId ? t.videoId : null,
+        realWork: tmdbUrl(t.key as WorkKey) !== null,
+        isDemo: this.isDemo,
+        expired: this.snap?.freshness?.status === 'expired',
+        firstHintActive: this.firstHint.active,
+        expanded: this.expandedKey !== null,
+        dialogOpen: document.querySelector('dialog[open]') !== null,
+        hidden: document.visibilityState !== 'visible',
+        busy: this.busy,
+      })
+    );
   }
 
   private setPosterZoom(on: boolean): void {
@@ -1995,6 +2030,10 @@ export class App {
       isDisabled: () => this.busy || this.limitReached || !this.canExplore(),
       onDecide: (d, offset) => void this.decide(d, card, offset),
     });
+    // 正規の動画IDがある本物の作品だけ予告編の候補に登録（条件・3秒待機・配置判定はTrailerController側）。
+    if (work.youtubeTrailerId !== undefined && !this.isDemo && tmdbUrl(work.key) !== null) {
+      this.trailer.attach({ key: work.key, videoId: work.youtubeTrailerId, card, poster });
+    }
     // 初回だけ、操作できるカードが出たら案内を重ねる（再描画では同じ要素を付け直して続きから）。
     if (!this.busy && !this.limitReached && this.canExplore() && this.firstHint.offer((this.snap?.counts.total ?? 0) > 0)) {
       const hint = this.firstHint.element(() => firstHintElement(prefersReducedMotion()));

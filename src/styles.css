@@ -1023,6 +1023,47 @@ select:disabled {
   pointer-events: none;
 }
 
+/* 予告編（T90）：ポスター領域の中央に無音のYouTubeプレイヤーを1つ。動画の上には文字・リボン・グラデーション・
+   透明なジェスチャー領域など何も重ねない。「ポスターに戻す」は動画の外（下）。題名・操作はポスターの下に残る。
+   動画の外側の余白はカード面のままなので、そこから左右スワイプできる（iframe内の操作はYouTube側）。 */
+.card-poster .trailer-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding-top: var(--trailer-top, 0px);
+  background: #14110e;
+  cursor: grab;
+}
+
+.card-poster .trailer-frame {
+  display: block;
+  flex: none;
+  max-width: 100%;
+  border: 0;
+  border-radius: 6px;
+  background: #000;
+}
+
+.card-poster .trailer-back {
+  flex: none;
+  width: var(--trailer-w, auto);
+  max-width: 100%;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.ticket.trailer-on .card-poster::after,
+.ticket.trailer-on .card-poster .poster-genres,
+.ticket.trailer-on .card-poster img,
+.ticket.trailer-on > .rating-ribbon,
+.ticket.trailer-on > .swipe-badge {
+  display: none;
+}
+
 .card-poster .poster-missing {
   border: none;
   background: #2e2924;
