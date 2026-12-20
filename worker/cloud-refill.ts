@@ -1,0 +1,301 @@
+// Cloudflare版 POST /api/refill のDO内ロジック（純粋・注入式）。T16のPC版と同じ契約:
+//   200=新しい累積版（またはbehind要求への最新版）、204=追加なし、409=version不一致、
+//   429=日次上限/上流429（Retry-After）、503=準備中・無効・上流失敗。
+// 予算は既存coordinatorの KEYS.day(今日JST).normal/total・KEYS.notBefore・KEYS.lastSendAt を共有し、
+// 各Discoverの直前にtransactionで予約する（返却なし・自動再試行なし）。
+// 直列化・同一version要求の合流はこのクラスのインスタンス（=単一DO）内で行う。
+import { toJstDate } from '../src/domain/time';
+import type { Catalog, Filter } from '../src/domain/types';
+import { MAX_CATALOG_BYTES, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
+import {
+  DAILY_LIMIT,
+  KEYS,
+  MAX_CURSOR_PAGE,
+  MIN_KV_EXPIRATION_REMAINING_MS,
+  MIN_SEND_INTERVAL_MS,
+  NORMAL_JOB_LIMIT,
+  SLOT_ORDER,
+  type CoordinatorStore,
+  type DayRecord,
+  type JobRecord,
+  type RefillSeed,
+  type StoreTx,
+  type UpstreamGate,
+} from './coordinator';
+import {
+  compareRequestedVersion,
+  isRefillFilter,
+  isValidCursors,
+  parseRefillVersion,
+  refillCatalog,
+  type RefillCursors,
+  type RefillDiscoverOutcome,
+} from './refill';
+import type { TmdbAdapter } from './tmdb-adapter';
+import { catalogKvKey, type CatalogKvMetadata } from './types';
+
+export const REFILL_PATH = '/internal/refill';
+export const MAX_REFILL_VERSION_CHARS = 64;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export interface RefillState {
+  version: string;
+  body: string;
+  animationGenreId: number;
+  expiresAtMs: number;
+  cursors: RefillCursors;
+}
+
+export interface CloudRefillDeps {
+  readonly store: CoordinatorStore;
+  readonly now: () => number;
+  readonly gate: UpstreamGate;
+  readonly createAdapter: () => TmdbAdapter;
+  /** readCatalog経由で現在の有効KV本文（なければnull）。 */
+  readonly readBase: () => Promise<string | null>;
+  readonly kvGetMetadata: (key: string) => Promise<unknown>;
+  readonly kvPut: (key: string, value: string, options: { expiration: number; metadata: CatalogKvMetadata }) => Promise<void>;
+  readonly sleep: (ms: number) => Promise<void>;
+}
+
+export interface RefillReply {
+  readonly status: number;
+  readonly body?: string;
+  readonly error?: string;
+  readonly retryAfterSec?: number;
+}
+
+/** 公開ルートで検証済みの値だけを受ける。 */
+export function isValidRefillVersion(v: unknown): v is string {
+  return typeof v === 'string' && v.length <= MAX_REFILL_VERSION_CHARS && parseRefillVersion(v) !== null;
+}
+
+function num(tx: StoreTx, key: string): number {
+  const v = tx.get(key);
+  return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+}
+
+function secs(ms: number): number {
+  return Math.max(1, Math.ceil(ms / 1000));
+}
+
+function untilNextJstMidnight(now: number): number {
+  return Date.parse(`${toJstDate(now)}T00:00:00+09:00`) + DAY_MS - now;
+}
+
+/** 通常ジョブが進行中/公開中なら、cursor・予算の競合を避けてrefillしない。 */
+function jobRunning(tx: StoreTx): boolean {
+  return tx.keys('job:').some((k) => {
+    const j = tx.get(k) as JobRecord | undefined;
+    return j?.status === 'active' || j?.status === 'publishing';
+  });
+}
+
+/** 期限を越えたrefill種・状態を消す（作品情報をexpiresAtより長く残さない）。 */
+export function purgeExpiredRefill(tx: StoreTx, now: number): void {
+  const seed = tx.get(KEYS.refillSeed) as RefillSeed | undefined;
+  if (seed !== undefined && !(now < seed.expiresAtMs)) tx.delete(KEYS.refillSeed);
+  const st = tx.get(KEYS.refillState) as RefillState | undefined;
+  if (st !== undefined && !(now < st.expiresAtMs)) tx.delete(KEYS.refillState);
+}
+
+/** 残っているrefill種・状態の最も早い期限（alarm用）。 */
+export function nextRefillExpiry(store: CoordinatorStore): number | null {
+  return store.transaction((tx) => {
+    const a = (tx.get(KEYS.refillSeed) as RefillSeed | undefined)?.expiresAtMs;
+    const b = (tx.get(KEYS.refillState) as RefillState | undefined)?.expiresAtMs;
+    const xs = [a, b].filter((x): x is number => typeof x === 'number' && Number.isFinite(x));
+    return xs.length === 0 ? null : Math.min(...xs);
+  });
+}
+
+export class CloudRefill {
+  private chain: Promise<unknown> = Promise.resolve();
+  private readonly inflight = new Map<string, Promise<RefillReply>>();
+
+  constructor(private readonly deps: CloudRefillDeps) {}
+
+  /** 直列化し、同一versionの同時要求は1回の処理に合流させる。 */
+  handle(version: string, filter: Filter): Promise<RefillReply> {
+    if (!isValidRefillVersion(version) || !isRefillFilter(filter)) return Promise.resolve({ status: 400, error: 'invalid_request' });
+    const existing = this.inflight.get(version);
+    if (existing !== undefined) return existing;
+    const p = this.chain
+      .then(() => this.run(version, filter))
+      .catch((): RefillReply => ({ status: 503, error: 'refill_unavailable', retryAfterSec: 60 }));
+    this.chain = p;
+    this.inflight.set(version, p);
+    void p.finally(() => {
+      if (this.inflight.get(version) === p) this.inflight.delete(version);
+    });
+    return p;
+  }
+
+  private async run(version: string, filter: Filter): Promise<RefillReply> {
+    const { store } = this.deps;
+    const start = this.deps.now();
+    store.transaction((tx) => purgeExpiredRefill(tx, start));
+
+    const kvBody = await this.deps.readBase();
+    const kvParsed = kvBody === null ? null : parseCatalogJson(kvBody);
+    if (kvParsed === null || !kvParsed.ok) return { status: 503, error: 'catalog_preparing', retryAfterSec: 60 };
+    const kvCat = kvParsed.catalog;
+    const kvVer = parseRefillVersion(kvCat.version);
+    if (kvVer === null) return { status: 503, error: 'refill_unavailable', retryAfterSec: 60 };
+
+    // 最新の累積版を決める（DO状態がKVより新しければDO状態）。
+    const { seed, state } = store.transaction((tx) => ({
+      seed: tx.get(KEYS.refillSeed) as RefillSeed | undefined,
+      state: tx.get(KEYS.refillState) as RefillState | undefined,
+    }));
+    let latest: RefillState | null = null;
+    const sv = state === undefined ? null : parseRefillVersion(state.version);
+    if (state !== undefined && sv !== null && sv.base === kvVer.base && sv.revision >= kvVer.revision) {
+      latest = state;
+    } else if (seed !== undefined && seed.version === kvCat.version && isValidCursors(seed.cursors)) {
+      latest = { version: kvCat.version, body: kvBody as string, animationGenreId: seed.animationGenreId, expiresAtMs: seed.expiresAtMs, cursors: seed.cursors };
+    }
+    if (latest === null) {
+      // KVと一致しない旧版をrequestedに使わせない。
+      const rel = compareRequestedVersion(version, kvCat.version);
+      if (rel === 'behind') return { status: 200, body: kvBody as string };
+      if (rel === 'mismatch') return { status: 409, error: 'version_mismatch' };
+      return { status: 503, error: 'refill_unavailable', retryAfterSec: 60 };
+    }
+    const rel = compareRequestedVersion(version, latest.version);
+    if (rel === 'behind') return { status: 200, body: latest.body }; // 上流なし
+    if (rel === 'mismatch') return { status: 409, error: 'version_mismatch' };
+
+    const parsedLatest = parseCatalogJson(latest.body);
+    if (!parsedLatest.ok) return { status: 503, error: 'refill_unavailable', retryAfterSec: 60 };
+    const base: Catalog = parsedLatest.catalog;
+    if (!this.deps.gate.enabled) return { status: 503, error: 'upstream_disabled' };
+
+    const pre = store.transaction((tx): RefillReply | null => {
+      const now = this.deps.now();
+      if (jobRunning(tx)) return { status: 503, error: 'busy', retryAfterSec: 30 };
+      const nb = num(tx, KEYS.notBefore);
+      if (now < nb) return { status: 429, error: 'rate_limited', retryAfterSec: secs(nb - now) };
+      const day = tx.get(KEYS.day(toJstDate(now))) as DayRecord | undefined;
+      if (day !== undefined && (day.normal >= NORMAL_JOB_LIMIT || day.total >= DAILY_LIMIT)) {
+        return { status: 429, error: 'daily_limit', retryAfterSec: secs(untilNextJstMidnight(now)) };
+      }
+      return null;
+    });
+    if (pre !== null) return pre;
+
+    let adapter: TmdbAdapter | null = null;
+    const discover = async (r: Parameters<Parameters<typeof refillCatalog>[0]['discover']>[0]): Promise<RefillDiscoverOutcome> => {
+      // 最短送信間隔を守る（直列化しているのでここで待ってよい）。
+      const wait = store.transaction((tx) => num(tx, KEYS.lastSendAt) + MIN_SEND_INTERVAL_MS - this.deps.now());
+      if (wait > 0) await this.deps.sleep(Math.min(wait, MIN_SEND_INTERVAL_MS));
+      const reserved = store.transaction((tx): RefillDiscoverOutcome | null => {
+        const now = this.deps.now();
+        if (!this.deps.gate.enabled || jobRunning(tx)) return { ok: false, reason: 'budget' };
+        const nb = num(tx, KEYS.notBefore);
+        if (now < nb) return { ok: false, reason: 'rate_limited', retryAt: nb };
+        if (now < num(tx, KEYS.lastSendAt) + MIN_SEND_INTERVAL_MS) return { ok: false, reason: 'budget' };
+        const date = toJstDate(now);
+        const day = (tx.get(KEYS.day(date)) as DayRecord | undefined) ?? { date, total: 0, normal: 0, verify: 0 };
+        if (day.normal + 1 > NORMAL_JOB_LIMIT || day.total + 1 > DAILY_LIMIT) return { ok: false, reason: 'budget' };
+        day.normal += 1;
+        day.total += 1;
+        tx.put(KEYS.day(date), day);
+        tx.put(KEYS.lastSendAt, now);
+        return null;
+      });
+      if (reserved !== null) return reserved;
+      let out;
+      try {
+        adapter ??= this.deps.createAdapter();
+        out = await adapter.execute({
+          kind: 'discover',
+          mediaType: r.mediaType,
+          providerId: r.providerId,
+          page: r.page,
+          ...(r.japaneseAnime ? { japaneseAnime: r.japaneseAnime } : {}),
+        });
+      } catch {
+        return { ok: false, reason: 'upstream' };
+      }
+      if (out.ok) return { ok: true, page: out.value };
+      if (out.error.kind === 'rate_limited') {
+        const after = this.deps.now();
+        const at = typeof out.error.retryAt === 'number' && Number.isFinite(out.error.retryAt) ? out.error.retryAt : after + DAY_MS;
+        store.transaction((tx) => tx.put(KEYS.notBefore, Math.max(num(tx, KEYS.notBefore), at)));
+        return { ok: false, reason: 'rate_limited', retryAt: at };
+      }
+      return { ok: false, reason: 'upstream' };
+    };
+
+    const result = await refillCatalog({
+      base,
+      filter,
+      cursors: latest.cursors,
+      animationGenreId: latest.animationGenreId,
+      now: this.deps.now(),
+      discover,
+    });
+
+    const cur = latest;
+    const saved = store.transaction((tx): boolean => {
+      const now = this.deps.now();
+      if (!(now < cur.expiresAtMs)) return false;
+      // 他の経路で系列が変わっていたら書かない（新しい初回版を古い累積で上書きしない）。
+      const seedNow = tx.get(KEYS.refillSeed) as RefillSeed | undefined;
+      if (seedNow === undefined || parseRefillVersion(seedNow.version)?.base !== parseRefillVersion(cur.version)?.base) return false;
+      const next: RefillState =
+        result.kind === 'catalog'
+          ? { ...cur, version: result.catalog.version, body: result.body, cursors: result.cursors }
+          : { ...cur, cursors: result.cursors };
+      tx.put(KEYS.refillState, next);
+      // 翌日以降の初回バッチが同じページを繰り返さないようcursor:*を進める（実行中ジョブ無しを再確認）。
+      if (!jobRunning(tx)) {
+        for (const s of SLOT_ORDER) {
+          const c = result.cursors[s];
+          tx.put(KEYS.cursor(s), { nextPage: c.done || c.nextPage > MAX_CURSOR_PAGE ? 1 : c.nextPage });
+        }
+      }
+      return true;
+    });
+
+    if (result.kind === 'catalog') {
+      if (saved) await this.publishKv(result.catalog, result.body, cur.expiresAtMs);
+      return { status: 200, body: result.body };
+    }
+    if (result.kind === 'exhausted') return { status: 204 };
+    switch (result.reason) {
+      case 'budget':
+        return { status: 429, error: 'daily_limit', retryAfterSec: secs(untilNextJstMidnight(this.deps.now())) };
+      case 'rate_limited':
+        return { status: 429, error: 'rate_limited', retryAfterSec: secs((result.retryAt ?? this.deps.now() + 60_000) - this.deps.now()) };
+      case 'upstream':
+        return { status: 503, error: 'upstream_unavailable', retryAfterSec: 60 };
+      case 'expired':
+        return { status: 503, error: 'catalog_preparing', retryAfterSec: 60 };
+      default:
+        return { status: 503, error: 'refill_unavailable', retryAfterSec: 60 };
+    }
+  }
+
+  /** 累積版をKVにも反映（同じ系列でKVの方が古いときだけ。期限・metadataの時刻は変えない）。失敗は無視。 */
+  private async publishKv(catalog: Catalog, body: string, expiresAtMs: number): Promise<void> {
+    try {
+      const now = this.deps.now();
+      if (expiresAtMs - now < MIN_KV_EXPIRATION_REMAINING_MS) return;
+      const bytes = utf8ByteLength(body);
+      if (bytes > MAX_CATALOG_BYTES) return;
+      const key = catalogKvKey(catalog.jobDateJst);
+      const meta = (await this.deps.kvGetMetadata(key)) as Partial<CatalogKvMetadata> | null;
+      if (meta === null || typeof meta !== 'object' || typeof meta.version !== 'string') return;
+      const cur = parseRefillVersion(meta.version);
+      const nv = parseRefillVersion(catalog.version);
+      if (cur === null || nv === null || cur.base !== nv.base || cur.revision >= nv.revision) return;
+      if (meta.expiresAt !== catalog.expiresAt || Date.parse(catalog.expiresAt) !== expiresAtMs) return;
+      const metadata = { ...(meta as CatalogKvMetadata), version: catalog.version, byteLength: bytes };
+      await this.deps.kvPut(key, body, { expiration: Math.floor(expiresAtMs / 1000), metadata });
+    } catch {
+      // KV反映は任意。DO状態が正本。
+    }
+  }
+}

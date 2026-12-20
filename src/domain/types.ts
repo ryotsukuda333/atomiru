@@ -1,0 +1,94 @@
+// 公開カタログ・端末記録で共有するドメイン型。通信・保存は行わない。
+
+/** 公開カタログJSONのschemaVersion。 */
+export const SCHEMA_VERSION = 1 as const;
+
+export type MediaType = 'movie' | 'tv';
+export const MEDIA_TYPES: readonly MediaType[] = ['movie', 'tv'];
+
+/**
+ * 型付き作品key。`movie:123`と`tv:123`は別作品。
+ * idは先頭ゼロなしの正の安全整数（生成・検証はkey.tsの関数を使う）。
+ */
+export type WorkKey = `movie:${number}` | `tv:${number}`;
+
+/** TMDB画像CDNで許可するポスターサイズ（列挙のみ）。 */
+export const POSTER_SIZES = ['w92', 'w154', 'w185', 'w342', 'w500', 'w780', 'original'] as const;
+export type PosterSize = (typeof POSTER_SIZES)[number];
+
+/** 許可済み画像ベースURL（host=image.tmdb.org、path=/t/p/）。 */
+export const ALLOWED_IMAGE_BASE_URL = 'https://image.tmdb.org/t/p/' as const;
+
+export interface ImageConfig {
+  readonly secureBaseUrl: typeof ALLOWED_IMAGE_BASE_URL;
+  readonly posterSize: PosterSize;
+  readonly fetchedAt: string;
+  readonly expiresAt: string;
+}
+
+export interface Work {
+  readonly key: WorkKey;
+  readonly id: number;
+  readonly mediaType: MediaType;
+  /** 空文字は「作品名未登録」として表示側で扱う。HTMLとして解釈しない。 */
+  readonly title: string;
+  /** 空文字は「あらすじは準備されていません」。HTMLとして解釈しない。 */
+  readonly overview: string;
+  /** 単一ファイル名のルート相対パス（例: `/abc.jpg`）。null=画像なし。 */
+  readonly posterPath: string | null;
+  readonly year: number | null;
+  readonly genreIds: readonly number[];
+  /** 公開カタログでは判定済み（不明=nullの作品は公開前に除外）。 */
+  readonly isJapaneseAnime: boolean;
+  /** TMDB評価（0〜10、小数1桁）。voteCountと必ず対で存在する。旧カタログには無い。 */
+  readonly voteAverage?: number;
+  /** TMDB評価件数（1以上の整数）。voteAverageと対。 */
+  readonly voteCount?: number;
+}
+
+/** 評価件数の上限。 */
+export const MAX_VOTE_COUNT = 100_000_000;
+
+export interface ProviderIds {
+  readonly movie: readonly number[];
+  readonly tv: readonly number[];
+}
+
+export interface Catalog {
+  readonly schemaVersion: typeof SCHEMA_VERSION;
+  readonly version: string;
+  /** `YYYY-MM-DD`（ジョブのJST日付）。新旧比較はこれで行う。 */
+  readonly jobDateJst: string;
+  readonly region: 'JP';
+  readonly language: 'ja-JP';
+  readonly providerIds: ProviderIds;
+  readonly sourceFetchedAt: string;
+  readonly publishPreparedAt: string;
+  readonly freshUntil: string;
+  readonly expiresAt: string;
+  /** null=画像設定未取得（ポスターは表示しない）。 */
+  readonly imageConfig: ImageConfig | null;
+  readonly items: readonly Work[];
+}
+
+/** 保存棚用の最小メタデータ（overviewはコピーしない）。 */
+export interface SavedMetadata {
+  readonly key: WorkKey;
+  readonly title: string;
+  readonly mediaType: MediaType;
+  readonly isJapaneseAnime: boolean;
+  readonly posterPath: string | null;
+  readonly sourceFetchedAt: string;
+  readonly expiresAt: string;
+}
+
+export type DecisionStatus = 'saved' | 'skipped';
+
+export interface Decision {
+  readonly key: WorkKey;
+  readonly status: DecisionStatus;
+  readonly updatedAt: string;
+}
+
+export type Filter = 'all' | 'movie' | 'tv' | 'anime';
+export const FILTERS: readonly Filter[] = ['all', 'movie', 'tv', 'anime'];

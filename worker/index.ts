@@ -1,0 +1,126 @@
+// Workerエントリー。/api/catalog（KV read）と /api/refill（検証後に固定DOの内部ルートへ）、
+// /share/{movie|tv}/{id}（KV readだけの作品別共有ページ）を扱い、
+// それ以外の非APIはASSETSへ。任意proxy・任意URL/page・verify用の公開HTTPルートは持たない。
+import { COORDINATOR_NAME } from './coordinator';
+import { isValidRefillVersion } from './cloud-refill';
+import { LAZY_REGISTER_PATH, REFILL_PATH, REGISTER_PATH, readGate, type Env } from './durable-object';
+import { readCatalog } from './read-catalog';
+import { handleSharePage } from './share-page';
+import { toJstDate } from '../src/domain/time';
+import { isRefillFilter } from './refill';
+
+export { CatalogCoordinatorObject } from './durable-object';
+
+/** 有効版が無いときに返すRetry-After（秒）。 */
+export const PREPARING_RETRY_AFTER_SEC = 60;
+
+type FetchEnv = Pick<Env, 'ASSETS' | 'CATALOG_KV'> &
+  Partial<Pick<Env, 'CATALOG_COORDINATOR' | 'ENABLE_UPSTREAM' | 'TMDB_API_TOKEN' | 'VERIFY_DATE'>>;
+interface WaitCtx {
+  waitUntil(p: Promise<unknown>): void;
+}
+
+/**
+ * このisolateで遅延registerをJST日付ごとに1回だけ依頼する（DO側の日付台帳が正）。
+ * 送信中/成功済みの同日分は抑止し、失敗時は自分の試行のトークンが現役の場合だけ解除する
+ * （後続日付の試行を古い失敗が消さないため）。
+ */
+let lazyKick: { readonly date: string; readonly token: object } | null = null;
+/** 試験用。 */
+export function resetLazyKickForTest(): void {
+  lazyKick = null;
+}
+
+function json(status: number, body: unknown, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...extra },
+  });
+}
+
+function stubOf(ns: DurableObjectNamespace): DurableObjectStub {
+  return ns.get(ns.idFromName(COORDINATOR_NAME));
+}
+
+async function handleCatalog(request: Request, env: FetchEnv, ctx: WaitCtx | undefined): Promise<Response> {
+  // readCatalogがGET以外を405にする。KV読取りのみで上流は呼ばない（新鮮版はKVだけで完結）。
+  const res = await readCatalog(request, { kv: env.CATALOG_KV, now: () => Date.now() });
+  if (res.status !== 503 || request.method !== 'GET') return res;
+  // 有効版が無い（期限切れ/欠落）。上流有効時のみ、既存DOのregister()を1回だけ非同期に依頼する。
+  const ns = env.CATALOG_COORDINATOR;
+  const nowMs = Date.now();
+  const date = Number.isFinite(nowMs) ? toJstDate(nowMs) : null;
+  if (readGate(env).enabled && ns !== undefined && date !== null && lazyKick?.date !== date) {
+    const token = {};
+    lazyKick = { date, token };
+    const release = (): void => {
+      if (lazyKick?.token === token) lazyKick = null;
+    };
+    const kick = stubOf(ns)
+      .fetch(`https://coordinator.internal${LAZY_REGISTER_PATH}`, { method: 'POST' })
+      .then((r) => {
+        if (r.status !== 204) release();
+      })
+      .catch(release);
+    if (ctx !== undefined) ctx.waitUntil(kick);
+    else await kick;
+  }
+  return json(503, { error: 'catalog_preparing' }, { 'Retry-After': String(PREPARING_RETRY_AFTER_SEC) });
+}
+
+async function handleRefill(request: Request, env: FetchEnv): Promise<Response> {
+  if (request.method !== 'POST') return json(405, { error: 'method_not_allowed' }, { Allow: 'POST' });
+  const url = new URL(request.url);
+  const origin = request.headers.get('Origin');
+  if (origin === null || origin !== url.origin) return json(403, { error: 'forbidden_origin' });
+  if (url.search !== '') return json(400, { error: 'invalid_request' });
+  const len = request.headers.get('Content-Length');
+  if ((len !== null && len !== '0') || request.headers.has('Transfer-Encoding') || request.headers.has('Content-Type')) {
+    return json(400, { error: 'body_not_allowed' });
+  }
+  const version = request.headers.get('X-Catalog-Version');
+  if (!isValidRefillVersion(version)) return json(400, { error: 'invalid_version' });
+  const filter = request.headers.get('X-Catalog-Filter');
+  if (!isRefillFilter(filter)) return json(400, { error: 'invalid_filter' });
+  const ns = env.CATALOG_COORDINATOR;
+  if (!readGate(env).enabled || ns === undefined) return json(503, { error: 'upstream_disabled' });
+  // 検証済みの2値だけを転送する（本文・query・元ヘッダーは渡さない）。
+  let res: Response;
+  try {
+    res = await stubOf(ns).fetch(`https://coordinator.internal${REFILL_PATH}`, {
+      method: 'POST',
+      headers: { 'X-Catalog-Version': version, 'X-Catalog-Filter': filter },
+    });
+  } catch {
+    return json(503, { error: 'refill_unavailable' }, { 'Retry-After': '60' });
+  }
+  const headers = new Headers({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  for (const h of ['Content-Type', 'Retry-After']) {
+    const v = res.headers.get(h);
+    if (v !== null) headers.set(h, v);
+  }
+  return new Response(res.status === 204 ? null : res.body, { status: res.status, headers });
+}
+
+export async function handleFetch(request: Request, env: FetchEnv, ctx?: WaitCtx): Promise<Response> {
+  const { pathname } = new URL(request.url);
+  if (pathname === '/api/catalog') return handleCatalog(request, env, ctx);
+  if (pathname === '/api/refill') return handleRefill(request, env);
+  if (pathname === '/api' || pathname.startsWith('/api/')) return json(404, { error: 'not_found' });
+  // 作品別共有ページ。KV読取りのみ（DO・更新・上流なし）。
+  if (pathname.startsWith('/share/')) return handleSharePage(request, { kv: env.CATALOG_KV, now: () => Date.now() });
+  return env.ASSETS.fetch(request);
+}
+
+/** Cronは無効（wrangler.jsonc）。手動トリガー用に残す。 */
+export async function handleScheduled(env: Pick<Env, 'CATALOG_COORDINATOR'>): Promise<void> {
+  const res = await stubOf(env.CATALOG_COORDINATOR).fetch(`https://coordinator.internal${REGISTER_PATH}`, { method: 'POST' });
+  if (res.status !== 204) throw new Error(`register failed: ${res.status}`);
+}
+
+export default {
+  fetch: (request, env, ctx) => handleFetch(request, env, ctx),
+  scheduled: (_controller, env, ctx) => {
+    ctx.waitUntil(handleScheduled(env));
+  },
+} satisfies ExportedHandler<Env>;

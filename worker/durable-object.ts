@@ -1,0 +1,177 @@
+// 実Cloudflare SQLite Durable Object。状態はSQLiteテーブル1つに置き、transactionSyncで確定する。
+// 上流送信の可否・予算・再送防止はcoordinator.tsが判断する（プラットフォームのalarm「1回」に依存しない）。
+// refill（追加読込み）はcloud-refill.tsが同じstore・予算キーを共有して判断する。
+// このファイルはCloudflareの型（tsconfig.worker.json）で型検査する。
+import { CloudRefill, REFILL_PATH, isValidRefillVersion, nextRefillExpiry, purgeExpiredRefill } from './cloud-refill';
+import { Coordinator, type AlarmPlan, type CoordinatorStore, type StoreTx, type UpstreamGate } from './coordinator';
+import { readCatalog } from './read-catalog';
+import { isRefillFilter } from './refill';
+import { createTmdbAdapter } from './tmdb-adapter';
+import type { CatalogKvMetadata } from './types';
+
+export interface Env {
+  readonly ASSETS: Fetcher;
+  readonly CATALOG_KV: KVNamespace;
+  readonly CATALOG_COORDINATOR: DurableObjectNamespace;
+  /** Secret。Cloudflare側にのみ置く。 */
+  readonly TMDB_API_TOKEN?: string;
+  /** 'true'のときだけ上流を許可。未指定=0呼出。 */
+  readonly ENABLE_UPSTREAM?: string;
+  readonly VERIFY_DATE?: string;
+}
+
+/** DO内部専用のパス。DO bindingからのみ到達でき、公開ルートではない。 */
+export const REGISTER_PATH = '/internal/register';
+/** 公開GETで有効版が無いときの遅延初回構築。検証ジョブは作らない。 */
+export const LAZY_REGISTER_PATH = '/internal/register-lazy';
+export { REFILL_PATH };
+
+export function readGate(env: Pick<Env, 'TMDB_API_TOKEN' | 'ENABLE_UPSTREAM' | 'VERIFY_DATE'>): UpstreamGate {
+  const token = env.TMDB_API_TOKEN;
+  const enabled = env.ENABLE_UPSTREAM === 'true' && typeof token === 'string' && token.trim() !== '';
+  const vd = env.VERIFY_DATE;
+  return { enabled, verifyDate: typeof vd === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(vd) ? vd : null };
+}
+
+const TABLE = 'coordinator_state';
+
+/** SQLite storage port。全操作はtransactionSyncの同期closure内で行う。 */
+export class SqliteCoordinatorStore implements CoordinatorStore {
+  constructor(private readonly storage: DurableObjectStorage) {
+    storage.sql.exec(`CREATE TABLE IF NOT EXISTS ${TABLE} (k TEXT PRIMARY KEY, v TEXT NOT NULL)`);
+  }
+
+  transaction<T>(fn: (tx: StoreTx) => T): T {
+    const sql = this.storage.sql;
+    const tx: StoreTx = {
+      get(key) {
+        const rows = sql.exec<{ v: string }>(`SELECT v FROM ${TABLE} WHERE k = ?`, key).toArray();
+        const row = rows[0];
+        return row === undefined ? undefined : JSON.parse(row.v);
+      },
+      put(key, value) {
+        sql.exec(
+          `INSERT INTO ${TABLE} (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+          key,
+          JSON.stringify(value),
+        );
+      },
+      delete(key) {
+        sql.exec(`DELETE FROM ${TABLE} WHERE k = ?`, key);
+      },
+      keys(prefix) {
+        return sql
+          .exec<{ k: string }>(`SELECT k FROM ${TABLE} WHERE substr(k, 1, ?) = ? ORDER BY k`, prefix.length, prefix)
+          .toArray()
+          .map((r) => r.k);
+      },
+    };
+    return this.storage.transactionSync(() => fn(tx));
+  }
+}
+
+export class CatalogCoordinatorObject implements DurableObject {
+  private readonly coordinator: Coordinator;
+  private readonly store: SqliteCoordinatorStore;
+  private readonly refill: CloudRefill;
+
+  constructor(
+    private readonly ctx: DurableObjectState,
+    env: Env,
+  ) {
+    const gate = readGate(env);
+    const store = new SqliteCoordinatorStore(ctx.storage);
+    this.store = store;
+    const createAdapter = () => {
+      if (!gate.enabled || env.TMDB_API_TOKEN === undefined) throw new Error('upstream disabled');
+      return createTmdbAdapter({
+        fetch: (input, init) => fetch(input, init),
+        apiToken: env.TMDB_API_TOKEN,
+        now: () => Date.now(),
+      });
+    };
+    this.coordinator = new Coordinator({
+      store,
+      // DO生成ごとに新しいtoken。consumedの所有者判定（重複通知と実再起動の区別）に使う。
+      instanceToken: crypto.randomUUID(),
+      now: () => Date.now(),
+      random: () => Math.random(),
+      newId: () => crypto.randomUUID(),
+      gate,
+      createAdapter,
+      kv: {
+        put: (key: string, value: string, options: { expiration: number; metadata: CatalogKvMetadata }) =>
+          env.CATALOG_KV.put(key, value, options),
+      },
+      // 集計のみ。作品情報は渡されない。
+      log: (event) => console.log(JSON.stringify(event)),
+    });
+    this.refill = new CloudRefill({
+      store,
+      now: () => Date.now(),
+      gate,
+      createAdapter,
+      readBase: async () => {
+        const res = await readCatalog(new Request('https://coordinator.internal/api/catalog'), {
+          kv: env.CATALOG_KV,
+          now: () => Date.now(),
+        });
+        if (res.status !== 200) {
+          await res.body?.cancel().catch(() => {});
+          return null;
+        }
+        return await res.text();
+      },
+      kvGetMetadata: async (key) => {
+        const e = await env.CATALOG_KV.getWithMetadata(key, 'stream');
+        void e.value?.cancel().catch(() => {});
+        return e.value === null ? null : e.metadata;
+      },
+      kvPut: (key, value, options) => env.CATALOG_KV.put(key, value, options),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    });
+  }
+
+  private async apply(plan: AlarmPlan): Promise<void> {
+    // refill種・累積版はexpiresAtで消すため、その時刻にもalarmを置く。
+    const exp = nextRefillExpiry(this.store);
+    if (plan.kind === 'set') await this.ctx.storage.setAlarm(exp === null ? plan.at : Math.min(plan.at, exp));
+    else if (plan.kind === 'clear') {
+      if (exp === null) await this.ctx.storage.deleteAlarm();
+      else await this.ctx.storage.setAlarm(exp);
+    }
+  }
+
+  /** Worker からDO binding経由でだけ呼ばれる内部ルート。 */
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method !== 'POST') return new Response(null, { status: 404 });
+    if (url.pathname === REGISTER_PATH || url.pathname === LAZY_REGISTER_PATH) {
+      await this.apply(this.coordinator.register({ allowVerify: url.pathname === REGISTER_PATH }));
+      return new Response(null, { status: 204 });
+    }
+    if (url.pathname === REFILL_PATH) {
+      const version = request.headers.get('X-Catalog-Version');
+      const filter = request.headers.get('X-Catalog-Filter');
+      if (!isValidRefillVersion(version) || !isRefillFilter(filter)) return new Response(null, { status: 400 });
+      const r = await this.refill.handle(version, filter);
+      // 期限掃除alarmを確実に置く（coordinatorの計画は変えない）。
+      if ((await this.ctx.storage.getAlarm()) === null) {
+        const exp = nextRefillExpiry(this.store);
+        if (exp !== null) await this.ctx.storage.setAlarm(exp);
+      }
+      if (r.status === 204) return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
+      const headers: Record<string, string> = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+      if (r.retryAfterSec !== undefined) headers['Retry-After'] = String(r.retryAfterSec);
+      return new Response(r.body ?? JSON.stringify({ error: r.error ?? 'internal_error' }), { status: r.status, headers });
+    }
+    return new Response(null, { status: 404 });
+  }
+
+  /** 進行はalarmのみ。再配信・自動再試行されても永続attemptで再送しない。 */
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    this.store.transaction((tx) => purgeExpiredRefill(tx, now));
+    await this.apply(await this.coordinator.onAlarm());
+  }
+}

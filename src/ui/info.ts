@@ -1,0 +1,413 @@
+// 案内dialog（お知らせ一覧・配信情報とクレジット・利用規約・プライバシーポリシー）。
+// 記録DBを使わないので、DBが使えない時もヘッダーの「お知らせ」から開ける。
+// 各ページはdialog内で切り替え、戻る（ページ履歴→設定）・閉じる・Escape・focus復帰を持つ。
+import type { FreshnessStatus } from '../domain/index';
+// CSPがimg-src 'self'（data:不可）なので、小さなSVGでもインライン化せず別ファイルとして同梱する。
+import tmdbLogo from '../assets/tmdb-attribution.svg?no-inline';
+import { h } from './dom';
+import { formatJst } from './format';
+import { TMDB_NOTICE } from './share';
+
+export type InfoPage = 'notices' | 'credits' | 'terms' | 'privacy';
+
+export const INFO_PAGE_TITLES: Record<InfoPage, string> = {
+  notices: 'お知らせ',
+  credits: '配信情報・クレジット',
+  terms: '利用規約',
+  privacy: 'プライバシーポリシー',
+};
+
+const PAGE_ORDER: readonly InfoPage[] = ['notices', 'credits', 'terms', 'privacy'];
+
+export const COPYRIGHT = '© 2026 アトミル（第三者の作品名・あらすじ・画像等の権利は各権利者に帰属します）';
+// 共有ページ（Worker）とも同じ文言を使うため、純粋モジュールshare.tsに置いて再公開する。
+export { TMDB_NOTICE };
+
+const LINKS = {
+  tmdb: 'https://www.themoviedb.org/',
+  justwatch: 'https://www.justwatch.com/',
+  netflix: 'https://www.netflix.com/jp/',
+} as const;
+
+// ---------- お知らせ ----------
+
+export interface Notice {
+  /** 掲載日（JSTの YYYY-MM-DD）。 */
+  readonly date: string;
+  readonly title: string;
+  readonly body: readonly string[];
+}
+
+/**
+ * お知らせの静的な一覧。追加は配列に1件足すだけ（並び順は問わない）。
+ * 表示は掲載日の新しい順、同じ日付は配列の順。事実だけを書く。
+ */
+export const NOTICES: readonly Notice[] = [
+  {
+    date: '2026-12-20',
+    title: '画面をリニューアルしました',
+    body: [
+      '画面のデザインを新しくしました。',
+      '「あとで観る」から作品を外すときは確認を表示します。外した後は取り消せません。',
+      '「あとで観る」の作品詳細で「Xでシェア」を押すと、新しいタブでX（旧Twitter）の投稿画面を開きます。投稿するかどうかはX上でご自身が決め、自動で投稿することはありません。',
+    ],
+  },
+  {
+    date: '2026-12-20',
+    title: '種類の分け方と評価の星を変更しました',
+    body: [
+      '種類は「映画」「ドラマ」「アニメ」「すべて」になりました。「ドラマ」はジャンルにドラマを含むアニメ以外のシリーズだけで、作品情報がない記録は「すべて」に表示されます。',
+      'カードの評価は右上に星1〜3つ（銅・銀・金）だけで表示します。星の基準は利用規約の「星の評価基準」に載せています。点数と件数は「あとで観る」の詳細で確認できます。',
+    ],
+  },
+  {
+    date: '2026-12-20',
+    title: '名称を「アトミル」に変更しました',
+    body: ['アプリの名称を「アトミル」に変更しました。', 'これまでに保存した「あとで観る」のリストやスキップの記録は、そのまま引き続き使えます。'],
+  },
+  {
+    date: '2026-12-20',
+    title: 'ジャンルで絞り込めます',
+    body: [
+      '「探す」と「あとで観る」で、種類（映画・ドラマ・アニメ）に加えてジャンルでも絞り込めます。',
+      'ジャンルの選択は端末に保存されず、ページを開き直すと「ジャンル指定なし」に戻ります。',
+    ],
+  },
+  {
+    date: '2026-12-20',
+    title: 'カードのスワイプ演出',
+    body: [
+      'カードを右へ動かすと「あとで観る」、左へ動かすと「スキップ」の表示と背景の色が現れ、指を離すとカードが画面の外へ送り出されます。',
+      '下のボタンや、カードを選んで←→キーでも同じ操作ができます。',
+    ],
+  },
+];
+
+/** 掲載日の新しい順（同日は元の順）。 */
+export function sortedNotices(list: readonly Notice[] = NOTICES): Notice[] {
+  return list
+    .map((n, i) => ({ n, i }))
+    .sort((a, b) => (a.n.date === b.n.date ? a.i - b.i : a.n.date < b.n.date ? 1 : -1))
+    .map((x) => x.n);
+}
+
+function formatNoticeDate(date: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date.replace(/-/g, '/') : date;
+}
+
+// ---------- 配信情報 ----------
+
+export interface SourceInfo {
+  /** none=有効な候補一覧なし、demo=架空デモ、real=配信情報。 */
+  readonly kind: 'none' | 'demo' | 'real';
+  readonly fetchedAt: string | null;
+  readonly freshness: FreshnessStatus | null;
+  /** 直近の最新版の確認に失敗した（保存済みの候補を表示中）。 */
+  readonly checkFailed: boolean;
+}
+
+function ageText(fetchedAt: string, nowMs: number): string | null {
+  const t = Date.parse(fetchedAt);
+  if (!Number.isFinite(t) || nowMs < t) return null;
+  const hours = Math.floor((nowMs - t) / 3_600_000);
+  return hours < 1 ? '取得から1時間以内' : `取得から約${hours.toLocaleString('ja-JP')}時間`;
+}
+
+function freshnessText(s: FreshnessStatus | null): { text: string; warn: boolean } | null {
+  switch (s) {
+    case 'fresh':
+      return { text: '取得から24時間以内です', warn: false };
+    case 'waiting':
+      return { text: '取得から24時間以上経過しています。配信状況はNetflixで確認してください', warn: true };
+    case 'stale':
+      return { text: '情報の更新が遅れています。配信状況はNetflixで確認してください', warn: true };
+    case 'expired':
+      return { text: '有効期限が切れたため、この情報では候補を表示していません', warn: true };
+    case 'unverified':
+      return { text: '端末の時刻が取得日時より前になっているため、鮮度を確認できません', warn: true };
+    default:
+      return null;
+  }
+}
+
+// ---------- dialog ----------
+
+export interface InfoContext {
+  /** 閉じた後にfocusを戻す要素。 */
+  readonly opener: HTMLElement;
+  /** 開いた時点・ページ表示時点の配信情報。 */
+  readonly getSource: () => SourceInfo;
+  /** 設定dialogから開いた場合。最初のページの「戻る」は設定へ戻り、「閉じる」は設定ごと閉じる。 */
+  readonly fromSettings?: boolean;
+  readonly onCloseAll?: () => void;
+  readonly now?: () => number;
+}
+
+function externalLink(href: string, label: string): HTMLAnchorElement {
+  return h(
+    'a',
+    { class: 'info-external', href, target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer' },
+    label,
+    h('span', { class: 'visually-hidden' }, '（外部サイト・新しいタブ）'),
+    h('span', { 'aria-hidden': 'true' }, ' ↗'),
+  );
+}
+
+function section(title: string, ...children: Array<Node | string | null>): HTMLElement {
+  return h('section', { class: 'info-section' }, h('h3', {}, title), ...children);
+}
+
+function list(...items: string[]): HTMLElement {
+  return h('ul', { class: 'info-list' }, ...items.map((t) => h('li', {}, t)));
+}
+
+function draftBadge(): HTMLElement {
+  return h(
+    'p',
+    { class: 'draft-badge' },
+    'ドラフト（プレビュー版）: 正式公開前の草案です。内容は変更される場合があります。',
+  );
+}
+
+function renderNotices(): HTMLElement[] {
+  const items = sortedNotices();
+  if (items.length === 0) return [h('p', {}, '現在お知らせはありません。')];
+  return [
+    h(
+      'ol',
+      { class: 'notice-list' },
+      ...items.map((n) =>
+        h(
+          'li',
+          { class: 'notice' },
+          h('p', { class: 'notice-date' }, h('time', { datetime: n.date }, formatNoticeDate(n.date))),
+          h('h3', { class: 'notice-title' }, n.title),
+          ...n.body.map((p) => h('p', {}, p)),
+        ),
+      ),
+    ),
+  ];
+}
+
+function renderCredits(src: SourceInfo, nowMs: number): HTMLElement[] {
+  const status = h('div', { class: 'source-status', 'data-fid': 'source-status' });
+  if (src.kind === 'demo' && src.fetchedAt) {
+    status.append(
+      h('p', {}, '作品情報: 架空デモ（端末内で生成・通信なし）'),
+      h('p', {}, `生成日時 ${formatJst(src.fetchedAt)}`),
+      h('p', { class: 'note' }, '現在は架空デモデータだけを表示しています。作品名・あらすじ・画像は実在の作品や配信情報ではありません。'),
+    );
+  } else if (src.kind === 'real' && src.fetchedAt) {
+    status.append(h('p', { class: 'source-time' }, `一覧の取得日時 ${formatJst(src.fetchedAt)}`));
+    const age = ageText(src.fetchedAt, nowMs);
+    const f = freshnessText(src.freshness);
+    if (age || f) {
+      status.append(
+        h('p', { class: f?.warn ? 'warn source-freshness' : 'source-freshness' }, [age, f?.text].filter(Boolean).join(' · ')),
+      );
+    }
+  } else {
+    status.append(h('p', {}, '現在、表示できる有効な候補一覧はありません。'));
+  }
+  if (src.checkFailed) {
+    status.append(h('p', { class: 'warn' }, '最新の候補を確認できませんでした。保存済みの候補を表示しています。'));
+  }
+  return [
+    section('現在の候補一覧', status),
+    section(
+      '情報の提供元',
+      h('dl', { class: 'credit-list' },
+        h('dt', {}, '配信情報'),
+        h('dd', {}, 'JustWatch（TMDB経由）'),
+        h('dt', {}, '作品情報・作品画像・評価'),
+        h('dd', {}, 'TMDB'),
+      ),
+      h(
+        'p',
+        { class: 'tmdb-attribution' },
+        h('img', { class: 'tmdb-logo', src: tmdbLogo, alt: 'TMDB', width: 92, height: 12, decoding: 'async' }),
+      ),
+      h('p', { class: 'tmdb-notice', lang: 'en' }, TMDB_NOTICE),
+      h('p', {}, '表示する配信情報は候補です。配信の有無や期間は変わることがあるため、視聴前にNetflixで確認してください。'),
+      h('p', { class: 'info-links' }, externalLink(LINKS.tmdb, 'TMDB'), externalLink(LINKS.justwatch, 'JustWatch')),
+    ),
+  ];
+}
+
+function renderTerms(): HTMLElement[] {
+  return [
+    draftBadge(),
+    section(
+      '1. 本サービスについて',
+      h('p', {}, 'アトミル（以下「本サービス」）は、日本のNetflixで配信されている可能性のある作品を候補として表示し、「あとで観る」「スキップ」をこの端末に記録できる非公式・非商用のサービスです。'),
+      h('p', {}, 'Netflix、TMDB、JustWatchとは関係がなく、各社の承認を受けたものではありません。Netflixのアカウントやマイリストとは連携しません。'),
+    ),
+    section(
+      '2. 配信情報の扱い',
+      h('p', {}, '表示する作品は候補であり、配信の有無・期間・内容は予告なく変わります。視聴前に必ずNetflixで確認してください。'),
+      h('p', {}, '本サービスは、情報の正確性・完全性・最新性や、特定の目的への適合を保証しません。'),
+    ),
+    h(
+      'section',
+      { class: 'info-section rating-criteria', 'data-fid': 'rating-criteria' },
+      h('h3', { class: 'rating-criteria-title' }, '3. 星の評価基準'),
+      h(
+        'p',
+        {},
+        '「探す」のカード右上の星は、TMDBから取得した時点のユーザー評価の平均点（10点満点。小数第2位を四捨五入して小数1桁）と投票数をもとにした、アトミル独自の目安です。Netflixの評価ではありません。',
+      ),
+      list(
+        '★★★ 金: 投票数30票以上で、平均点8.5以上',
+        '★★ 銀: 投票数30票以上で、平均点7.5以上8.5未満',
+        '★ 銅: 投票数1～29票（点数は問わない）、または30票以上で平均点7.5未満',
+        '星なし: 投票数0票、または評価のデータがない',
+      ),
+      h('p', {}, '点数と投票数は「あとで観る」の作品詳細で確認できます。'),
+    ),
+    section(
+      '4. 禁止事項',
+      list(
+        'プログラム等の自動化された手段で、本サービスから情報を大量に取得すること',
+        '本サービスで表示する作品情報・画像等を転載・再配布すること',
+        '本サービスの運営やサーバーに過度な負荷をかける行為、妨げる行為',
+        '法令や第三者の権利を侵害する行為',
+      ),
+    ),
+    section(
+      '5. 記録の管理',
+      h('p', {}, '記録はこの端末のブラウザー内だけに保存されます。ブラウザーのデータ削除等で失われることがあるため、必要に応じて設定からバックアップを書き出してください。'),
+    ),
+    section(
+      '6. 提供の変更・中断と免責',
+      h('p', {}, '本サービスは現状のまま提供します。予告なく内容の変更・中断・終了をすることがあります。法令で認められる範囲で、本サービスの利用により生じた損害について責任を負いません。'),
+    ),
+    section(
+      '7. 権利',
+      h('p', {}, COPYRIGHT),
+    ),
+    section(
+      '8. 規約の変更',
+      h('p', {}, '本規約を変更する場合は、アプリ内のお知らせで告知します。'),
+    ),
+  ];
+}
+
+function renderPrivacy(): HTMLElement[] {
+  return [
+    draftBadge(),
+    section(
+      '1. 端末に保存する情報',
+      h('p', {}, '次の情報は、この端末のブラウザー内（IndexedDB）だけに保存し、本サービスのサーバーへは送りません。'),
+      list(
+        '「あとで観る」「スキップ」の判断と、その日時',
+        '種類の絞り込みの選択',
+        '候補一覧と、保存した作品の表示用の情報（作品名・画像の場所など）',
+      ),
+      h('p', {}, 'ジャンルの選択は保存しません。ログイン、端末間の同期、広告はありません。'),
+      h('p', {}, '書体のファイルは本サービスと同じサイトから読み込みます。書体について端末に保存する情報はありません。'),
+    ),
+    section(
+      '2. バックアップと削除',
+      h('p', {}, '設定の「データ管理」から、記録をJSONファイルに書き出す・復元する・スキップを見直す・すべて消去することができます。書き出したファイルは端末に保存され、利用者が管理します。'),
+      h('p', {}, 'ブラウザーのサイトデータを削除した場合も、この端末の記録は消えます。'),
+    ),
+    section(
+      '3. 通信について',
+      list(
+        '候補一覧は、本サービスと同じサイト（同一オリジン）から取得します。',
+        '候補を追加するときは、表示中の候補一覧の版と、選択中の種類を送ります。',
+        'これらの通信では、通信の仕組み上、IPアドレスやブラウザーの種類などがサーバーやホスティング事業者に届きます。',
+        '作品のポスター画像を表示するときは、端末からTMDBの画像配信サーバー（image.tmdb.org）へ直接通信します。',
+        'NetflixやTMDBなど外部サイトへのリンクを押したときだけ、そのサイトへ移動します。移動先での情報の扱いは各社の方針に従います。',
+        '「あとで観る」の作品詳細で「Xでシェア」を押したときだけ、新しいタブでX（旧Twitter）の投稿画面を開き、定型文と作品名（長い場合は短縮）、ハッシュタグ（#アトミルと、作れる場合は作品名から作ったタグ）、その作品の共有ページの公開URL（設定されている場合のみ。https://公開サイト/share/movie/番号 または /share/tv/番号 の形式で、番号はTMDBが公開している作品番号だけ）を渡します。記録や履歴、端末の情報、表示中のページのURLやクエリは渡しません。投稿するかどうかはX上で利用者が決め、自動で投稿することはありません。',
+        '共有ページ（/share/…）は、共通の候補一覧にある作品名とポスターだけを表示します。ポスター画像はTMDBの画像配信サーバー（image.tmdb.org）から直接読み込まれ、本サービスは画像を保存・中継しません。作品情報を表示できない時はアトミル共通の画像を使います。',
+        '架空デモの表示では、作品情報・画像とも端末内のものだけを使い、通信しません。',
+      ),
+    ),
+    section(
+      '4. 本ポリシーの変更',
+      h('p', {}, '本ポリシーを変更する場合は、アプリ内のお知らせで告知します。'),
+    ),
+  ];
+}
+
+/** 案内dialogを開く。返り値は開いたdialog。 */
+export function openInfo(ctx: InfoContext, first: InfoPage): HTMLDialogElement {
+  const now = ctx.now ?? (() => Date.now());
+  const stack: InfoPage[] = [first];
+  const dialog = h('dialog', { class: 'settings info', 'aria-labelledby': 'info-title', 'data-page': first });
+  const backBtn = h('button', { type: 'button', class: 'btn info-back', 'data-fid': 'info-back' });
+  const closeBtn = h('button', { type: 'button', class: 'btn', 'data-fid': 'info-close' }, '閉じる');
+  const title = h('h2', { id: 'info-title', tabindex: -1 });
+  const body = h('div', { class: 'info-body' });
+  const pageNav = h('nav', { class: 'info-nav', 'aria-label': 'その他の案内' });
+  let closeAll = false;
+
+  const show = (): void => {
+    const page = stack[stack.length - 1] ?? 'notices';
+    dialog.dataset['page'] = page;
+    title.textContent = INFO_PAGE_TITLES[page];
+    const canBack = stack.length > 1 || ctx.fromSettings === true;
+    backBtn.hidden = !canBack;
+    backBtn.textContent = stack.length > 1 ? `← ${INFO_PAGE_TITLES[stack[stack.length - 2]!]}に戻る` : '← 設定に戻る';
+    const content =
+      page === 'notices' ? renderNotices() : page === 'credits' ? renderCredits(ctx.getSource(), now()) : page === 'terms' ? renderTerms() : renderPrivacy();
+    body.replaceChildren(...content);
+    pageNav.replaceChildren(
+      h('h3', { class: 'visually-hidden' }, 'その他の案内'),
+      h(
+        'ul',
+        {},
+        ...PAGE_ORDER.filter((p) => p !== page).map((p) =>
+          h('li', {}, h('button', { type: 'button', class: 'link-button', 'data-page-link': p, onclick: () => go(p) }, INFO_PAGE_TITLES[p])),
+        ),
+      ),
+    );
+    dialog.scrollTop = 0;
+    title.focus();
+  };
+
+  const go = (p: InfoPage): void => {
+    stack.push(p);
+    show();
+  };
+
+  const back = (): void => {
+    if (stack.length > 1) {
+      stack.pop();
+      show();
+      return;
+    }
+    dialog.close();
+  };
+
+  backBtn.addEventListener('click', back);
+  closeBtn.addEventListener('click', () => {
+    closeAll = ctx.fromSettings === true;
+    dialog.close();
+  });
+  // Escape: ページ履歴があれば1つ戻り、無ければ閉じる（設定から開いた場合は設定へ戻る）。
+  dialog.addEventListener('cancel', (e) => {
+    if (stack.length > 1) {
+      e.preventDefault();
+      back();
+    }
+  });
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    if (closeAll && ctx.onCloseAll) ctx.onCloseAll();
+    else ctx.opener.focus();
+  });
+
+  dialog.append(
+    h('div', { class: 'dialog-head info-head' }, backBtn, closeBtn),
+    title,
+    body,
+    pageNav,
+    h('p', { class: 'copyright' }, COPYRIGHT),
+  );
+  document.body.append(dialog);
+  dialog.showModal();
+  show();
+  return dialog;
+}

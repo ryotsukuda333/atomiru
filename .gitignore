@@ -1,0 +1,65 @@
+# 依存・ビルド成果物
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+
+# テスト成果物
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+coverage/
+
+# 秘密情報（.env.example 等のテンプレートは追跡可）
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.wrangler/
+*.pem
+*.key
+*.p12
+secrets/
+*.secret
+*.secret.*
+
+# 個人バックアップ（アプリのエクスポートJSON等）
+backups/
+*.backup.json
+miru-swipe-backup*.json
+
+# 実データ検証領域（Git管理外。集計報告のみ docs に残す）
+verification/
+real-data/
+.real-data/
+*.real.json
+api-responses/
+catalog-snapshots/
+posters/
+
+# 実カタログ・個人メモ・ID対応表（公開しない）
+catalog.json
+catalog-*.json
+*.catalog.json
+local-notes.json
+netflix-ids.json
+
+# 別出力のビルド成果物・一時設定
+dist-*/
+wrangler.tmp.jsonc
+wrangler.*.local.jsonc
+*.local.json
+*.local.jsonc
+*.tmp
+tmp/
+
+# ログ・OS/エディター
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# 架空fixture（tests/fixtures/ 等）は除外しない。上記パターンに該当させないこと。

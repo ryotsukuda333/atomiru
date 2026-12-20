@@ -1,0 +1,27 @@
+{
+  "name": "miru-swipe",
+  "version": "0.0.0",
+  "private": true,
+  "description": "アトミル：日本のNetflixで観られるかもしれない作品をスワイプで探す非公式・非商用のWebアプリ",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "test": "vitest run",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261207.1",
+    "@playwright/test": "1.65.2",
+    "@types/node": "22.20.7",
+    "fake-indexeddb": "6.2.9",
+    "typescript": "7.0.2",
+    "vite": "8.4.2",
+    "vitest": "5.1.2"
+  }
+}

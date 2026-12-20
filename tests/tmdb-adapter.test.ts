@@ -1,0 +1,339 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  MAX_RETRY_AT_MS,
+  MAX_UPSTREAM_BODY_BYTES,
+  TmdbRequestError,
+  buildTmdbUrl,
+  createTmdbAdapter,
+  parseRetryAfter,
+  resolveAnimationGenreId,
+  resolveNetflixProviderId,
+  type TmdbRequest,
+} from '../worker/tmdb-adapter';
+import { createMemoryMeter, type FetchPort } from '../worker/types';
+
+const TOKEN = 'test-secret-token-DO-NOT-LEAK';
+const NOW = Date.parse('2026-12-09T03:00:00Z');
+
+function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json;charset=utf-8' },
+    ...init,
+  });
+}
+
+function setup(fetchImpl: FetchPort) {
+  const fetch = vi.fn(fetchImpl);
+  const meter = createMemoryMeter();
+  const adapter = createTmdbAdapter({ fetch, apiToken: TOKEN, now: () => NOW, meter });
+  return { fetch, meter, adapter };
+}
+
+const DISCOVER_MOVIE: TmdbRequest = { kind: 'discover', mediaType: 'movie', providerId: 8, page: 2 };
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('buildTmdbUrl: 固定JP条件', () => {
+  it('一般Discoverは国籍制限なし・region無し・JP/ja-JP/flatrate/adult除外', () => {
+    const url = buildTmdbUrl(DISCOVER_MOVIE);
+    expect(url.origin).toBe('https://api.themoviedb.org');
+    expect(url.pathname).toBe('/3/discover/movie');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      include_adult: 'false',
+      language: 'ja-JP',
+      page: '2',
+      sort_by: 'popularity.desc',
+      watch_region: 'JP',
+      with_watch_monetization_types: 'flatrate',
+      with_watch_providers: '8',
+    });
+    expect(url.searchParams.has('region')).toBe(false);
+    expect(url.searchParams.has('with_origin_country')).toBe(false);
+  });
+
+  it('日本アニメ枠だけwith_origin_country=JPと確認済みAnimation IDを付ける', () => {
+    const url = buildTmdbUrl({ kind: 'discover', mediaType: 'tv', providerId: 8, page: 1, japaneseAnime: { animationGenreId: 16 } });
+    expect(url.pathname).toBe('/3/discover/tv');
+    expect(url.searchParams.get('with_origin_country')).toBe('JP');
+    expect(url.searchParams.get('with_genres')).toBe('16');
+    expect(url.searchParams.get('watch_region')).toBe('JP');
+  });
+
+  it('provider/genre/configuration/details/watchProviders/陰性検索の固定path', () => {
+    expect(buildTmdbUrl({ kind: 'providers', mediaType: 'tv' }).toString()).toBe(
+      'https://api.themoviedb.org/3/watch/providers/tv?language=ja-JP&watch_region=JP',
+    );
+    expect(buildTmdbUrl({ kind: 'genres', mediaType: 'movie' }).toString()).toBe(
+      'https://api.themoviedb.org/3/genre/movie/list?language=ja-JP',
+    );
+    expect(buildTmdbUrl({ kind: 'configuration' }).toString()).toBe('https://api.themoviedb.org/3/configuration');
+    expect(buildTmdbUrl({ kind: 'details', mediaType: 'tv', id: 5 }).toString()).toBe(
+      'https://api.themoviedb.org/3/tv/5?language=ja-JP&append_to_response=translations',
+    );
+    expect(buildTmdbUrl({ kind: 'watchProviders', mediaType: 'movie', id: 7 }).pathname).toBe('/3/movie/7/watch/providers');
+    const s = buildTmdbUrl({ kind: 'negativeSearch', mediaType: 'movie', query: 'x/../../evil?a=1#' });
+    expect(s.pathname).toBe('/3/search/movie');
+    expect(s.searchParams.get('query')).toBe('x/../../evil?a=1#');
+    expect(s.hash).toBe('');
+  });
+
+  it('禁止URL: 未知種別・不正mediaType/ID/page・path注入は送信前に拒否', async () => {
+    const bad: unknown[] = [
+      { kind: 'proxy', url: 'https://evil.example/' },
+      { kind: 'providers', mediaType: '../../evil' },
+      { kind: 'discover', mediaType: 'movie', providerId: 0, page: 1 },
+      { kind: 'discover', mediaType: 'movie', providerId: 8, page: 0 },
+      { kind: 'discover', mediaType: 'movie', providerId: 8, page: 501 },
+      { kind: 'discover', mediaType: 'movie', providerId: 8, page: 1, japaneseAnime: { animationGenreId: -1 } },
+      { kind: 'details', mediaType: 'movie', id: '1/../../x' },
+      { kind: 'negativeSearch', mediaType: 'movie', query: '' },
+      { kind: 'negativeSearch', mediaType: 'movie', query: 'a\nb' },
+    ];
+    const { fetch, meter, adapter } = setup(async () => jsonResponse({}));
+    for (const b of bad) {
+      expect(() => buildTmdbUrl(b as TmdbRequest)).toThrow(TmdbRequestError);
+      await expect(adapter.execute(b as TmdbRequest)).rejects.toThrow(TmdbRequestError);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+    expect(meter.snapshot().upstream).toBe(0);
+  });
+});
+
+describe('createTmdbAdapter: 送信', () => {
+  it('fetchは注入・redirect:manual（自動追従なし）・signal付き。キーはAuthorizationのみでURLに含めない', async () => {
+    const { fetch, meter, adapter } = setup(async () =>
+      jsonResponse({ page: 2, total_pages: 3, total_results: 41, results: [] }),
+    );
+    const r = await adapter.execute(DISCOVER_MOVIE);
+    expect(r.ok).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(url).not.toContain(TOKEN);
+    expect(url.startsWith('https://api.themoviedb.org/3/')).toBe(true);
+    expect(init.redirect).toBe('manual');
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect((init.headers as Record<string, string>)['Authorization']).toBe(`Bearer ${TOKEN}`);
+    expect(meter.snapshot()).toEqual({ upstream: 1, kvRead: 0, http: 0, image: 0 });
+  });
+
+  it('不正なトークン・fetch未注入は作成時に拒否', () => {
+    expect(() => createTmdbAdapter({ fetch: vi.fn(), apiToken: '', now: () => NOW })).toThrow();
+    expect(() => createTmdbAdapter({ fetch: vi.fn(), apiToken: 'a\r\nX-Evil: 1', now: () => NOW })).toThrow();
+    expect(() => createTmdbAdapter({ fetch: undefined as unknown as FetchPort, apiToken: TOKEN, now: () => NOW })).toThrow();
+  });
+
+  it('Discover: 正規化・国籍欠損はnull・page一致検査', async () => {
+    const { adapter } = setup(async () =>
+      jsonResponse({
+        page: 2,
+        total_pages: 3,
+        total_results: 41,
+        results: [
+          { id: 10, title: '架空映画', original_title: 'Fictional', overview: 'あらすじ', poster_path: '/a.jpg', release_date: '2020-01-02', genre_ids: [16], adult: false },
+          { id: 11, title: null, poster_path: null, genre_ids: [], origin_country: [] },
+        ],
+      }),
+    );
+    const r = await adapter.execute(DISCOVER_MOVIE);
+    if (!r.ok) throw new Error(r.error.message);
+    expect(r.value.results[0]).toMatchObject({ id: 10, mediaType: 'movie', originCountries: null, genreIds: [16] });
+    expect(r.value.results[1]).toMatchObject({ id: 11, title: null, originCountries: null, overview: null });
+    expect(r.value.beyondLastPage).toBe(false);
+  });
+
+  it('total_pages=0・page超過かつ空resultsは枠完了、超過なのに結果ありはschema', async () => {
+    const a = setup(async () => jsonResponse({ page: 1, total_pages: 0, total_results: 0, results: [] }));
+    const r0 = await a.adapter.execute({ kind: 'discover', mediaType: 'tv', providerId: 8, page: 1 });
+    expect(r0.ok && r0.value.beyondLastPage).toBe(true);
+    const b = setup(async () => jsonResponse({ page: 2, total_pages: 1, total_results: 1, results: [{ id: 1 }] }));
+    const r1 = await b.adapter.execute(DISCOVER_MOVIE);
+    expect(!r1.ok && r1.error.kind).toBe('schema');
+    const c = setup(async () => jsonResponse({ page: 1, total_pages: 3, total_results: 1, results: [] }));
+    const r2 = await c.adapter.execute(DISCOVER_MOVIE);
+    expect(!r2.ok && r2.error.kind).toBe('schema'); // 要求page不一致
+  });
+
+  it('巨大本文: Content-Length無しでもストリーム中に1MiB超で打切り', async () => {
+    let pulled = 0;
+    const { adapter } = setup(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled++;
+          controller.enqueue(new Uint8Array(256 * 1024).fill(0x20));
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    const r = await adapter.execute(DISCOVER_MOVIE);
+    expect(!r.ok && r.error.kind).toBe('too_large');
+    expect(pulled).toBeLessThan(10);
+  });
+
+  it('巨大本文: 小さいContent-Lengthの偽装を信用しない／大きい宣言は即拒否', async () => {
+    const big = ' '.repeat(MAX_UPSTREAM_BODY_BYTES + 1);
+    const lie = setup(async () => new Response(big, { status: 200, headers: { 'Content-Type': 'application/json', 'Content-Length': '10' } }));
+    const r1 = await lie.adapter.execute(DISCOVER_MOVIE);
+    expect(!r1.ok && r1.error.kind).toBe('too_large');
+    const declared = setup(async () =>
+      new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json', 'Content-Length': String(MAX_UPSTREAM_BODY_BYTES + 1) } }),
+    );
+    const r2 = await declared.adapter.execute(DISCOVER_MOVIE);
+    expect(!r2.ok && r2.error.kind).toBe('too_large');
+  });
+
+  it('timeout: 応答待ち10秒でabortし、retryしない', async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | undefined;
+    const { fetch, adapter } = setup((_u, init) => {
+      signal = init.signal ?? undefined;
+      return new Promise<Response>(() => {});
+    });
+    const p = adapter.execute(DISCOVER_MOVIE);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const r = await p;
+    expect(!r.ok && r.error.kind).toBe('timeout');
+    expect(signal?.aborted).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('timeout: 本文読取りの停滞も10秒に含める', async () => {
+    vi.useFakeTimers();
+    const { adapter } = setup(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('{"page":'));
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    const p = adapter.execute(DISCOVER_MOVIE);
+    await vi.advanceTimersByTimeAsync(10_000);
+    const r = await p;
+    expect(!r.ok && r.error.kind).toBe('timeout');
+  });
+
+  it('429: Retry-After秒/HTTP日付/不正/欠損を有限時刻へ。retryしない', async () => {
+    const cases: [string | null, number][] = [
+      ['120', NOW + 120_000],
+      ['Wed, 09 Dec 2026 05:00:00 GMT', Date.parse('2026-12-09T05:00:00Z')],
+      ['Tue, 08 Dec 2026 00:00:00 GMT', NOW],
+      ['soon', NOW + 86_400_000],
+      ['-5', NOW + 86_400_000],
+      ['Mon, 31 Feb 2026 00:00:00 GMT', NOW + 86_400_000],
+      [null, NOW + 86_400_000],
+      ['', NOW + 86_400_000],
+      ['1.5', NOW + 86_400_000],
+      // 30日超の有効値は縮めない
+      [String(45 * 86_400), NOW + 45 * 86_400_000],
+      ['Sat, 23 Jan 2027 03:00:00 GMT', Date.parse('2027-01-23T03:00:00Z')], // 45日後のHTTP日付
+      ['99999999999', NOW + 99_999_999_999_000], // 約3170年後だがDate範囲内→そのまま
+      // Date範囲/安全整数を越える巨大値は最大時刻（実質停止）へ。24hへ縮めて早期再開しない
+      ['9999999999999', MAX_RETRY_AT_MS],
+      ['9'.repeat(400), MAX_RETRY_AT_MS],
+    ];
+    for (const [header, expected] of cases) {
+      const headers: Record<string, string> = header === null ? {} : { 'Retry-After': header };
+      const { fetch, adapter } = setup(async () => new Response('', { status: 429, headers }));
+      const r = await adapter.execute(DISCOVER_MOVIE);
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.error.kind).toBe('rate_limited');
+        expect(r.error.retryAt).toBe(expected);
+        expect(Number.isFinite(r.error.retryAt)).toBe(true);
+      }
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+    expect(parseRetryAfter('0', NOW)).toBe(NOW);
+    expect(parseRetryAfter('Fri, 31 Dec 9999 23:59:59 GMT', NOW)).toBe(Date.parse('9999-12-31T23:59:59Z'));
+    expect(Number.isSafeInteger(MAX_RETRY_AT_MS)).toBe(true);
+    expect(new Date(MAX_RETRY_AT_MS).getTime()).toBe(MAX_RETRY_AT_MS);
+    expect(Number.isNaN(new Date(MAX_RETRY_AT_MS + 1).getTime())).toBe(true);
+  });
+
+  it('302→別hostのLocationを提示されても追わず、呼出1回でterminalなredirect。キーは他へ送らない', async () => {
+    const { fetch, meter, adapter } = setup(async () =>
+      new Response(null, { status: 302, headers: { Location: 'https://evil.example/steal?x=1' } }),
+    );
+    const r = await adapter.execute(DISCOVER_MOVIE);
+    expect(!r.ok && r.error.kind).toBe('redirect');
+    expect(!r.ok && r.error.status).toBe(302);
+    expect(JSON.stringify(r)).not.toContain('evil');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls.every(([u]) => u.startsWith('https://api.themoviedb.org/3/'))).toBe(true);
+    expect(fetch.mock.calls[0]![1].redirect).toBe('manual');
+    expect(meter.snapshot().upstream).toBe(1);
+  });
+
+  it('opaqueredirect（manualでのstatus 0応答）もterminalなredirect', async () => {
+    const opaque = { type: 'opaqueredirect', status: 0, url: '', headers: new Headers(), body: null } as unknown as Response;
+    const { fetch, adapter } = setup(async () => opaque);
+    const r = await adapter.execute(DISCOVER_MOVIE);
+    expect(!r.ok && r.error).toMatchObject({ kind: 'redirect', status: null });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('401/403/3xx/5xx/4xx/通信失敗/不正JSON/schema/content-typeを区別し、すべて1回だけ', async () => {
+    const cases: [() => Promise<Response>, string, number | null][] = [
+      [async () => new Response('', { status: 401 }), 'auth', 401],
+      [async () => new Response('', { status: 403 }), 'auth', 403],
+      [async () => new Response('', { status: 302, headers: { Location: 'https://evil.example/' } }), 'redirect', 302],
+      [async () => new Response('', { status: 503 }), 'server', 503],
+      [async () => new Response('', { status: 422 }), 'client', 422],
+      [async () => { throw new TypeError('connection reset'); }, 'network', null],
+      [async () => new Response('{not json', { status: 200, headers: { 'Content-Type': 'application/json' } }), 'schema', 200],
+      [async () => jsonResponse({ results: 'x' }), 'schema', 200],
+      [async () => new Response('<html>', { status: 200, headers: { 'Content-Type': 'text/html' } }), 'schema', 200],
+    ];
+    for (const [impl, kind, status] of cases) {
+      const { fetch, meter, adapter } = setup(impl);
+      const r = await adapter.execute(DISCOVER_MOVIE);
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.error.kind).toBe(kind);
+        expect(r.error.status).toBe(status);
+        expect(JSON.stringify(r.error)).not.toContain(TOKEN);
+        expect(JSON.stringify(r.error)).not.toContain('evil');
+      }
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(meter.snapshot().upstream).toBe(1);
+    }
+  });
+
+  it('configuration/details/watchProviders/陰性検索の最小抽出', async () => {
+    const conf = setup(async () => jsonResponse({ images: { secure_base_url: 'https://image.tmdb.org/t/p/', poster_sizes: ['w342'] }, change_keys: [] }));
+    const c = await conf.adapter.execute({ kind: 'configuration' });
+    expect(c.ok && c.value).toEqual({ secureBaseUrl: 'https://image.tmdb.org/t/p/', posterSizes: ['w342'] });
+
+    const det = setup(async () =>
+      jsonResponse({ id: 5, origin_country: ['JP'], production_countries: [{ iso_3166_1: 'JP', name: 'Japan' }], translations: { translations: [{ iso_639_1: 'ja', iso_3166_1: 'JP', data: {} }] } }),
+    );
+    const d = await det.adapter.execute({ kind: 'details', mediaType: 'tv', id: 5 });
+    expect(d.ok && d.value).toEqual({ mediaType: 'tv', id: 5, originCountries: ['JP'], productionCountries: ['JP'], translationLocales: ['ja-JP'] });
+
+    const wp = setup(async () => jsonResponse({ id: 7, results: { US: { flatrate: [{ provider_id: 99 }] }, JP: { flatrate: [{ provider_id: 8 }] } } }));
+    const w = await wp.adapter.execute({ kind: 'watchProviders', mediaType: 'movie', id: 7 });
+    expect(w.ok && w.value.jpFlatrateProviderIds).toEqual([8]);
+
+    const se = setup(async () => jsonResponse({ page: 1, total_pages: 0, total_results: 0, results: [] }));
+    const s = await se.adapter.execute({ kind: 'negativeSearch', mediaType: 'movie', query: '存在しない架空作品' });
+    expect(s.ok && s.value).toEqual({ mediaType: 'movie', totalResults: 0, ids: [] });
+  });
+});
+
+describe('一覧照合: IDを決め打ちしない', () => {
+  it('Netflixは名称完全一致の1件だけ。広告付きは混ぜない', () => {
+    expect(resolveNetflixProviderId([{ id: 8, name: 'Netflix' }, { id: 1796, name: 'Netflix basic with Ads' }])).toEqual({ ok: true, id: 8 });
+    expect(resolveNetflixProviderId([{ id: 1796, name: 'Netflix basic with Ads' }])).toEqual({ ok: false, reason: 'not_found' });
+    expect(resolveNetflixProviderId([{ id: 8, name: 'Netflix' }, { id: 9, name: 'Netflix' }])).toEqual({ ok: false, reason: 'ambiguous' });
+  });
+
+  it('Animationはgenre一覧の名称から確認', () => {
+    expect(resolveAnimationGenreId([{ id: 28, name: 'アクション' }, { id: 16, name: 'アニメーション' }])).toEqual({ ok: true, id: 16 });
+    expect(resolveAnimationGenreId([{ id: 28, name: 'アクション' }])).toEqual({ ok: false, reason: 'not_found' });
+  });
+});

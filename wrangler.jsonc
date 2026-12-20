@@ -1,0 +1,23 @@
+// みるスワイプ Worker設定（未デプロイ。デプロイ手順は案内しない）。
+// - KV namespace IDは未設定のプレースホルダー。実IDやSecretはここに書かない。
+// - ENABLE_UPSTREAM / TMDB_API_TOKEN / VERIFY_DATE は定義しない（未指定=上流0回）。
+// - compatibility_dateはinstalled @cloudflare/workers-types (5.20261207.1) 以前の日付。実runtimeでの確認は未実施。
+{
+  "name": "miru-swipe",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    // /share/* は作品別共有ページ（GET/HEADのみ・KV readのみ）。
+    "run_worker_first": ["/api/*", "/share/*"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "CATALOG_COORDINATOR", "class_name": "CatalogCoordinatorObject" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["CatalogCoordinatorObject"] }],
+  "kv_namespaces": [{ "binding": "CATALOG_KV", "id": "UNSET_KV_NAMESPACE_ID" }],
+  // Cron無効。初回構築はGET /api/catalogで有効版が無いときに固定DOのregister()を遅延起動する。
+  "triggers": { "crons": [] },
+  "observability": { "enabled": false }
+}

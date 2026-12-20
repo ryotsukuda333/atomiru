@@ -1,0 +1,99 @@
+# CI（毎回）と Cloudflare Worker + Assets への配備（main かつ vars.DEPLOY_ENABLED == 'true' のときだけ）。
+# - 変数・秘密は run: へ直接埋め込まず、env 経由で渡してシェル側で検証する。
+# - Cloudflare の秘密はデプロイ手順だけに渡す。TMDB_API_TOKEN は GitHub に置かない（Worker Secret のみ）。
+name: CI / Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test -- --run
+
+      - name: Validate deploy variables
+        if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+        env:
+          PUBLIC_SITE_URL: ${{ vars.VITE_PUBLIC_SITE_URL }}
+          CATALOG_KV_ID: ${{ vars.CATALOG_KV_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PUBLIC_SITE_URL}" ]; then
+            echo "::error::vars.VITE_PUBLIC_SITE_URL is required for deploy"
+            exit 1
+          fi
+          if ! printf '%s' "${CATALOG_KV_ID}" | grep -Eq '^[0-9a-f]{32}$'; then
+            echo "::error::vars.CATALOG_KV_ID must be 32 lowercase hex characters"
+            exit 1
+          fi
+
+      - name: Build (shared catalog mode)
+        env:
+          VITE_CATALOG_MODE: shared
+          # デプロイ時だけ公開URLを渡す（値の形式は vite.config.ts の既存検証でビルド時に確認）。
+          VITE_PUBLIC_SITE_URL: ${{ (github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true') && vars.VITE_PUBLIC_SITE_URL || '' }}
+        run: npm run build
+
+      - name: Prepare wrangler config
+        if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+        env:
+          CATALOG_KV_ID: ${{ vars.CATALOG_KV_ID }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${CATALOG_KV_ID}" | grep -Eq '^[0-9a-f]{32}$'
+          test "$(grep -c 'UNSET_KV_NAMESPACE_ID' wrangler.jsonc)" -eq 1
+          sed -i "s/UNSET_KV_NAMESPACE_ID/${CATALOG_KV_ID}/" wrangler.jsonc
+          if grep -q 'UNSET_KV_NAMESPACE_ID' wrangler.jsonc; then
+            echo "::error::KV namespace id placeholder was not replaced"
+            exit 1
+          fi
+
+      - name: Resolve ENABLE_UPSTREAM
+        if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+        env:
+          RAW_ENABLE_UPSTREAM: ${{ vars.ENABLE_UPSTREAM }}
+        run: |
+          set -euo pipefail
+          if [ "${RAW_ENABLE_UPSTREAM}" = "true" ]; then
+            echo "ENABLE_UPSTREAM_VALUE=true" >> "$GITHUB_ENV"
+          else
+            echo "ENABLE_UPSTREAM_VALUE=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Deploy to Cloudflare
+        if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          wranglerVersion: '4.176.0'
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy --name atomiru --var ENABLE_UPSTREAM:${{ env.ENABLE_UPSTREAM_VALUE }}

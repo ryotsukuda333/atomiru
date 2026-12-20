@@ -1,0 +1,558 @@
+// TMDB上流アダプター。明示した種類のendpointだけを固定条件で1回ずつ呼ぶ。
+// - 秘密は引数で注入し、Authorizationヘッダーにだけ置く（URL・エラー文には含めない）。
+// - fetchは引数注入。redirect:'manual'で自動追従を無効化し、3xx/opaqueredirectはterminal
+//   （Locationは追わず、キーを他へ送らず、追加送信0）。本文込み10秒、展開後本文1MiBで打切り。
+// - retryしない。予算・再試行・429の永続化はcoordinator側の責務。
+import { isMediaType, isWorkId } from '../src/domain/key';
+import type { MediaType } from '../src/domain/types';
+import {
+  NOOP_METER,
+  type DiscoverItem,
+  type DiscoverPage,
+  type FetchPort,
+  type GenreEntry,
+  type MeterPort,
+  type ProviderEntry,
+  type SearchSummary,
+  type TitleDetails,
+  type TmdbConfiguration,
+  type UpstreamError,
+  type UpstreamErrorKind,
+  type UpstreamResult,
+  type WatchProvidersJp,
+} from './types';
+
+export const TMDB_API_ORIGIN = 'https://api.themoviedb.org' as const;
+export const UPSTREAM_TIMEOUT_MS = 10_000;
+export const MAX_UPSTREAM_BODY_BYTES = 1024 * 1024;
+export const DEFAULT_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
+/**
+ * retryAtの上限＝Dateで表現できる最大時刻（8.64e15ms、安全整数内）。
+ * 表現できない巨大なRetry-Afterはここへ倒す（実質の停止。短縮して早期再開しない）。
+ */
+export const MAX_RETRY_AT_MS = 8_640_000_000_000_000;
+export const MAX_DISCOVER_PAGE = 500;
+const MAX_SEARCH_QUERY_CHARS = 100;
+const MAX_RESULTS_PER_PAGE = 100;
+
+// ---- リクエスト種別（任意URL/任意pathは表現できない） ----
+
+export interface JapaneseAnimeCondition {
+  /** genre一覧で照合済みのAnimation ID。 */
+  readonly animationGenreId: number;
+}
+
+export type TmdbRequest =
+  | { readonly kind: 'providers'; readonly mediaType: MediaType }
+  | { readonly kind: 'genres'; readonly mediaType: MediaType }
+  | { readonly kind: 'configuration' }
+  | {
+      readonly kind: 'discover';
+      readonly mediaType: MediaType;
+      /** provider一覧で確認したNetflix JP ID。 */
+      readonly providerId: number;
+      readonly page: number;
+      /** 日本アニメ枠のみ指定。with_genres+with_origin_country=JPを付ける。 */
+      readonly japaneseAnime?: JapaneseAnimeCondition;
+    }
+  | { readonly kind: 'details'; readonly mediaType: MediaType; readonly id: number }
+  | { readonly kind: 'watchProviders'; readonly mediaType: MediaType; readonly id: number }
+  | { readonly kind: 'negativeSearch'; readonly mediaType: MediaType; readonly query: string };
+
+export type TmdbRequestKind = TmdbRequest['kind'];
+
+export interface TmdbResponseMap {
+  providers: readonly ProviderEntry[];
+  genres: readonly GenreEntry[];
+  configuration: TmdbConfiguration;
+  discover: DiscoverPage;
+  details: TitleDetails;
+  watchProviders: WatchProvidersJp;
+  negativeSearch: SearchSummary;
+}
+
+export class TmdbRequestError extends Error {}
+
+function assertMediaType(v: unknown): asserts v is MediaType {
+  if (!isMediaType(v)) throw new TmdbRequestError('mediaType must be movie or tv');
+}
+function assertId(v: unknown, name: string): asserts v is number {
+  if (!isWorkId(v)) throw new TmdbRequestError(`${name} must be a positive safe integer`);
+}
+
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001F\u007F-\u009F]/u;
+
+/** 固定origin・固定path・固定queryからURLを組む。不正な入力は例外（送信前）。 */
+export function buildTmdbUrl(req: TmdbRequest): URL {
+  const url = new URL(TMDB_API_ORIGIN);
+  const q = url.searchParams;
+  switch (req.kind) {
+    case 'providers':
+      assertMediaType(req.mediaType);
+      url.pathname = `/3/watch/providers/${req.mediaType}`;
+      q.set('language', 'ja-JP');
+      q.set('watch_region', 'JP');
+      break;
+    case 'genres':
+      assertMediaType(req.mediaType);
+      url.pathname = `/3/genre/${req.mediaType}/list`;
+      q.set('language', 'ja-JP');
+      break;
+    case 'configuration':
+      url.pathname = '/3/configuration';
+      break;
+    case 'discover': {
+      assertMediaType(req.mediaType);
+      assertId(req.providerId, 'providerId');
+      if (!Number.isSafeInteger(req.page) || req.page < 1 || req.page > MAX_DISCOVER_PAGE) {
+        throw new TmdbRequestError(`page must be 1..${MAX_DISCOVER_PAGE}`);
+      }
+      url.pathname = `/3/discover/${req.mediaType}`;
+      q.set('include_adult', 'false');
+      q.set('language', 'ja-JP');
+      q.set('page', String(req.page));
+      q.set('sort_by', 'popularity.desc');
+      q.set('watch_region', 'JP');
+      q.set('with_watch_monetization_types', 'flatrate');
+      q.set('with_watch_providers', String(req.providerId));
+      if (req.japaneseAnime !== undefined) {
+        assertId(req.japaneseAnime.animationGenreId, 'animationGenreId');
+        q.set('with_genres', String(req.japaneseAnime.animationGenreId));
+        q.set('with_origin_country', 'JP');
+      }
+      break;
+    }
+    case 'details':
+      assertMediaType(req.mediaType);
+      assertId(req.id, 'id');
+      url.pathname = `/3/${req.mediaType}/${req.id}`;
+      q.set('language', 'ja-JP');
+      q.set('append_to_response', 'translations');
+      break;
+    case 'watchProviders':
+      assertMediaType(req.mediaType);
+      assertId(req.id, 'id');
+      url.pathname = `/3/${req.mediaType}/${req.id}/watch/providers`;
+      break;
+    case 'negativeSearch': {
+      assertMediaType(req.mediaType);
+      const query = req.query;
+      if (
+        typeof query !== 'string' ||
+        query.trim() === '' ||
+        [...query].length > MAX_SEARCH_QUERY_CHARS ||
+        CONTROL.test(query)
+      ) {
+        throw new TmdbRequestError('invalid search query');
+      }
+      url.pathname = `/3/search/${req.mediaType}`;
+      q.set('include_adult', 'false');
+      q.set('language', 'ja-JP');
+      q.set('page', '1');
+      q.set('query', query);
+      break;
+    }
+    default: {
+      const never: never = req;
+      throw new TmdbRequestError(`unknown request kind ${String((never as { kind?: unknown }).kind)}`);
+    }
+  }
+  if (url.origin !== TMDB_API_ORIGIN || url.username !== '' || url.password !== '' || url.hash !== '') {
+    throw new TmdbRequestError('refusing non-TMDB URL');
+  }
+  return url;
+}
+
+// ---- Retry-After ----
+
+const IMF_FIXDATE = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+
+/**
+ * Retry-After（delay-secondsまたはIMF-fixdate）を有限のエポックmsへ。
+ * - 有効値は長さに関わらず尊重する（30日超でも縮めない）。過去日時はnow。
+ * - 欠損・不正はnow+24h。
+ * - 有効だがDate範囲/安全整数を越える巨大値はMAX_RETRY_AT_MSへ倒す（早期再開しない）。
+ */
+export function parseRetryAfter(header: string | null, nowMs: number): number {
+  if (!Number.isFinite(nowMs)) throw new RangeError('invalid now');
+  const fallback = Math.min(nowMs + DEFAULT_RETRY_AFTER_MS, MAX_RETRY_AT_MS);
+  if (header === null) return fallback;
+  const v = header.trim();
+  if (/^\d+$/.test(v)) {
+    const seconds = Number(v); // 桁あふれはInfinity
+    if (!Number.isSafeInteger(seconds)) return MAX_RETRY_AT_MS;
+    const at = nowMs + seconds * 1000;
+    return Number.isFinite(at) && at < MAX_RETRY_AT_MS ? at : MAX_RETRY_AT_MS;
+  }
+  if (IMF_FIXDATE.test(v)) {
+    const t = Date.parse(v);
+    if (!Number.isFinite(t)) return fallback;
+    // 曜日・暦日の不整合（例: 31 Feb）はDate.parseが補正するので往復で確認する。
+    if (new Date(t).toUTCString() !== v) return fallback;
+    return Math.min(Math.max(t, nowMs), MAX_RETRY_AT_MS);
+  }
+  return fallback;
+}
+
+// ---- 送信と本文読取り ----
+
+class Timeout {}
+
+function err(kind: UpstreamErrorKind, status: number | null, message: string, retryAt?: number): UpstreamResult<never> {
+  const error: UpstreamError = retryAt === undefined ? { kind, status, message } : { kind, status, message, retryAt };
+  return { ok: false, error };
+}
+
+async function readLimited(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  deadline: Promise<never>,
+): Promise<Uint8Array | 'too_large'> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await Promise.race([reader.read(), deadline]);
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        void reader.cancel().catch(() => {});
+        return 'too_large';
+      }
+      chunks.push(value);
+    }
+  } catch (e) {
+    void reader.cancel().catch(() => {});
+    throw e;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+function discardBody(res: Response): void {
+  if (res.body) void res.body.cancel().catch(() => {});
+}
+
+export interface TmdbAdapterOptions {
+  readonly fetch: FetchPort;
+  /** TMDB API Read Access Token。Authorizationヘッダーにだけ使う。 */
+  readonly apiToken: string;
+  readonly now: () => number;
+  /** 上流HTTP送信試行を数える（1呼出=1）。予算判定はしない。 */
+  readonly meter?: MeterPort;
+  /** 試験用。既定10秒。 */
+  readonly timeoutMs?: number;
+}
+
+export interface TmdbAdapter {
+  /** 1回だけ送信する。retryしない。不正な入力はTmdbRequestError（送信前・未計上）。 */
+  execute<R extends TmdbRequest>(req: R): Promise<UpstreamResult<TmdbResponseMap[R['kind']]>>;
+}
+
+export function createTmdbAdapter(options: TmdbAdapterOptions): TmdbAdapter {
+  const { fetch: fetchPort, apiToken, now } = options;
+  const meter = options.meter ?? NOOP_METER;
+  const timeoutMs = options.timeoutMs ?? UPSTREAM_TIMEOUT_MS;
+  if (typeof fetchPort !== 'function') throw new TypeError('fetch must be injected');
+  if (typeof apiToken !== 'string' || apiToken.length < 1 || apiToken.length > 4096 || !/^[\x21-\x7E]+$/.test(apiToken)) {
+    throw new TypeError('apiToken is missing or malformed');
+  }
+
+  async function execute<R extends TmdbRequest>(req: R): Promise<UpstreamResult<TmdbResponseMap[R['kind']]>> {
+    const url = buildTmdbUrl(req); // 送信前の検査（失敗は計上しない）
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Timeout());
+      }, timeoutMs);
+    });
+    deadline.catch(() => {});
+    meter.count('upstream');
+    try {
+      let res: Response;
+      try {
+        res = await Promise.race([
+          fetchPort(url.toString(), {
+            method: 'GET',
+            // 'error'は実fetchで3xxをTypeError(=network、再試行対象)にしてしまうため、
+            // manualで追従を止め、下のstatus/type検査でterminalのredirectにする。
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: { Accept: 'application/json', Authorization: `Bearer ${apiToken}` },
+          }),
+          deadline,
+        ]);
+      } catch (e) {
+        if (e instanceof Timeout || controller.signal.aborted) return err('timeout', null, 'upstream timed out');
+        return err('network', null, 'upstream request failed');
+      }
+      const status = res.status;
+      if ((res.type as string) === 'opaqueredirect' || (status >= 300 && status < 400)) {
+        discardBody(res);
+        return err('redirect', status === 0 ? null : status, 'redirect is not allowed');
+      }
+      if (res.url !== '' && !res.url.startsWith(`${TMDB_API_ORIGIN}/`)) {
+        discardBody(res);
+        return err('redirect', status, 'response came from an unexpected origin');
+      }
+      if (status === 429) {
+        discardBody(res);
+        return err('rate_limited', status, 'rate limited', parseRetryAfter(res.headers.get('Retry-After'), now()));
+      }
+      if (status === 401 || status === 403) {
+        discardBody(res);
+        return err('auth', status, 'authentication rejected');
+      }
+      if (status >= 500 && status <= 599) {
+        discardBody(res);
+        return err('server', status, 'upstream server error');
+      }
+      if (status !== 200) {
+        discardBody(res);
+        return err('client', status, 'unexpected upstream status');
+      }
+      const ctype = res.headers.get('Content-Type');
+      if (ctype !== null && !/^application\/json\b/i.test(ctype.trim())) {
+        discardBody(res);
+        return err('schema', status, 'unexpected content-type');
+      }
+      const declared = res.headers.get('Content-Length');
+      if (declared !== null && /^\d+$/.test(declared) && Number(declared) > MAX_UPSTREAM_BODY_BYTES) {
+        discardBody(res);
+        return err('too_large', status, 'response body too large');
+      }
+      if (res.body === null) return err('schema', status, 'empty body');
+      let bytes: Uint8Array | 'too_large';
+      try {
+        bytes = await readLimited(res.body, MAX_UPSTREAM_BODY_BYTES, deadline);
+      } catch (e) {
+        if (e instanceof Timeout || controller.signal.aborted) return err('timeout', status, 'upstream timed out');
+        return err('network', status, 'failed reading upstream body');
+      }
+      if (bytes === 'too_large') return err('too_large', status, 'response body too large');
+      let json: unknown;
+      try {
+        json = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes));
+      } catch {
+        return err('schema', status, 'invalid JSON or UTF-8');
+      }
+      const parsed = parseResponse(req, json);
+      if (parsed === null) return err('schema', status, `unexpected ${req.kind} response shape`);
+      return { ok: true, value: parsed as TmdbResponseMap[R['kind']] };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  return { execute };
+}
+
+// ---- 応答schema（必要項目だけを抽出し、生応答は保持しない） ----
+
+type Obj = Record<string, unknown>;
+function isObj(v: unknown): v is Obj {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+function isNonNegInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+}
+/** 欠損/null→null、文字列→そのまま、それ以外→undefined（schemaエラー）。 */
+function optString(v: unknown): string | null | undefined {
+  if (v === undefined || v === null) return null;
+  return typeof v === 'string' ? v : undefined;
+}
+const COUNTRY = /^[A-Z]{2}$/;
+function countryList(v: unknown): string[] | null | undefined {
+  if (v === undefined || v === null) return null;
+  if (!Array.isArray(v) || v.length > 50) return undefined;
+  if (!v.every((c): c is string => typeof c === 'string' && COUNTRY.test(c))) return undefined;
+  return v.length === 0 ? null : [...v];
+}
+function idList(v: unknown, max: number): number[] | undefined {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.length > max) return undefined;
+  if (!v.every((x): x is number => isWorkId(x))) return undefined;
+  return [...v];
+}
+
+function parseNamedList(v: unknown, listField: string, idField: string, nameField: string): { id: number; name: string }[] | null {
+  if (!isObj(v)) return null;
+  const list = v[listField];
+  if (!Array.isArray(list) || list.length > 2000) return null;
+  const out: { id: number; name: string }[] = [];
+  for (const e of list) {
+    if (!isObj(e) || !isWorkId(e[idField]) || typeof e[nameField] !== 'string') return null;
+    out.push({ id: e[idField], name: e[nameField] });
+  }
+  return out;
+}
+
+function parseDiscoverItem(mediaType: MediaType, v: unknown): DiscoverItem | null {
+  if (!isObj(v) || !isWorkId(v['id'])) return null;
+  const title = optString(mediaType === 'movie' ? v['title'] : v['name']);
+  const originalTitle = optString(mediaType === 'movie' ? v['original_title'] : v['original_name']);
+  const overview = optString(v['overview']);
+  const posterPath = optString(v['poster_path']);
+  const date = optString(mediaType === 'movie' ? v['release_date'] : v['first_air_date']);
+  const genreIds = idList(v['genre_ids'], 50);
+  const originCountries = countryList(v['origin_country']);
+  const adult = v['adult'];
+  if (
+    title === undefined || originalTitle === undefined || overview === undefined || posterPath === undefined ||
+    date === undefined || genreIds === undefined || originCountries === undefined ||
+    (adult !== undefined && typeof adult !== 'boolean')
+  ) {
+    return null;
+  }
+  return {
+    mediaType,
+    id: v['id'],
+    title,
+    originalTitle,
+    overview,
+    posterPath,
+    date,
+    genreIds,
+    originCountries,
+    adult: adult === true,
+    voteAverage: finiteOrNull(v['vote_average']),
+    voteCount: finiteOrNull(v['vote_count']),
+  };
+}
+
+/** 評価は任意情報。不正値は作品ごと捨てずにnullへ落とす。 */
+function finiteOrNull(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function parseDiscover(mediaType: MediaType, requestedPage: number, v: unknown): DiscoverPage | null {
+  if (!isObj(v)) return null;
+  const { page, total_pages: totalPages, total_results: totalResults, results } = v;
+  if (!isNonNegInt(page) || page !== requestedPage) return null;
+  if (!isNonNegInt(totalPages) || !isNonNegInt(totalResults)) return null;
+  if (!Array.isArray(results) || results.length > MAX_RESULTS_PER_PAGE) return null;
+  const beyondLastPage = page > totalPages;
+  if (beyondLastPage && results.length > 0) return null; // 矛盾応答を成功扱いしない
+  const items: DiscoverItem[] = [];
+  for (const r of results) {
+    const item = parseDiscoverItem(mediaType, r);
+    if (item === null) return null;
+    items.push(item);
+  }
+  return { mediaType, page, totalPages, totalResults, results: items, beyondLastPage };
+}
+
+function parseConfiguration(v: unknown): TmdbConfiguration | null {
+  if (!isObj(v) || !isObj(v['images'])) return null;
+  const images = v['images'];
+  const base = images['secure_base_url'];
+  const sizes = images['poster_sizes'];
+  if (typeof base !== 'string' || base.length > 200) return null;
+  if (!Array.isArray(sizes) || sizes.length > 50 || !sizes.every((s) => typeof s === 'string' && s.length <= 20)) {
+    return null;
+  }
+  return { secureBaseUrl: base, posterSizes: [...(sizes as string[])] };
+}
+
+function parseDetails(mediaType: MediaType, id: number, v: unknown): TitleDetails | null {
+  if (!isObj(v) || v['id'] !== id) return null;
+  const originCountries = countryList(v['origin_country']);
+  if (originCountries === undefined) return null;
+  const pcRaw = v['production_countries'] ?? [];
+  if (!Array.isArray(pcRaw) || pcRaw.length > 50) return null;
+  const productionCountries: string[] = [];
+  for (const pc of pcRaw) {
+    if (!isObj(pc) || typeof pc['iso_3166_1'] !== 'string' || !COUNTRY.test(pc['iso_3166_1'])) return null;
+    productionCountries.push(pc['iso_3166_1']);
+  }
+  const tr = v['translations'];
+  if (!isObj(tr) || !Array.isArray(tr['translations']) || tr['translations'].length > 500) return null;
+  const translationLocales: string[] = [];
+  for (const t of tr['translations']) {
+    if (!isObj(t) || typeof t['iso_639_1'] !== 'string' || typeof t['iso_3166_1'] !== 'string') return null;
+    if (!/^[a-z]{2}$/.test(t['iso_639_1']) || !COUNTRY.test(t['iso_3166_1'])) return null;
+    translationLocales.push(`${t['iso_639_1']}-${t['iso_3166_1']}`);
+  }
+  return { mediaType, id, originCountries, productionCountries, translationLocales };
+}
+
+function parseWatchProviders(mediaType: MediaType, id: number, v: unknown): WatchProvidersJp | null {
+  if (!isObj(v) || v['id'] !== id || !isObj(v['results'])) return null;
+  const jp = v['results']['JP'];
+  if (jp === undefined) return { mediaType, id, jpFlatrateProviderIds: [] };
+  if (!isObj(jp)) return null;
+  const flat = jp['flatrate'] ?? [];
+  if (!Array.isArray(flat) || flat.length > 200) return null;
+  const ids: number[] = [];
+  for (const p of flat) {
+    if (!isObj(p) || !isWorkId(p['provider_id'])) return null;
+    ids.push(p['provider_id']);
+  }
+  return { mediaType, id, jpFlatrateProviderIds: ids };
+}
+
+function parseSearch(mediaType: MediaType, v: unknown): SearchSummary | null {
+  if (!isObj(v) || !isNonNegInt(v['total_results']) || !Array.isArray(v['results'])) return null;
+  const ids: number[] = [];
+  for (const r of v['results'] as unknown[]) {
+    if (!isObj(r) || !isWorkId(r['id'])) return null;
+    ids.push(r['id']);
+  }
+  return { mediaType, totalResults: v['total_results'], ids };
+}
+
+function parseResponse(req: TmdbRequest, json: unknown): unknown {
+  switch (req.kind) {
+    case 'providers':
+      return parseNamedList(json, 'results', 'provider_id', 'provider_name');
+    case 'genres':
+      return parseNamedList(json, 'genres', 'id', 'name');
+    case 'configuration':
+      return parseConfiguration(json);
+    case 'discover':
+      return parseDiscover(req.mediaType, req.page, json);
+    case 'details':
+      return parseDetails(req.mediaType, req.id, json);
+    case 'watchProviders':
+      return parseWatchProviders(req.mediaType, req.id, json);
+    case 'negativeSearch':
+      return parseSearch(req.mediaType, json);
+  }
+}
+
+// ---- 一覧の照合（ID決め打ちをしない） ----
+
+export type ResolveResult =
+  | { readonly ok: true; readonly id: number }
+  | { readonly ok: false; readonly reason: 'not_found' | 'ambiguous' };
+
+/**
+ * JP provider一覧から名称が厳密に`Netflix`のIDを1つだけ選ぶ。
+ * 広告付きプラン等の別名は混ぜない。0件/複数件は更新停止の判断材料として返す。
+ */
+export function resolveNetflixProviderId(providers: readonly ProviderEntry[]): ResolveResult {
+  const hits = providers.filter((p) => p.name.trim() === 'Netflix');
+  const ids = [...new Set(hits.map((p) => p.id))];
+  if (ids.length === 0) return { ok: false, reason: 'not_found' };
+  if (ids.length > 1) return { ok: false, reason: 'ambiguous' };
+  return { ok: true, id: ids[0] as number };
+}
+
+/** 確認候補の名称（ja-JP一覧は`アニメーション`の想定。実API未検証）。 */
+export const ANIMATION_GENRE_NAMES: readonly string[] = ['アニメーション', 'Animation'];
+
+export function resolveAnimationGenreId(genres: readonly GenreEntry[]): ResolveResult {
+  const ids = [...new Set(genres.filter((g) => ANIMATION_GENRE_NAMES.includes(g.name.trim())).map((g) => g.id))];
+  if (ids.length === 0) return { ok: false, reason: 'not_found' };
+  if (ids.length > 1) return { ok: false, reason: 'ambiguous' };
+  return { ok: true, id: ids[0] as number };
+}

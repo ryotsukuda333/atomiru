@@ -1,0 +1,666 @@
+// sharedモード（VITE_CATALOG_MODE=sharedでビルドした別サーバー）の1件だけの試験。
+// /api/catalog は架空カタログ（makeDemoCatalogからTS生成し、IDを試験用1..120へ振り直したもの）で
+// route.fulfillする。取得した実JSON・実APIは使わない。架空デモ（demo.spec.ts）の試験とは別物。
+// MIRU_SHARED_E2E_BASE_URL 未指定ならskip（未実施）。
+import { expect, test, type Locator, type Page } from '@playwright/test';
+import { makeDemoCatalog } from '../../src/demo/catalog';
+import { buildQueue, type Catalog, type Work, type WorkKey } from '../../src/domain/index';
+import { matchesGenre } from '../../src/ui/genres';
+
+const UPSTREAM_HOST = /(^|\.)(themoviedb\.org|tmdb\.org|justwatch\.com)$/i;
+
+/** 試験用の架空カタログ。IDは1..120、keyはmediaType:id、versionはtest-jp-日付、画像なし。 */
+function makeTestCatalog(nowMs: number): Catalog {
+  const base = makeDemoCatalog(nowMs);
+  const items: Work[] = base.items.map((w, i) => {
+    const id = i + 1;
+    return { ...w, id, key: `${w.mediaType}:${id}` as WorkKey, posterPath: null };
+  });
+  return { ...base, version: `test-jp-${base.jobDateJst}`, imageConfig: null, items };
+}
+
+const appRoot = (p: Page): Locator => p.locator('#app');
+const ticket = (p: Page): Locator => p.getByRole('article');
+const statusLine = (p: Page): Locator => p.locator('.dock').getByRole('status');
+/** 探すの「戻る」は非表示（hidden・Tab対象外）。処理は将来用に残すため、要素へclickイベントを送って検証する。 */
+const backButton = (p: Page): Locator => p.locator('.actions .act.back');
+async function clickBack(p: Page): Promise<void> {
+  await expect(backButton(p)).toHaveCount(1);
+  await expect(backButton(p)).toBeHidden();
+  await backButton(p).dispatchEvent('click');
+}
+const nav = (p: Page): Locator => p.getByRole('navigation', { name: '画面' });
+const filterRadio = (p: Page, label: string): Locator =>
+  p.getByRole('radio', { name: new RegExp(`^(?:✓\\s*)?${label}$`) });
+
+async function idle(p: Page): Promise<void> {
+  await expect(appRoot(p)).not.toHaveAttribute('aria-busy');
+}
+
+test('shared: 初期の共通キャッシュ確認1回、その後100判断（Undo/フィルター/棚/設定を含む）で追加取得0', async ({
+  page,
+  context,
+}, testInfo) => {
+  const sharedBase = String(testInfo.config.metadata['sharedBaseURL'] ?? '');
+  test.skip(sharedBase === '', 'MIRU_SHARED_E2E_BASE_URL 未指定のため shared 試験は未実施');
+  test.setTimeout(300_000);
+
+  const origin = new URL(sharedBase).origin;
+  const body = JSON.stringify(makeTestCatalog(Date.now() - 60_000));
+  const net = { catalogFetches: 0, otherLocal: 0, upstream: [] as string[], otherExternal: [] as string[] };
+  await context.route(
+    () => true,
+    async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === origin && url.pathname === '/api/catalog') {
+        net.catalogFetches++;
+        await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body });
+        return;
+      }
+      if (url.origin === origin) {
+        net.otherLocal++;
+        await route.continue();
+        return;
+      }
+      (UPSTREAM_HOST.test(url.hostname) ? net.upstream : net.otherExternal).push(url.host);
+      await route.abort('blockedbyclient');
+    },
+  );
+
+  await page.goto(`${origin}/`);
+  await expect(appRoot(page)).toHaveAttribute('data-ready', 'true');
+  // 通常（共通）モードのヘッダーは名称＋お知らせ＋設定だけ（開発用の表示なし）。
+  await expect(page.getByRole('banner').getByRole('heading', { level: 1 })).toHaveAccessibleName('アトミル');
+  await expect(page.getByRole('banner')).not.toContainText('開発用');
+  await expect(ticket(page)).toBeVisible();
+  await idle(page);
+  // 件数は読み込んだ有効な候補から算出（固定値でない）。未判断なので残り＝総数、0作品にならない。
+  const countLead = page.locator('section.discover p.discover-count');
+  await expect(countLead).toHaveText(/^計[\d,]+作品 · 残り[\d,]+件/);
+  {
+    const m = /^計([\d,]+)作品 · 残り([\d,]+)件/.exec(await countLead.innerText());
+    const total = Number(m![1]!.replace(/,/g, ''));
+    expect(total).toBeGreaterThan(0);
+    expect(total).toBeLessThanOrEqual((JSON.parse(body) as { items: unknown[] }).items.length);
+    expect(Number(m![2]!.replace(/,/g, ''))).toBe(total);
+  }
+  // 配信元・更新日時は探す画面に出さない（案内の「配信情報・クレジット」へ移動）。
+  await expect(page.locator('section.discover')).not.toContainText('JustWatch');
+  await expect.poll(() => net.catalogFetches).toBe(1);
+  const initialFetches = net.catalogFetches;
+
+  let saved = 0;
+  for (let i = 0; i < 100; i++) {
+    if (i === 25) await filterRadio(page, '映画').check();
+    if (i === 40) await filterRadio(page, 'すべて').check();
+    await idle(page);
+    if (i === 50 || i === 80) {
+      await nav(page).getByRole('button', { name: /^あとで観る/ }).click();
+      await expect(page.locator('section.shelf .lead')).toContainText(`${saved}作品`);
+      await nav(page).getByRole('button', { name: /^探す/ }).click();
+      await idle(page);
+    }
+    if (i === 60) {
+      await page.getByRole('button', { name: '設定', exact: true }).click();
+      await expect(page.getByRole('dialog', { name: '設定・データ管理' })).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+    }
+    const card = ticket(page);
+    await expect(card).toBeVisible();
+    const title = (await card.getByRole('heading', { level: 3 }).innerText()).trim() || '作品名未登録';
+    const save = i % 3 === 0;
+    if (i % 4 === 1) {
+      await card.focus();
+      await page.keyboard.press(save ? 'ArrowRight' : 'ArrowLeft');
+    } else {
+      await page.getByRole('button', { name: save ? /^あとで観る: / : /^スキップ: / }).click();
+    }
+    await idle(page);
+    await expect(statusLine(page)).toHaveText(save ? `『${title}』をあとで観るに保存しました` : `『${title}』をスキップしました`);
+    if (save) saved++;
+    if (i === 10 || i === 70) {
+      await clickBack(page);
+      await idle(page);
+      await expect(statusLine(page)).toHaveText('前の作品に戻りました');
+      await expect(ticket(page).getByRole('heading', { level: 3 })).toHaveText(title);
+      await expect(backButton(page)).toBeDisabled();
+      if (save) saved--;
+    }
+  }
+
+  await testInfo.attach('shared-network.json', {
+    contentType: 'application/json',
+    body: JSON.stringify({ initialCatalogFetches: initialFetches, ...net }, null, 1),
+  });
+  expect(net.catalogFetches - initialFetches, '100判断中の/api/catalog追加取得').toBe(0);
+  expect(net.upstream, 'TMDB/JustWatch上流への送信attempt').toEqual([]);
+  expect(net.otherExternal, '自サイト以外への送信attempt').toEqual([]);
+});
+
+test('shared: 残り21→20で POST /api/refill を1回だけ送り、互換.r1で21→65作品に増え、表示中の作品とUndoを保つ', async ({
+  page,
+  context,
+}, testInfo) => {
+  const sharedBase = String(testInfo.config.metadata['sharedBaseURL'] ?? '');
+  test.skip(sharedBase === '', 'MIRU_SHARED_E2E_BASE_URL 未指定のため shared 試験は未実施');
+  test.setTimeout(120_000);
+
+  const origin = new URL(sharedBase).origin;
+  const full = makeTestCatalog(Date.now() - 60_000);
+  const baseVersion = `jp-${full.jobDateJst}-${'0123456789abcdef'.repeat(2)}`;
+  const initial: Catalog = { ...full, version: baseVersion, items: full.items.slice(0, 21) };
+  const revised: Catalog = { ...full, version: `${baseVersion}.r1`, items: full.items.slice(0, 65) };
+  expect(initial.items).toHaveLength(21);
+  expect(revised.items).toHaveLength(65);
+
+  const refills: Array<{ method: string; version: string | undefined; filter: string | undefined }> = [];
+  const external: string[] = [];
+  await context.route(
+    () => true,
+    async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.origin === origin && url.pathname === '/api/catalog') {
+        await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(initial) });
+        return;
+      }
+      if (url.origin === origin && url.pathname === '/api/refill') {
+        const headers = await req.allHeaders();
+        refills.push({ method: req.method(), version: headers['x-catalog-version'], filter: headers['x-catalog-filter'] });
+        await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(revised) });
+        return;
+      }
+      if (url.origin === origin) {
+        await route.continue();
+        return;
+      }
+      external.push(url.host);
+      await route.abort('blockedbyclient');
+    },
+  );
+
+  await page.goto(`${origin}/`);
+  await expect(appRoot(page)).toHaveAttribute('data-ready', 'true');
+  await expect(ticket(page)).toBeVisible();
+  await idle(page);
+  const countLead = page.locator('section.discover p.discover-count');
+  await expect(countLead).toHaveText('計21作品 · 残り21件（今回読み込んだ候補の一部。Netflix全体の作品数ではありません）');
+  // 残り21（閾値20より多い）では送らない。
+  await page.waitForTimeout(500);
+  expect(refills, '残り21での追加取得').toHaveLength(0);
+
+  const firstTitle = (await ticket(page).getByRole('heading', { level: 3 }).innerText()).trim() || '作品名未登録';
+  await page.getByRole('button', { name: /^スキップ: / }).click();
+  await idle(page);
+  await expect(statusLine(page)).toHaveText(`『${firstTitle}』をスキップしました`);
+  const current = (await ticket(page).getByRole('heading', { level: 3 }).innerText()).trim();
+
+  // 残り20で1回だけ。版・種類のheader付きPOST。
+  await expect.poll(() => refills.length).toBe(1);
+  expect(refills[0]).toEqual({ method: 'POST', version: baseVersion, filter: 'all' });
+  await expect(countLead).toHaveText('計65作品 · 残り64件（今回読み込んだ候補の一部。Netflix全体の作品数ではありません）');
+  await idle(page);
+  // 追加成功は件数の更新だけで伝え、メッセージも表示領域も出さない。
+  const refillStatus = page.locator('section.discover .refill-status');
+  await expect(refillStatus).toHaveText('');
+  await expect(refillStatus).toBeHidden();
+  await expect(page.getByText(/候補を[\d,]+作品追加しました/)).toHaveCount(0);
+  // 追加後も表示中の作品は変わらない。
+  await expect(ticket(page).getByRole('heading', { level: 3 })).toHaveText(current);
+  await page.waitForTimeout(500);
+  expect(refills, '追加後の再送').toHaveLength(1);
+
+  // 追加後もUndoで直前の判断を取り消せる。
+  await expect(backButton(page)).toBeEnabled();
+  await clickBack(page);
+  await idle(page);
+  await expect(statusLine(page)).toHaveText('前の作品に戻りました');
+  await expect(ticket(page).getByRole('heading', { level: 3 })).toHaveText(firstTitle);
+  await expect(countLead).toHaveText('計65作品 · 残り65件（今回読み込んだ候補の一部。Netflix全体の作品数ではありません）');
+  expect(refills).toHaveLength(1);
+  expect(external).toEqual([]);
+});
+
+test('shared: ジャンルのみ・種類との積・解除で件数と札が一致し、ジャンル選択では追加取得しない（360x800で操作帯と重ならない）', async ({
+  page,
+  context,
+}, testInfo) => {
+  const sharedBase = String(testInfo.config.metadata['sharedBaseURL'] ?? '');
+  test.skip(sharedBase === '', 'MIRU_SHARED_E2E_BASE_URL 未指定のため shared 試験は未実施');
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 360, height: 800 });
+
+  const origin = new URL(sharedBase).origin;
+  const catalog = makeTestCatalog(Date.now() - 60_000);
+  const genre = 'コメディ';
+  const byKey = new Map(catalog.items.map((w) => [w.key, w]));
+  const valid = buildQueue({ orderKeys: catalog.items.map((w) => w.key), works: byKey, filter: 'all', decidedKeys: new Set() });
+  const genreOnly = valid.filter((k) => matchesGenre(byKey.get(k)?.genreIds, genre)).length;
+  const movieGenre = valid.filter((k) => k.startsWith('movie:') && matchesGenre(byKey.get(k)?.genreIds, genre)).length;
+  expect(genreOnly).toBeGreaterThan(0);
+  expect(movieGenre).toBeGreaterThan(0);
+  const fmt = (n: number): string => n.toLocaleString('ja-JP');
+
+  const refills: string[] = [];
+  await context.route(
+    () => true,
+    async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === origin && url.pathname === '/api/catalog') {
+        await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(catalog) });
+        return;
+      }
+      if (url.origin === origin && url.pathname === '/api/refill') {
+        refills.push(route.request().method());
+        await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(catalog) });
+        return;
+      }
+      if (url.origin === origin) {
+        await route.continue();
+        return;
+      }
+      await route.abort('blockedbyclient');
+    },
+  );
+
+  await page.goto(`${origin}/`);
+  await expect(appRoot(page)).toHaveAttribute('data-ready', 'true');
+  await expect(ticket(page)).toBeVisible();
+  await idle(page);
+  const countLead = page.locator('section.discover p.discover-count');
+  const select = page.getByRole('combobox', { name: 'ジャンル', exact: true });
+  const tags = ticket(page).locator('.poster-genre');
+
+  // 未選択の見える表示は「ジャンル」、選択時はジャンル名（ネイティブselectを透明に重ねる）。
+  const genreDisplay = page.locator('section.discover .genre-display');
+  await expect(genreDisplay).toHaveText('ジャンル');
+  // ジャンルのみ：見える文に絞り込み名を重ねない（読み上げ用の隠し文とtitleには残す）。
+  await select.selectOption(genre);
+  await idle(page);
+  await expect(genreDisplay).toHaveText(genre);
+  await expect(countLead).toHaveText(new RegExp(`^計${fmt(valid.length)}作品 · 残り${fmt(genreOnly)}件（絞り込み（${genre}））`));
+  // innerTextは.visually-hiddenの読み上げ用の文まで含むため、見えている先頭のテキストノードだけで判定する。
+  const visibleCount = await countLead.evaluate((el) => {
+    const first = Array.from(el.childNodes).find((n) => n.nodeType === Node.TEXT_NODE);
+    return first?.textContent ?? '';
+  });
+  expect(visibleCount).toBe(`計${fmt(valid.length)}作品 · 残り${fmt(genreOnly)}件`);
+  expect(visibleCount).not.toContain(genre);
+  await expect(countLead).toHaveAttribute('title', new RegExp(`（${genre}）`));
+  await expect(tags.first()).toHaveText(genre);
+  expect(await tags.count()).toBeLessThanOrEqual(2);
+
+  // 360x800：空の自動追加状態行は場所を取らず、チケット下端が操作帯の上端を越えない。横はみ出しなし。
+  await expect(page.locator('.refill-status')).toBeHidden();
+  {
+    // チケットの入場アニメーション中に測らない：有限アニメーションの終了を待ち、さらに位置が2フレーム連続で一致するまで待つ（上限あり）。
+    await ticket(page).evaluate(async (el) => {
+      const finite = el
+        .getAnimations({ subtree: true })
+        .filter((a) => Number.isFinite(a.effect?.getComputedTiming().endTime ?? Infinity));
+      await Promise.race([
+        Promise.all(finite.map((a) => a.finished.catch(() => undefined))),
+        new Promise((r) => setTimeout(r, 3_000)),
+      ]);
+    });
+    await expect
+      .poll(
+        () =>
+          ticket(page).evaluate(
+            (el) =>
+              new Promise<boolean>((resolve) => {
+                const a = el.getBoundingClientRect();
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => {
+                    const b = el.getBoundingClientRect();
+                    resolve(a.top === b.top && a.bottom === b.bottom && a.left === b.left && a.right === b.right);
+                  }),
+                );
+              }),
+          ),
+        { message: 'チケット位置の静止', timeout: 3_000 },
+      )
+      .toBe(true);
+    const card = await ticket(page).boundingBox();
+    const dock = await page.locator('.dock').boundingBox();
+    expect(card!.y + card!.height, 'チケット下端<=操作帯上端').toBeLessThanOrEqual(dock!.y);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), '横はみ出し').toBe(true);
+  }
+
+  // 種類との積。
+  await filterRadio(page, '映画').check();
+  await idle(page);
+  await expect(countLead).toHaveText(new RegExp(`^計${fmt(valid.length)}作品 · 残り${fmt(movieGenre)}件（絞り込み（映画・${genre}））`));
+  await expect(countLead).toHaveAttribute('title', new RegExp(`（映画・${genre}）`));
+  await expect(tags.first()).toHaveText(genre);
+
+  // 解除すると種類だけの表記に戻る。
+  await select.selectOption({ label: 'ジャンル指定なし' });
+  await idle(page);
+  await expect(genreDisplay).toHaveText('ジャンル');
+  await expect(countLead).toHaveText(/^計[\d,]+作品 · 残り[\d,]+件（絞り込み（映画））/);
+  await filterRadio(page, 'すべて').check();
+  await idle(page);
+  await expect(countLead).toHaveText(new RegExp(`^計${fmt(valid.length)}作品 · 残り${fmt(valid.length)}件（今回読み込んだ`));
+
+  // ジャンル選択では（絞り込み後の残りが閾値以下でも）自動追加を送らない。
+  await page.waitForTimeout(500);
+  expect(refills, 'ジャンル選択による追加取得').toEqual([]);
+});
+
+// ================================================================ 案内画面（T31）
+
+const JST_MINUTE = new Intl.DateTimeFormat('ja-JP', {
+  timeZone: 'Asia/Tokyo',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+const infoDialog = (p: Page, name: string): Locator => p.getByRole('dialog', { name, exact: true });
+const settingsDialog = (p: Page): Locator => p.getByRole('dialog', { name: '設定・データ管理' });
+const infoTitle = (p: Page): Locator => p.locator('#info-title');
+
+/** dialog内が横にはみ出さず、画面の高さに収まり、縦スクロールで末尾（著作権表示）まで届く。 */
+async function expectDialogScrollable(dialog: Locator, where: string): Promise<void> {
+  const r = await dialog.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    el.scrollTop = el.scrollHeight;
+    return {
+      fitsWidth: el.scrollWidth <= el.clientWidth + 1,
+      top: rect.top,
+      bottom: rect.bottom,
+      vh: window.innerHeight,
+      overflowY: getComputedStyle(el).overflowY,
+    };
+  });
+  expect(r.fitsWidth, `${where}: dialog内の横はみ出し`).toBe(true);
+  expect(r.top, `${where}: dialog上端`).toBeGreaterThanOrEqual(0);
+  expect(r.bottom, `${where}: dialog下端`).toBeLessThanOrEqual(r.vh);
+  expect(['auto', 'scroll'], `${where}: 縦スクロール`).toContain(r.overflowY);
+  await expect(dialog.locator('.copyright'), `${where}: 末尾の著作権表示`).toBeInViewport();
+  await expect(dialog.locator('.copyright')).toHaveText(/^© 2026 アトミル（第三者の.*権利は各権利者に帰属します）$/);
+  expect(await dialog.page().evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `${where}: 横はみ出し`).toBe(true);
+}
+
+test('shared: ヘッダーはアトミル＋お知らせ＋設定の1行、案内4画面（戻る/閉じる/Escape/focus/縦スクロール）とクレジット・TMDBロゴ、探す/詳細に配信元・更新日時なし', async ({
+  page,
+  context,
+}, testInfo) => {
+  const sharedBase = String(testInfo.config.metadata['sharedBaseURL'] ?? '');
+  test.skip(sharedBase === '', 'MIRU_SHARED_E2E_BASE_URL 未指定のため shared 試験は未実施');
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 360, height: 640 });
+
+  const origin = new URL(sharedBase).origin;
+  const catalog = makeTestCatalog(Date.now() - 60_000);
+  const fetchedLabel = `${JST_MINUTE.format(Date.parse(catalog.sourceFetchedAt))} JST`;
+  const external: string[] = [];
+  const logo = { requests: 0, status: 0 };
+  await context.route(
+    () => true,
+    async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === origin && url.pathname === '/api/catalog') {
+        await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(catalog) });
+        return;
+      }
+      if (url.origin === origin && url.pathname === '/api/refill') {
+        await route.fulfill({ status: 503, body: '' });
+        return;
+      }
+      if (url.origin === origin) {
+        if (/tmdb-attribution.*\.svg$/.test(url.pathname)) {
+          logo.requests++;
+          const res = await route.fetch();
+          logo.status = res.status();
+          await route.fulfill({ response: res });
+          return;
+        }
+        await route.continue();
+        return;
+      }
+      external.push(url.host);
+      await route.abort('blockedbyclient');
+    },
+  );
+
+  await page.goto(`${origin}/`);
+  await expect(appRoot(page)).toHaveAttribute('data-ready', 'true');
+  await expect(ticket(page)).toBeVisible();
+  await idle(page);
+
+  // ---- ヘッダー: 360pxで1行（名称とボタンが同じ行、高さが増えない）。開発用・共通キャッシュの表示なし。
+  const header = page.getByRole('banner');
+  const noticesBtn = header.getByRole('button', { name: 'お知らせ', exact: true });
+  const settingsBtn = header.getByRole('button', { name: '設定', exact: true });
+  // 見出しはテキストの無いロゴ画像（名称はalt）。読み上げ名で確認する。
+  await expect(header.getByRole('heading', { level: 1 })).toHaveAccessibleName('アトミル');
+  await expect(noticesBtn).toBeVisible();
+  await expect(settingsBtn).toBeVisible();
+  await expect(header).not.toContainText('開発用');
+  await expect(header).not.toContainText('共通キャッシュ');
+  {
+    const hb = (await header.boundingBox())!;
+    const h1 = (await header.getByRole('heading', { level: 1 }).boundingBox())!;
+    const nb = (await noticesBtn.boundingBox())!;
+    const sb = (await settingsBtn.boundingBox())!;
+    expect(hb.height, 'ヘッダーの高さ（1行）').toBeLessThanOrEqual(64);
+    expect(Math.abs(nb.y - sb.y), 'お知らせと設定が同じ行').toBeLessThan(2);
+    expect(h1.y + h1.height, '名称がボタンと同じ行').toBeLessThanOrEqual(nb.y + nb.height + 1);
+    expect(sb.x + sb.width, '設定が画面内').toBeLessThanOrEqual(360);
+  }
+
+  // ---- 探す: 配信元・更新日時・遅れの文言を出さない。
+  // 架空カードの本文に左右されないよう、カード以外の部分だけを見る。
+  {
+    const outside = await page.locator('section.discover').evaluate((el) => {
+      const copy = el.cloneNode(true) as HTMLElement;
+      copy.querySelector('.card-wrap')?.remove();
+      return copy.textContent ?? '';
+    });
+    for (const t of ['JustWatch', '配信情報', '更新 ', '取得 ', '遅れ', '24時間']) expect(outside, `探す: ${t}`).not.toContain(t);
+    await expect(page.locator('section.discover .source')).toHaveCount(0);
+  }
+
+  // ---- お知らせ: 新着順、Escapeで閉じてお知らせボタンへfocus。
+  await noticesBtn.click();
+  const notices = infoDialog(page, 'お知らせ');
+  await expect(notices).toBeVisible();
+  await expect(infoTitle(page)).toBeFocused();
+  const items = notices.locator('.notice');
+  // 新着の追加で先頭は変わるため、名称変更の記事を絞り込んで確認する。
+  const renameNotice = items.filter({ hasText: '名称を「アトミル」に変更しました' });
+  await expect(renameNotice.locator('.notice-title')).toHaveText('名称を「アトミル」に変更しました');
+  await expect(renameNotice).toContainText('2026/12/20');
+  await expect(renameNotice).toContainText('そのまま');
+  await expect(notices).toContainText('ジャンル');
+  await expect(notices).toContainText('スワイプ');
+  {
+    const dates = await items.locator('time').evaluateAll((els) => els.map((e) => e.getAttribute('datetime') ?? ''));
+    expect(dates.length).toBeGreaterThanOrEqual(3);
+    expect(dates, '新着順').toEqual([...dates].sort().reverse());
+  }
+  // 最初のページには「戻る」を出さない（閉じるだけ）。
+  await expect(notices.getByRole('button', { name: /戻る$/ })).toBeHidden();
+  await expectDialogScrollable(notices, 'お知らせ');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(noticesBtn).toBeFocused();
+
+  // ---- お知らせ→プライバシーポリシー→戻る（Escape）→閉じる。
+  await noticesBtn.click();
+  await notices.getByRole('button', { name: 'プライバシーポリシー', exact: true }).click();
+  const privacy = infoDialog(page, 'プライバシーポリシー');
+  await expect(privacy).toBeVisible();
+  await expect(infoTitle(page)).toBeFocused();
+  await expect(privacy.locator('.draft-badge')).toContainText('ドラフト（プレビュー版）');
+  for (const t of ['IndexedDB', 'バックアップ', 'ログイン', '広告', '同一オリジン', '版', '種類', 'IPアドレス', 'image.tmdb.org', 'Netflix', 'お知らせで告知']) {
+    await expect(privacy).toContainText(t);
+  }
+  await expectDialogScrollable(privacy, 'プライバシーポリシー');
+  await expect(privacy.getByRole('button', { name: '← お知らせに戻る' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(infoDialog(page, 'お知らせ')).toBeVisible();
+  await expect(infoTitle(page)).toBeFocused();
+  await notices.getByRole('button', { name: '利用規約', exact: true }).click();
+  const terms = infoDialog(page, '利用規約');
+  await expect(terms).toBeVisible();
+  await terms.getByRole('button', { name: '← お知らせに戻る' }).click();
+  await expect(infoDialog(page, 'お知らせ')).toBeVisible();
+  await notices.getByRole('button', { name: '閉じる', exact: true }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(noticesBtn).toBeFocused();
+
+  // ---- 設定→配信情報・クレジット: 実際の最新版取得時刻（JST）と鮮度、提供元、TMDBロゴ（同梱・CSP self）と文言。
+  await settingsBtn.click();
+  const settings = settingsDialog(page);
+  await expect(settings).toBeVisible();
+  await expect(settings).not.toContainText('予定');
+  await expect(settings).not.toContainText('開発段階');
+  const creditsLink = settings.getByRole('button', { name: '配信情報・クレジット', exact: true });
+  await creditsLink.click();
+  const credits = infoDialog(page, '配信情報・クレジット');
+  await expect(credits).toBeVisible();
+  await expect(infoTitle(page)).toBeFocused();
+  await expect(credits.locator('.source-time')).toHaveText(`一覧の取得日時 ${fetchedLabel}`);
+  await expect(credits.locator('.source-freshness')).toHaveText('取得から1時間以内 · 取得から24時間以内です');
+  await expect(credits).toContainText('配信情報JustWatch（TMDB経由）');
+  await expect(credits).toContainText('作品情報・作品画像・評価TMDB');
+  const notice = credits.getByText('This product uses the TMDB API but is not endorsed or certified by TMDB.', { exact: true });
+  await expect(notice).toBeVisible();
+  const logoImg = credits.getByRole('img', { name: 'TMDB' });
+  await expect(logoImg).toBeVisible();
+  {
+    const r = await logoImg.evaluate(async (el) => {
+      const img = el as HTMLImageElement;
+      if (!img.complete) await new Promise((res) => img.addEventListener('load', res, { once: true }));
+      const rect = img.getBoundingClientRect();
+      return { src: img.currentSrc || img.src, natural: img.naturalWidth, h: rect.height, w: rect.width };
+    });
+    expect(r.src.startsWith(`${origin}/`), 'ロゴは同一オリジンの別ファイル（data:でない）').toBe(true);
+    expect(r.natural, 'ロゴが実際に読み込まれている（CSP self）').toBeGreaterThan(0);
+    expect(r.h, 'ロゴは小さく').toBeLessThanOrEqual(16);
+    expect(r.w).toBeGreaterThan(0);
+  }
+  expect(logo.requests, 'ロゴの取得').toBeGreaterThanOrEqual(1);
+  expect(logo.status, 'ロゴの応答').toBe(200);
+  // 外部リンクは新しいタブ・noopener noreferrer・https。
+  for (const a of await credits.locator('a[href]').all()) {
+    await expect(a).toHaveAttribute('target', '_blank');
+    await expect(a).toHaveAttribute('rel', /\bnoopener\b/);
+    await expect(a).toHaveAttribute('rel', /\bnoreferrer\b/);
+    await expect(a).toHaveAttribute('href', /^https:\/\//);
+  }
+  await expectDialogScrollable(credits, '配信情報・クレジット');
+  // 設定から開いた最初のページ: Escapeで設定へ戻り、開いたボタンへfocus。
+  await expect(credits.getByRole('button', { name: '← 設定に戻る' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(credits).toHaveCount(0);
+  await expect(settings).toBeVisible();
+  await expect(creditsLink).toBeFocused();
+
+  // ---- 設定→利用規約: 「← 設定に戻る」で設定へ、もう一度開いて「閉じる」で設定ごと閉じ、設定ボタンへfocus。
+  const termsLink = settings.getByRole('button', { name: '利用規約', exact: true });
+  await termsLink.click();
+  await expect(terms).toBeVisible();
+  await expect(terms.locator('.draft-badge')).toContainText('ドラフト（プレビュー版）');
+  for (const t of ['非公式', '非商用', '日本のNetflix', '候補', 'Netflixで確認', '保証しません', '自動化された手段', '転載', 'お知らせで告知', '© 2026 アトミル']) {
+    await expect(terms).toContainText(t);
+  }
+  await expectDialogScrollable(terms, '利用規約');
+  await terms.getByRole('button', { name: '← 設定に戻る' }).click();
+  await expect(terms).toHaveCount(0);
+  await expect(termsLink).toBeFocused();
+  await settings.getByRole('button', { name: 'お知らせ', exact: true }).click();
+  await expect(infoDialog(page, 'お知らせ')).toBeVisible();
+  await infoDialog(page, 'お知らせ').getByRole('button', { name: '閉じる', exact: true }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(settingsBtn).toBeFocused();
+
+  // ---- あとで観るの一覧はカード下のNetflix/外す行なし（右上×のみ）。詳細にも配信元・取得日時・記録更新日を出さない。
+  await page.getByRole('button', { name: /^あとで観る: / }).click();
+  await idle(page);
+  await nav(page).getByRole('button', { name: /^あとで観る/ }).click();
+  await expect(page.locator('section.shelf .netflix-link')).toHaveCount(0);
+  await expect(page.locator('.shelf-item').first()).toBeVisible();
+  expect(await page.locator('section.shelf').getByRole('button', { name: /^あとで観るから外す: / }).count()).toBe(
+    await page.locator('.shelf-item').count(),
+  );
+  await expect(page.locator('section.shelf')).not.toContainText('棚');
+  await page.locator('.shelf-item').first().click();
+  const detail = page.locator('section.detail');
+  await expect(detail).toBeVisible();
+  {
+    const outside = await detail.evaluate((el) => {
+      const copy = el.cloneNode(true) as HTMLElement;
+      copy.querySelector('.overview')?.remove();
+      return copy.textContent ?? '';
+    });
+    for (const t of ['JustWatch', '配信情報', '取得 ', '記録更新日', '棚']) expect(outside, `詳細: ${t}`).not.toContain(t);
+  }
+  await expect(page.locator('a[href="/setup"]')).toHaveCount(0);
+  expect(external, '外部への送信attempt').toEqual([]);
+});
+
+test('shared: 準備中(503)と候補追加401でも、一般画面に/setup・トークン・PC設定の案内を出さない', async ({ page, context }, testInfo) => {
+  const sharedBase = String(testInfo.config.metadata['sharedBaseURL'] ?? '');
+  test.skip(sharedBase === '', 'MIRU_SHARED_E2E_BASE_URL 未指定のため shared 試験は未実施');
+  test.setTimeout(120_000);
+
+  const origin = new URL(sharedBase).origin;
+  const full = makeTestCatalog(Date.now() - 60_000);
+  const initial: Catalog = { ...full, version: `jp-${full.jobDateJst}-${'0123456789abcdef'.repeat(2)}`, items: full.items.slice(0, 21) };
+  let catalogStatus = 503;
+  const refills: number[] = [];
+  await context.route(
+    () => true,
+    async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === origin && url.pathname === '/api/catalog') {
+        if (catalogStatus === 503) await route.fulfill({ status: 503, contentType: 'application/json; charset=utf-8', body: '{}' });
+        else await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(initial) });
+        return;
+      }
+      if (url.origin === origin && url.pathname === '/api/refill') {
+        refills.push(401);
+        await route.fulfill({ status: 401, contentType: 'application/json; charset=utf-8', body: '{}' });
+        return;
+      }
+      if (url.origin === origin) {
+        await route.continue();
+        return;
+      }
+      await route.abort('blockedbyclient');
+    },
+  );
+  const expectNoSetupGuide = async (where: string): Promise<void> => {
+    await expect(page.locator('a[href*="setup"]'), `${where}: /setupへのリンク`).toHaveCount(0);
+    const text = await appRoot(page).innerText();
+    for (const t of ['/setup', '設定ページ', 'トークン', 'PCで', '401']) expect(text, `${where}: ${t}`).not.toContain(t);
+  };
+
+  // 有効な候補が無く503: 自然な案内と再読み込み・あとで観るだけ。
+  await page.goto(`${origin}/`);
+  await expect(appRoot(page)).toHaveAttribute('data-ready', 'true');
+  await idle(page);
+  const panel = page.locator('section.discover .state-panel');
+  await expect(panel.getByRole('heading', { name: '候補を準備しています' })).toBeVisible();
+  await expect(panel.getByRole('button', { name: '再読み込み' })).toBeVisible();
+  await expectNoSetupGuide('準備中');
+
+  // 候補が届いた後、残り20で送った追加取得が401: 「今は使えない」とだけ伝える。
+  catalogStatus = 200;
+  await page.reload();
+  await expect(appRoot(page)).toHaveAttribute('data-ready', 'true');
+  await expect(ticket(page)).toBeVisible();
+  await idle(page);
+  await page.getByRole('button', { name: /^スキップ: / }).click();
+  await idle(page);
+  await expect.poll(() => refills.length).toBe(1);
+  await expect(page.locator('.refill-status')).toHaveText('候補の追加は現在利用できません');
+  await expectNoSetupGuide('追加401');
+});
