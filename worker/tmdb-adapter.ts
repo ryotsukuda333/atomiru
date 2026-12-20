@@ -32,6 +32,8 @@ export const DEFAULT_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
  */
 export const MAX_RETRY_AT_MS = 8_640_000_000_000_000;
 export const MAX_DISCOVER_PAGE = 500;
+/** discoverのwithGenresの上限（ドラマ18+指定ジャンル）。 */
+export const MAX_WITH_GENRES = 2;
 const MAX_SEARCH_QUERY_CHARS = 100;
 const MAX_RESULTS_PER_PAGE = 100;
 
@@ -54,6 +56,8 @@ export type TmdbRequest =
       readonly page: number;
       /** 日本アニメ枠のみ指定。with_genres+with_origin_country=JPを付ける。 */
       readonly japaneseAnime?: JapaneseAnimeCondition;
+      /** ジャンル指定の自動補充のみ。with_genresにAND（カンマ）で加える正の整数ID（1〜2個・重複なし）。 */
+      readonly withGenres?: readonly number[];
     }
   | { readonly kind: 'details'; readonly mediaType: MediaType; readonly id: number }
   | { readonly kind: 'watchProviders'; readonly mediaType: MediaType; readonly id: number }
@@ -116,11 +120,24 @@ export function buildTmdbUrl(req: TmdbRequest): URL {
       q.set('watch_region', 'JP');
       q.set('with_watch_monetization_types', 'flatrate');
       q.set('with_watch_providers', String(req.providerId));
+      const genres: number[] = [];
       if (req.japaneseAnime !== undefined) {
         assertId(req.japaneseAnime.animationGenreId, 'animationGenreId');
-        q.set('with_genres', String(req.japaneseAnime.animationGenreId));
+        genres.push(req.japaneseAnime.animationGenreId);
         q.set('with_origin_country', 'JP');
       }
+      if (req.withGenres !== undefined) {
+        if (!Array.isArray(req.withGenres) || req.withGenres.length < 1 || req.withGenres.length > MAX_WITH_GENRES) {
+          throw new TmdbRequestError(`withGenres must have 1..${MAX_WITH_GENRES} ids`);
+        }
+        for (const g of req.withGenres) {
+          assertId(g, 'withGenres');
+          if (genres.includes(g)) throw new TmdbRequestError('withGenres must not repeat');
+          genres.push(g);
+        }
+      }
+      // カンマ区切り=AND。
+      if (genres.length > 0) q.set('with_genres', genres.join(','));
       break;
     }
     case 'details':

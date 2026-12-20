@@ -65,6 +65,72 @@ export function isRefillFilter(v: unknown): v is Filter {
   return typeof v === 'string' && (FILTERS as readonly string[]).includes(v);
 }
 
+// ---- genre（X-Catalog-Genre） ----
+
+/** TMDBのドラマ/アニメーションのジャンルID（src/domain/filter.tsと同値）。 */
+export const REFILL_DRAMA_GENRE_ID = 18;
+export const REFILL_ANIMATION_GENRE_ID = 16;
+/** 映画で使える実TMDBジャンルID（src/ui/genres.tsと一致。16・架空デモIDは含めない）。 */
+export const REFILL_MOVIE_GENRE_IDS: ReadonlySet<number> = new Set([
+  28, 12, 35, 80, 99, 18, 10751, 14, 36, 27, 10402, 9648, 10749, 878, 10770, 53, 10752, 37,
+]);
+/** TVで使える実TMDBジャンルID（同上）。 */
+export const REFILL_TV_GENRE_IDS: ReadonlySet<number> = new Set([
+  10759, 35, 80, 99, 18, 10751, 10762, 9648, 10763, 10764, 10765, 10766, 10767, 10768, 37,
+]);
+
+/** 正の整数1個だけ（先頭0・符号・空白・カンマ等は不可）。 */
+const GENRE_HEADER = /^[1-9]\d{0,5}$/;
+
+/** ヘッダー値を検証してIDにする。種類に合わない・未知のIDはnull。 */
+export function parseRefillGenre(v: unknown, filter: Filter): number | null {
+  if (typeof v !== 'string' || !GENRE_HEADER.test(v)) return null;
+  const id = Number(v);
+  return isRefillGenreFor(id, filter) ? id : null;
+}
+
+/** 種類に合う実TMDBジャンルIDか（16・架空・映画にTV専用等は不可）。 */
+export function isRefillGenreFor(id: unknown, filter: Filter): id is number {
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id === REFILL_ANIMATION_GENRE_ID) return false;
+  const m = REFILL_MOVIE_GENRE_IDS.has(id);
+  const t = REFILL_TV_GENRE_IDS.has(id);
+  if (filter === 'movie') return m;
+  if (filter === 'tv') return t;
+  return m || t;
+}
+
+/**
+ * ジャンル指定時に使う枠とwith_genres（AND）。映画=movie、ドラマ=tv+18、アニメ=JPアニメ枠(+16はjapaneseAnime側)、
+ * all=対象媒体のmovie/tv（TV専用IDはtvだけ）。
+ */
+export function genreSlots(filter: Filter, genreId: number): { readonly slot: SlotName; readonly withGenres: readonly number[] }[] {
+  if (!isRefillGenreFor(genreId, filter)) return [];
+  const m = REFILL_MOVIE_GENRE_IDS.has(genreId);
+  const t = REFILL_TV_GENRE_IDS.has(genreId);
+  switch (filter) {
+    case 'movie':
+      return [{ slot: 'movie', withGenres: [genreId] }];
+    case 'tv':
+      return [{ slot: 'tv', withGenres: genreId === REFILL_DRAMA_GENRE_ID ? [genreId] : [REFILL_DRAMA_GENRE_ID, genreId] }];
+    case 'anime':
+      return [
+        ...(m ? [{ slot: 'animeMovie' as const, withGenres: [genreId] }] : []),
+        ...(t ? [{ slot: 'animeTv' as const, withGenres: [genreId] }] : []),
+      ];
+    case 'all':
+      return [
+        ...(m ? [{ slot: 'movie' as const, withGenres: [genreId] }] : []),
+        ...(t ? [{ slot: 'tv' as const, withGenres: [genreId] }] : []),
+      ];
+  }
+}
+
+/** ジャンル別カーソルの初期値（対象枠は1ページ目から、対象外の枠はdone）。 */
+export function initialGenreCursors(filter: Filter, genreId: number): RefillCursors {
+  const used = new Set<SlotName>(genreSlots(filter, genreId).map((g) => g.slot));
+  return Object.fromEntries(SLOT_ORDER.map((s) => [s, { nextPage: 1, done: !used.has(s) }])) as unknown as RefillCursors;
+}
+
 /** 要求versionと最新versionの関係。behind=同系列の古い版（APIを呼ばず最新を返す）。 */
 export function compareRequestedVersion(requested: string, latest: string): 'current' | 'behind' | 'mismatch' {
   const r = parseRefillVersion(requested);
@@ -94,6 +160,8 @@ export interface RefillDiscoverRequest {
   readonly providerId: number;
   readonly page: number;
   readonly japaneseAnime?: { readonly animationGenreId: number };
+  /** ジャンル指定時のwith_genres（AND）。 */
+  readonly withGenres?: readonly number[];
 }
 
 /** コールバックの結果。budget=予約できなかった（呼んでいない）。 */
@@ -105,7 +173,10 @@ export interface RefillInput {
   /** 検証済みの現行カタログ（初回版または.rN）。 */
   readonly base: Catalog;
   readonly filter: Filter;
+  /** ジャンル指定時はジャンル別カーソル、それ以外は通常カーソル。 */
   readonly cursors: RefillCursors;
+  /** 検証済みのTMDBジャンルID（任意）。指定時はgenreSlotsの枠・条件だけを使う。 */
+  readonly genreId?: number;
   /** 初回バッチでgenre一覧と照合済みのAnimation ID。 */
   readonly animationGenreId: number;
   readonly now: number;
@@ -132,9 +203,9 @@ export type RefillResult =
       readonly retryAt?: number;
     };
 
-function pickSlot(cursors: Record<SlotName, SlotCursor>, filter: Filter, used: ReadonlyMap<SlotName, number>): SlotName | null {
+function pickSlot(cursors: Record<SlotName, SlotCursor>, slots: readonly SlotName[], used: ReadonlyMap<SlotName, number>): SlotName | null {
   let best: SlotName | null = null;
-  for (const s of FILTER_SLOTS[filter]) {
+  for (const s of slots) {
     const c = cursors[s];
     if (c.done || c.nextPage > MAX_SLOT_PAGE) continue;
     if (best === null || (used.get(s) ?? 0) < (used.get(best) ?? 0)) best = s;
@@ -155,6 +226,12 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
   if (next === null || !isRefillFilter(filter) || !isValidCursors(input.cursors) || !Number.isSafeInteger(input.animationGenreId)) {
     return err('invalid_base');
   }
+  const genre = input.genreId;
+  if (genre !== undefined && !isRefillGenreFor(genre, filter)) return err('invalid_base');
+  const withGenres = new Map<SlotName, readonly number[]>(
+    genre === undefined ? [] : genreSlots(filter, genre).map((g) => [g.slot, g.withGenres] as const),
+  );
+  const slots: readonly SlotName[] = genre === undefined ? FILTER_SLOTS[filter] : [...withGenres.keys()];
   const expiresAt = Date.parse(base.expiresAt);
   if (!(input.now < expiresAt)) return err('expired');
   if (base.items.length >= MAX_ITEMS) return { kind: 'exhausted', cursors: snapshot(), calls };
@@ -167,7 +244,7 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
   const used = new Map<SlotName, number>();
   let failure: Extract<RefillResult, { kind: 'error' }> | null = null;
   while (calls < MAX_DISCOVER_PER_REFILL) {
-    const slot = pickSlot(cursors, filter, used);
+    const slot = pickSlot(cursors, slots, used);
     if (slot === null) break;
     const cur = cursors[slot];
     const mediaType = SLOT_MEDIA_TYPE[slot];
@@ -178,6 +255,7 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
       providerId: mediaType === 'movie' ? movieProvider : tvProvider,
       page: cur.nextPage,
       ...(anime ? { japaneseAnime: { animationGenreId: input.animationGenreId } } : {}),
+      ...(withGenres.has(slot) ? { withGenres: withGenres.get(slot) as readonly number[] } : {}),
     });
     if (!out.ok) {
       if (out.reason !== 'budget') calls++;

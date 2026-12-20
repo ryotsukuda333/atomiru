@@ -62,6 +62,18 @@ describe('buildTmdbUrl: 固定JP条件', () => {
     expect(url.searchParams.get('watch_region')).toBe('JP');
   });
 
+  it('ジャンル指定はwith_genresのAND（カンマ）でJP・定額条件を保つ', () => {
+    const tv = buildTmdbUrl({ kind: 'discover', mediaType: 'tv', providerId: 8, page: 2, withGenres: [18, 80] });
+    expect(tv.searchParams.get('with_genres')).toBe('18,80');
+    expect(tv.searchParams.get('watch_region')).toBe('JP');
+    expect(tv.searchParams.get('with_watch_monetization_types')).toBe('flatrate');
+    expect(tv.searchParams.get('with_watch_providers')).toBe('8');
+    expect(tv.searchParams.has('with_origin_country')).toBe(false);
+    const anime = buildTmdbUrl({ kind: 'discover', mediaType: 'movie', providerId: 8, page: 1, japaneseAnime: { animationGenreId: 16 }, withGenres: [35] });
+    expect(anime.searchParams.get('with_genres')).toBe('16,35');
+    expect(anime.searchParams.get('with_origin_country')).toBe('JP');
+  });
+
   it('provider/genre/configuration/details/watchProviders/陰性検索の固定path', () => {
     expect(buildTmdbUrl({ kind: 'providers', mediaType: 'tv' }).toString()).toBe(
       'https://api.themoviedb.org/3/watch/providers/tv?language=ja-JP&watch_region=JP',
@@ -88,6 +100,12 @@ describe('buildTmdbUrl: 固定JP条件', () => {
       { kind: 'discover', mediaType: 'movie', providerId: 8, page: 0 },
       { kind: 'discover', mediaType: 'movie', providerId: 8, page: 501 },
       { kind: 'discover', mediaType: 'movie', providerId: 8, page: 1, japaneseAnime: { animationGenreId: -1 } },
+      { kind: 'discover', mediaType: 'movie', providerId: 8, page: 1, withGenres: [] },
+      { kind: 'discover', mediaType: 'movie', providerId: 8, page: 1, withGenres: [18, 35, 80] },
+      { kind: 'discover', mediaType: 'movie', providerId: 8, page: 1, withGenres: ['35|80'] },
+      { kind: 'discover', mediaType: 'movie', providerId: 8, page: 1, withGenres: [0] },
+      { kind: 'discover', mediaType: 'movie', providerId: 8, page: 1, withGenres: '35' },
+      { kind: 'discover', mediaType: 'movie', providerId: 8, page: 1, japaneseAnime: { animationGenreId: 16 }, withGenres: [16] },
       { kind: 'details', mediaType: 'movie', id: '1/../../x' },
       { kind: 'negativeSearch', mediaType: 'movie', query: '' },
       { kind: 'negativeSearch', mediaType: 'movie', query: 'a\nb' },

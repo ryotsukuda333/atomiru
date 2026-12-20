@@ -7,7 +7,7 @@ import { LAZY_REGISTER_PATH, REFILL_PATH, REGISTER_PATH, readGate, type Env } fr
 import { readCatalog } from './read-catalog';
 import { handleSharePage } from './share-page';
 import { toJstDate } from '../src/domain/time';
-import { isRefillFilter } from './refill';
+import { isRefillFilter, parseRefillGenre } from './refill';
 
 export { CatalogCoordinatorObject } from './durable-object';
 
@@ -82,14 +82,22 @@ async function handleRefill(request: Request, env: FetchEnv): Promise<Response> 
   if (!isValidRefillVersion(version)) return json(400, { error: 'invalid_version' });
   const filter = request.headers.get('X-Catalog-Filter');
   if (!isRefillFilter(filter)) return json(400, { error: 'invalid_filter' });
+  // 任意: 種類に合う実TMDBジャンルID 1個（未知・16・架空・映画にTV専用等は400）。
+  const rawGenre = request.headers.get('X-Catalog-Genre');
+  const genre = rawGenre === null ? null : parseRefillGenre(rawGenre, filter);
+  if (rawGenre !== null && genre === null) return json(400, { error: 'invalid_genre' });
   const ns = env.CATALOG_COORDINATOR;
   if (!readGate(env).enabled || ns === undefined) return json(503, { error: 'upstream_disabled' });
-  // 検証済みの2値だけを転送する（本文・query・元ヘッダーは渡さない）。
+  // 検証済みの値だけを転送する（本文・query・元ヘッダーは渡さない）。
   let res: Response;
   try {
     res = await stubOf(ns).fetch(`https://coordinator.internal${REFILL_PATH}`, {
       method: 'POST',
-      headers: { 'X-Catalog-Version': version, 'X-Catalog-Filter': filter },
+      headers: {
+        'X-Catalog-Version': version,
+        'X-Catalog-Filter': filter,
+        ...(genre !== null ? { 'X-Catalog-Genre': String(genre) } : {}),
+      },
     });
   } catch {
     return json(503, { error: 'refill_unavailable' }, { 'Retry-After': '60' });

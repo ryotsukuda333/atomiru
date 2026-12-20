@@ -2,14 +2,21 @@ import { describe, expect, it } from 'vitest';
 import {
   INITIAL_REFILL_CURSORS,
   MAX_DISCOVER_PER_REFILL,
+  REFILL_MOVIE_GENRE_IDS,
+  REFILL_TV_GENRE_IDS,
   compareRequestedVersion,
+  genreSlots,
+  initialGenreCursors,
   nextRefillVersion,
+  parseRefillGenre,
   parseRefillVersion,
   refillCatalog,
   type RefillDiscoverOutcome,
   type RefillDiscoverRequest,
 } from '../worker/refill';
-import type { Catalog, Work } from '../src/domain/types';
+import { FILTERS, type Catalog, type Filter, type Work } from '../src/domain/types';
+import { DEMO_GENRE_IDS } from '../src/demo/catalog';
+import { genreName, genreRefillId } from '../src/ui/genres';
 import { MAX_ITEMS, parseCatalogJson } from '../src/domain/validate';
 import type { DiscoverItem, DiscoverPage } from '../worker/types';
 
@@ -143,5 +150,69 @@ describe('refillCatalog', () => {
     const r = await run(m.discover, { base: baseCatalog(full) });
     expect(r.kind).toBe('catalog');
     if (r.kind === 'catalog') expect(r.catalog.items).toHaveLength(MAX_ITEMS);
+  });
+});
+
+describe('refill genre（X-Catalog-Genre）', () => {
+  it('ヘッダーは正の整数1個だけ、種類に合う実IDだけ', () => {
+    expect(parseRefillGenre('28', 'movie')).toBe(28);
+    expect(parseRefillGenre('10764', 'tv')).toBe(10764);
+    expect(parseRefillGenre('10764', 'all')).toBe(10764);
+    const bad: [string, Filter][] = [
+      ['16', 'all'], ['16', 'anime'], ['10764', 'movie'], ['28', 'tv'], ['900000018', 'all'], ['1', 'all'],
+      ['018', 'all'], ['+18', 'all'], ['18,35', 'all'], [' 18', 'all'], ['', 'all'], ['1234567', 'all'],
+    ];
+    for (const [v, f] of bad) expect(parseRefillGenre(v, f)).toBeNull();
+    expect(parseRefillGenre(18, 'all')).toBeNull();
+  });
+
+  it('src/ui/genres.tsが送るIDはすべてサーバーでも有効（実IDのみ）', () => {
+    const candidates = [...REFILL_MOVIE_GENRE_IDS, ...REFILL_TV_GENRE_IDS, 16, ...Object.values(DEMO_GENRE_IDS)];
+    let sent = 0;
+    for (const id of candidates) {
+      const name = genreName(id);
+      if (name === null) continue;
+      for (const f of FILTERS) {
+        const g = genreRefillId(name, f);
+        if (g === null) continue;
+        sent++;
+        expect(parseRefillGenre(String(g), f)).toBe(g);
+      }
+    }
+    expect(sent).toBeGreaterThan(20);
+    for (const id of [...REFILL_MOVIE_GENRE_IDS, ...REFILL_TV_GENRE_IDS]) expect(genreName(id)).not.toBeNull();
+  });
+
+  it('枠と条件: 映画=movie、ドラマ=tv+18、アニメ=JPアニメ枠、all=対象媒体のみ', () => {
+    expect(genreSlots('movie', 28)).toEqual([{ slot: 'movie', withGenres: [28] }]);
+    expect(genreSlots('tv', 80)).toEqual([{ slot: 'tv', withGenres: [18, 80] }]);
+    expect(genreSlots('tv', 18)).toEqual([{ slot: 'tv', withGenres: [18] }]);
+    expect(genreSlots('anime', 35)).toEqual([{ slot: 'animeMovie', withGenres: [35] }, { slot: 'animeTv', withGenres: [35] }]);
+    expect(genreSlots('anime', 10764)).toEqual([{ slot: 'animeTv', withGenres: [10764] }]);
+    expect(genreSlots('all', 10764)).toEqual([{ slot: 'tv', withGenres: [10764] }]);
+    expect(genreSlots('all', 28)).toEqual([{ slot: 'movie', withGenres: [28] }]);
+    expect(genreSlots('movie', 10764)).toEqual([]);
+    const c = initialGenreCursors('all', 10764);
+    expect(c.tv).toEqual({ nextPage: 1, done: false });
+    expect(c.movie.done && c.animeMovie.done && c.animeTv.done).toBe(true);
+  });
+
+  it('refillCatalogはジャンル指定時その枠だけをwithGenres付きで呼び、既存分を除いて追記', async () => {
+    const m = mockDiscover({ ids: (r) => (r.page === 1 ? [5, 77] : [78]) });
+    const r = await run(m.discover, { filter: 'tv', genreId: 80, cursors: initialGenreCursors('tv', 80) });
+    expect(m.reqs).toHaveLength(MAX_DISCOVER_PER_REFILL);
+    expect(m.reqs.map((q) => [q.slot, q.page, q.withGenres])).toEqual([['tv', 1, [18, 80]], ['tv', 2, [18, 80]], ['tv', 3, [18, 80]]]);
+    expect(m.reqs.every((q) => q.japaneseAnime === undefined)).toBe(true);
+    expect(r.kind).toBe('catalog');
+    if (r.kind === 'catalog') {
+      expect(r.catalog.items.map((w) => w.key)).toEqual(['movie:9', 'movie:3', 'tv:5', 'tv:77', 'tv:78']);
+      expect(r.cursors.tv).toEqual({ nextPage: 4, done: false });
+    }
+    const a = mockDiscover();
+    await run(a.discover, { filter: 'anime', genreId: 10764, cursors: initialGenreCursors('anime', 10764) });
+    expect(a.reqs.every((q) => q.slot === 'animeTv' && q.japaneseAnime?.animationGenreId === 16 && q.withGenres?.[0] === 10764)).toBe(true);
+    const bad = mockDiscover();
+    expect(await run(bad.discover, { filter: 'movie', genreId: 10764 })).toMatchObject({ kind: 'error', reason: 'invalid_base', calls: 0 });
+    expect(bad.reqs).toHaveLength(0);
   });
 });

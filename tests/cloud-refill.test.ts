@@ -1,6 +1,14 @@
 // Cloudflare版refill（DO内ロジック）。memory store・fake adapter・fake KVだけで試験し、実通信はしない。
 import { describe, expect, it } from 'vitest';
-import { CloudRefill, purgeExpiredRefill, type RefillState } from '../worker/cloud-refill';
+import {
+  CloudRefill,
+  GENRE_CURSOR_PREFIX,
+  genreCursorKey,
+  nextRefillExpiry,
+  purgeExpiredRefill,
+  type GenreCursorRecord,
+  type RefillState,
+} from '../worker/cloud-refill';
 import { KEYS, NORMAL_JOB_LIMIT, createMemoryStore, type RefillSeed } from '../worker/coordinator';
 import type { TmdbAdapter, TmdbRequest } from '../worker/tmdb-adapter';
 import type { Catalog, Work } from '../src/domain/types';
@@ -173,6 +181,87 @@ describe('CloudRefill', () => {
     b.store.transaction((tx) => tx.delete(KEYS.refillSeed));
     expect((await b.r.handle(BASE, 'all')).status).toBe(503);
     expect(a.calls.length + b.calls.length).toBe(0);
+  });
+
+  it('ジャンル指定: 通常カーソルを動かさず版系列+種類+genre別カーソルで続け、共通の累積版に追記', async () => {
+    const s = setup();
+    const a = await s.r.handle(BASE, 'tv', 80);
+    expect(a.status).toBe(200);
+    expect(s.calls.map((c) => c.kind === 'discover' && [c.mediaType, c.page, c.withGenres, c.japaneseAnime])).toEqual([
+      ['tv', 1, [18, 80], undefined], ['tv', 2, [18, 80], undefined], ['tv', 3, [18, 80], undefined],
+    ]);
+    let d = s.store.dump();
+    expect((d[KEYS.refillState] as RefillState).version).toBe(`${BASE}.r1`);
+    expect((d[KEYS.refillState] as RefillState).cursors).toEqual(SEED.cursors);
+    expect(d[KEYS.cursor('tv')]).toBeUndefined();
+    const g = d[genreCursorKey(BASE, 'tv', 80)] as GenreCursorRecord;
+    expect(g).toMatchObject({ base: BASE, filter: 'tv', genreId: 80, expiresAtMs: EXP });
+    expect(g.cursors.tv).toEqual({ nextPage: 4, done: false });
+    expect(d[KEYS.day('2026-12-17')]).toMatchObject({ normal: 3, total: 3 });
+    expect(s.puts.at(-1)!.options.metadata.version).toBe(`${BASE}.r1`);
+
+    // 同じジャンルは続きから、通常要求は通常カーソル（seed）から、どちらも同じ系列に追記。
+    const b = await s.r.handle(`${BASE}.r1`, 'tv', 80);
+    expect(JSON.parse(b.body!).version).toBe(`${BASE}.r2`);
+    expect(s.calls.slice(3).map((c) => c.kind === 'discover' && c.page)).toEqual([4, 5, 6]);
+    const c = await s.r.handle(`${BASE}.r2`, 'tv');
+    const cat = JSON.parse(c.body!) as Catalog;
+    expect(cat.version).toBe(`${BASE}.r3`);
+    expect(cat.items.slice(0, 2).map((w) => w.key)).toEqual(['movie:1', 'movie:2']);
+    expect(new Set(cat.items.map((w) => w.key)).size).toBe(cat.items.length);
+    const normal = s.calls.slice(6).map((c2) => c2.kind === 'discover' && [c2.mediaType, c2.page, c2.withGenres, !!c2.japaneseAnime]);
+    expect(normal).toEqual([['tv', 4, undefined, false], ['tv', 3, undefined, true], ['tv', 5, undefined, false]]);
+    d = s.store.dump();
+    expect(d[KEYS.cursor('tv')]).toEqual({ nextPage: 6 });
+    expect((d[genreCursorKey(BASE, 'tv', 80)] as GenreCursorRecord).cursors.tv.nextPage).toBe(7);
+  });
+
+  it('ジャンル指定: 対象媒体だけ（allの10764はtvのみ、アニメはJPアニメ枠+16）', async () => {
+    const s = setup();
+    await s.r.handle(BASE, 'all', 10764);
+    expect(s.calls.every((c) => c.kind === 'discover' && c.mediaType === 'tv' && !c.japaneseAnime && c.withGenres?.join() === '10764')).toBe(true);
+    const a = setup();
+    await a.r.handle(BASE, 'anime', 35);
+    const got = a.calls.map((c) => c.kind === 'discover' && [c.mediaType, c.page, c.japaneseAnime?.animationGenreId, c.withGenres]);
+    expect(got).toEqual([['movie', 1, 16, [35]], ['tv', 1, 16, [35]], ['movie', 2, 16, [35]]]);
+  });
+
+  it('ジャンル指定: 不正IDは400で0回、behind要求は上流なしで最新、同一版は合流', async () => {
+    const s = setup();
+    for (const [f, g] of [['movie', 10764], ['all', 16], ['all', 900000018], ['tv', 28], ['all', 1.5]] as const) {
+      expect(await s.r.handle(BASE, f, g)).toMatchObject({ status: 400, error: 'invalid_genre' });
+    }
+    expect(s.calls).toHaveLength(0);
+    const [x, y] = await Promise.all([s.r.handle(BASE, 'movie', 28), s.r.handle(BASE, 'movie', 35)]);
+    expect(x).toBe(y);
+    expect(s.calls).toHaveLength(3);
+    const late = await s.r.handle(BASE, 'all', 18);
+    expect(JSON.parse(late.body!).version).toBe(`${BASE}.r1`);
+    expect(s.calls).toHaveLength(3);
+    expect(s.store.dump()[genreCursorKey(BASE, 'all', 18)]).toBeUndefined();
+  });
+
+  it('ジャンル指定でも日次上限・429は共有', async () => {
+    const s = setup();
+    s.store.transaction((tx) => tx.put(KEYS.day('2026-12-17'), { date: '2026-12-17', total: NORMAL_JOB_LIMIT, normal: NORMAL_JOB_LIMIT, verify: 0 }));
+    expect((await s.r.handle(BASE, 'movie', 28)).status).toBe(429);
+    const r = setup({ fail: () => ({ ok: false, error: { kind: 'rate_limited', retryAt: T0 + 7200e3 } }) });
+    expect((await r.r.handle(BASE, 'movie', 28)).status).toBe(429);
+    expect((await r.r.handle(BASE, 'all')).status).toBe(429);
+    expect(s.calls.length + r.calls.length).toBe(1);
+  });
+
+  it('ジャンル別カーソルは期限・別系列で消え、alarm期限に含まれる', async () => {
+    const s = setup();
+    await s.r.handle(BASE, 'movie', 28);
+    const key = genreCursorKey(BASE, 'movie', 28);
+    s.store.transaction((tx) => tx.put(key.replace(BASE, 'jp-2026-12-16-0123456789abcdef0123456789abcdef'), { base: 'old', expiresAtMs: EXP + 1 }));
+    expect(nextRefillExpiry(s.store)).toBe(EXP);
+    s.store.transaction((tx) => purgeExpiredRefill(tx, T0 + 7200e3));
+    expect(s.store.dump()[key]).toBeDefined();
+    expect(Object.keys(s.store.dump()).filter((k) => k.startsWith(GENRE_CURSOR_PREFIX))).toEqual([key]);
+    s.store.transaction((tx) => purgeExpiredRefill(tx, EXP));
+    expect(Object.keys(s.store.dump()).filter((k) => k.startsWith(GENRE_CURSOR_PREFIX))).toEqual([]);
   });
 
   it('期限を越えた種・累積版は消える', async () => {

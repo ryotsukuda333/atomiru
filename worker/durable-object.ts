@@ -5,7 +5,7 @@
 import { CloudRefill, REFILL_PATH, isValidRefillVersion, nextRefillExpiry, purgeExpiredRefill } from './cloud-refill';
 import { Coordinator, type AlarmPlan, type CoordinatorStore, type StoreTx, type UpstreamGate } from './coordinator';
 import { readCatalog } from './read-catalog';
-import { isRefillFilter } from './refill';
+import { isRefillFilter, parseRefillGenre } from './refill';
 import { createTmdbAdapter } from './tmdb-adapter';
 import type { CatalogKvMetadata } from './types';
 
@@ -155,7 +155,10 @@ export class CatalogCoordinatorObject implements DurableObject {
       const version = request.headers.get('X-Catalog-Version');
       const filter = request.headers.get('X-Catalog-Filter');
       if (!isValidRefillVersion(version) || !isRefillFilter(filter)) return new Response(null, { status: 400 });
-      const r = await this.refill.handle(version, filter);
+      const rawGenre = request.headers.get('X-Catalog-Genre');
+      const genre = rawGenre === null ? null : parseRefillGenre(rawGenre, filter);
+      if (rawGenre !== null && genre === null) return new Response(null, { status: 400 });
+      const r = await this.refill.handle(version, filter, genre);
       // 期限掃除alarmを確実に置く（coordinatorの計画は変えない）。
       if ((await this.ctx.storage.getAlarm()) === null) {
         const exp = nextRefillExpiry(this.store);

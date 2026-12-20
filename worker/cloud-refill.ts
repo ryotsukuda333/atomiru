@@ -24,7 +24,9 @@ import {
 } from './coordinator';
 import {
   compareRequestedVersion,
+  initialGenreCursors,
   isRefillFilter,
+  isRefillGenreFor,
   isValidCursors,
   parseRefillVersion,
   refillCatalog,
@@ -44,6 +46,22 @@ export interface RefillState {
   animationGenreId: number;
   expiresAtMs: number;
   cursors: RefillCursors;
+}
+
+/** ジャンル別カーソルのキー接頭辞（作品情報は持たない）。 */
+export const GENRE_CURSOR_PREFIX = 'refill:genre:';
+
+/** 版系列（初回版）+種類+ジャンルごとのカーソル。通常カーソルとは独立。期限はseedと同じ。 */
+export interface GenreCursorRecord {
+  base: string;
+  filter: Filter;
+  genreId: number;
+  expiresAtMs: number;
+  cursors: RefillCursors;
+}
+
+export function genreCursorKey(base: string, filter: Filter, genreId: number): string {
+  return `${GENRE_CURSOR_PREFIX}${base}:${filter}:${genreId}`;
 }
 
 export interface CloudRefillDeps {
@@ -97,14 +115,22 @@ export function purgeExpiredRefill(tx: StoreTx, now: number): void {
   if (seed !== undefined && !(now < seed.expiresAtMs)) tx.delete(KEYS.refillSeed);
   const st = tx.get(KEYS.refillState) as RefillState | undefined;
   if (st !== undefined && !(now < st.expiresAtMs)) tx.delete(KEYS.refillState);
+  // ジャンル別カーソル: 期限切れ・種なし・別系列（新しい初回版で置換済み）を消す。
+  const seedNow = tx.get(KEYS.refillSeed) as RefillSeed | undefined;
+  const seedBase = seedNow === undefined ? null : parseRefillVersion(seedNow.version)?.base ?? null;
+  for (const k of tx.keys(GENRE_CURSOR_PREFIX)) {
+    const g = tx.get(k) as Partial<GenreCursorRecord> | undefined;
+    if (typeof g?.expiresAtMs !== 'number' || !(now < g.expiresAtMs) || seedBase === null || g.base !== seedBase) tx.delete(k);
+  }
 }
 
-/** 残っているrefill種・状態の最も早い期限（alarm用）。 */
+/** 残っているrefill種・状態・ジャンル別カーソルの最も早い期限（alarm用）。 */
 export function nextRefillExpiry(store: CoordinatorStore): number | null {
   return store.transaction((tx) => {
     const a = (tx.get(KEYS.refillSeed) as RefillSeed | undefined)?.expiresAtMs;
     const b = (tx.get(KEYS.refillState) as RefillState | undefined)?.expiresAtMs;
-    const xs = [a, b].filter((x): x is number => typeof x === 'number' && Number.isFinite(x));
+    const gs = tx.keys(GENRE_CURSOR_PREFIX).map((k) => (tx.get(k) as Partial<GenreCursorRecord> | undefined)?.expiresAtMs);
+    const xs = [a, b, ...gs].filter((x): x is number => typeof x === 'number' && Number.isFinite(x));
     return xs.length === 0 ? null : Math.min(...xs);
   });
 }
@@ -115,13 +141,18 @@ export class CloudRefill {
 
   constructor(private readonly deps: CloudRefillDeps) {}
 
-  /** 直列化し、同一versionの同時要求は1回の処理に合流させる。 */
-  handle(version: string, filter: Filter): Promise<RefillReply> {
+  /**
+   * 直列化し、同一versionの同時要求は1回の処理に合流させる（ジャンル有無を問わず共通の累積版に追記するため）。
+   * genreIdは任意。指定時は種類に合う実IDだけ（それ以外は400）。
+   */
+  handle(version: string, filter: Filter, genreId?: number | null): Promise<RefillReply> {
     if (!isValidRefillVersion(version) || !isRefillFilter(filter)) return Promise.resolve({ status: 400, error: 'invalid_request' });
+    if (genreId != null && !isRefillGenreFor(genreId, filter)) return Promise.resolve({ status: 400, error: 'invalid_genre' });
+    const genre = genreId ?? undefined;
     const existing = this.inflight.get(version);
     if (existing !== undefined) return existing;
     const p = this.chain
-      .then(() => this.run(version, filter))
+      .then(() => this.run(version, filter, genre))
       .catch((): RefillReply => ({ status: 503, error: 'refill_unavailable', retryAfterSec: 60 }));
     this.chain = p;
     this.inflight.set(version, p);
@@ -131,7 +162,7 @@ export class CloudRefill {
     return p;
   }
 
-  private async run(version: string, filter: Filter): Promise<RefillReply> {
+  private async run(version: string, filter: Filter, genre: number | undefined): Promise<RefillReply> {
     const { store } = this.deps;
     const start = this.deps.now();
     store.transaction((tx) => purgeExpiredRefill(tx, start));
@@ -214,6 +245,7 @@ export class CloudRefill {
           providerId: r.providerId,
           page: r.page,
           ...(r.japaneseAnime ? { japaneseAnime: r.japaneseAnime } : {}),
+          ...(r.withGenres ? { withGenres: r.withGenres } : {}),
         });
       } catch {
         return { ok: false, reason: 'upstream' };
@@ -228,10 +260,23 @@ export class CloudRefill {
       return { ok: false, reason: 'upstream' };
     };
 
+    // ジャンル指定時は版系列+種類+genre別の永続カーソル（無ければ1ページ目から）。通常カーソルは使わない。
+    const latestBase = parseRefillVersion(latest.version)?.base ?? '';
+    const gKey = genre === undefined ? null : genreCursorKey(latestBase, filter, genre);
+    let cursors = latest.cursors;
+    if (genre !== undefined && gKey !== null) {
+      const stored = store.transaction((tx) => tx.get(gKey) as GenreCursorRecord | undefined);
+      cursors =
+        stored !== undefined && stored.base === latestBase && stored.filter === filter && stored.genreId === genre && isValidCursors(stored.cursors)
+          ? stored.cursors
+          : initialGenreCursors(filter, genre);
+    }
+
     const result = await refillCatalog({
       base,
       filter,
-      cursors: latest.cursors,
+      cursors,
+      ...(genre !== undefined ? { genreId: genre } : {}),
       animationGenreId: latest.animationGenreId,
       now: this.deps.now(),
       discover,
@@ -244,6 +289,13 @@ export class CloudRefill {
       // 他の経路で系列が変わっていたら書かない（新しい初回版を古い累積で上書きしない）。
       const seedNow = tx.get(KEYS.refillSeed) as RefillSeed | undefined;
       if (seedNow === undefined || parseRefillVersion(seedNow.version)?.base !== parseRefillVersion(cur.version)?.base) return false;
+      if (genre !== undefined && gKey !== null) {
+        // 通常カーソル（refill:state.cursors・cursor:*）は動かさない。共通の累積版にだけ追記する。
+        if (result.kind === 'catalog') tx.put(KEYS.refillState, { ...cur, version: result.catalog.version, body: result.body } satisfies RefillState);
+        const rec: GenreCursorRecord = { base: latestBase, filter, genreId: genre, expiresAtMs: cur.expiresAtMs, cursors: result.cursors };
+        tx.put(gKey, rec);
+        return true;
+      }
       const next: RefillState =
         result.kind === 'catalog'
           ? { ...cur, version: result.catalog.version, body: result.body, cursors: result.cursors }

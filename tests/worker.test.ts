@@ -267,6 +267,29 @@ describe('Worker T19 routes', () => {
     expect(init.body).toBeUndefined();
     expect(upstream).not.toHaveBeenCalled();
   });
+
+  it('POST /api/refillの任意X-Catalog-Genre: 種類に合う実ID 1個だけ転送、それ以外は400でDOへ送らない', async () => {
+    const w = await load();
+    const m = makeEnv();
+    const e = enabled(m);
+    const g = (filter: string, genre: string) => post({ ...ok, 'X-Catalog-Filter': filter, 'X-Catalog-Genre': genre });
+    const bad: Request[] = [
+      g('all', '16'), g('anime', '16'), g('all', '900000018'), g('all', '1'), g('all', '0'), g('all', '018'),
+      g('all', '-18'), g('all', '18,35'), g('all', '18 35'), g('all', ''), g('all', 'https://evil'), g('all', '1e1'),
+      g('movie', '10764'), g('movie', '10759'), g('tv', '28'), g('tv', '878'),
+    ];
+    for (const req of bad) {
+      const res = await w.handleFetch(req, e);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'invalid_genre' });
+    }
+    expect(m.stubFetch).not.toHaveBeenCalled();
+    const good: [string, string][] = [['movie', '28'], ['tv', '10764'], ['tv', '18'], ['anime', '35'], ['all', '10764']];
+    for (const [filter, genre] of good) expect((await w.handleFetch(g(filter, genre), e)).status).toBe(204);
+    expect(m.stubFetch).toHaveBeenCalledTimes(good.length);
+    const [, init] = m.stubFetch.mock.calls[0]!;
+    expect(init.headers).toEqual({ 'X-Catalog-Version': V, 'X-Catalog-Filter': 'movie', 'X-Catalog-Genre': '28' });
+  });
 });
 
 describe('Worker scheduled', () => {
