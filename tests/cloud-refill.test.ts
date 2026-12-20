@@ -649,15 +649,15 @@ describe('CloudRefill: 旧Cronの作品別照会（単社+予告）は廃止、�
 
   it('照会ロジック: 複合照会1回で単社と公式予告を独立に得る', async () => {
     const a = lookupWith((req) => wpOk(req, [{ id: 8, name: 'Netflix' }], 'dQw4w9WgXcQ'));
-    expect(await a.fn(W, [8])).toEqual({ soleJpService: 'netflix', youtubeTrailerId: 'dQw4w9WgXcQ' });
+    expect(await a.fn(W, [8])).toEqual({ soleJpService: 'netflix', youtubeTrailerId: 'dQw4w9WgXcQ', details: null });
     expect(a.calls).toEqual([{ kind: 'providersAndTrailer', mediaType: 'movie', id: 42 }]);
     const b = lookupWith((req) => wpOk(req, null, 'abc_DEF-123'));
-    expect(await b.fn(W, [8])).toEqual({ soleJpService: null, youtubeTrailerId: 'abc_DEF-123' });
+    expect(await b.fn(W, [8])).toEqual({ soleJpService: null, youtubeTrailerId: 'abc_DEF-123', details: null });
     const c = lookupWith((req) => {
       const r = wpOk(req, [{ id: 8, name: 'Netflix' }], null);
       return { ok: true, value: { ...r.value, watchProviders: { ...r.value.watchProviders!, id: req.id + 1 } } };
     });
-    expect(await c.fn(W, [8])).toEqual({ soleJpService: null, youtubeTrailerId: null });
+    expect(await c.fn(W, [8])).toEqual({ soleJpService: null, youtubeTrailerId: null, details: null });
   });
 
   it('照会ロジック: 予約不可は送らず、429は共有バックオフ、失敗・例外はnull', async () => {

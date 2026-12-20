@@ -521,8 +521,29 @@ describe('Cron複合照会: watch/providers+videos', () => {
       mediaType: 'movie', id: 7,
       watchProviders: { mediaType: 'movie', id: 7, jpFlatrateProviderIds: [8], jpFlatrateProviders: [{ id: 8, name: 'Netflix' }] },
       youtubeTrailerId: 'enTrailer01',
+      details: {
+        mediaType: 'movie', id: 7, title: 'x', originalTitle: null, overview: null, posterPath: null, date: null,
+        genreIds: [], originCountries: null, adult: false, voteAverage: null, voteCount: null,
+      },
     });
     expect(r.ok && soleJpServiceFromWatchProviders(r.value.watchProviders, [8])).toBe('netflix');
+  });
+
+  it('同じ本体の詳細: genres→genreIds、種類別の題名キーで照合、不正はdetailsだけnull（他の部は保持）', async () => {
+    const full = await run(body({
+      title: '新題名', original_title: 'New', overview: 'あらすじ', poster_path: '/p.jpg', release_date: '2020-01-02',
+      genres: [{ id: 16, name: 'アニメ' }, { id: 18, name: 'ドラマ' }], origin_country: ['JP'], vote_average: 7.5, vote_count: 100,
+    }));
+    expect(full.ok && full.value.details).toEqual({
+      mediaType: 'movie', id: 7, title: '新題名', originalTitle: 'New', overview: 'あらすじ', posterPath: '/p.jpg', date: '2020-01-02',
+      genreIds: [16, 18], originCountries: ['JP'], adult: false, voteAverage: 7.5, voteCount: 100,
+    });
+    // tvの応答（nameのみ）をmovieとして読まない・genresの不正・adultの型不正
+    for (const o of [{ title: undefined, name: 'tv' }, { genres: [{ id: 'x' }] }, { genres: 'x' }, { adult: 'no' }]) {
+      const r = await run(body(o));
+      expect(r.ok && r.value.details).toBeNull();
+      expect(r.ok && r.value.youtubeTrailerId).toBe('enTrailer01');
+    }
   });
 
   it('前回の単社保証を新複合応答でも維持（他社・不明混在・JPなし・US無視）', async () => {

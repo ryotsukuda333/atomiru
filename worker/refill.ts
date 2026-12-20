@@ -5,7 +5,7 @@ import { buildCatalog, SLOT_MEDIA_TYPE, type SlotName } from './catalog-builder'
 import type { Catalog, Filter, SoleJpService, Work, WorkKey } from '../src/domain/types';
 import { FILTERS } from '../src/domain/types';
 import { MAX_CATALOG_BYTES, MAX_ITEMS, isSoleJpService, isYoutubeTrailerId, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
-import type { DiscoverPage } from './types';
+import type { DiscoverItem, DiscoverPage } from './types';
 import type { MediaType } from '../src/domain/types';
 
 /** 1回のrefillで呼ぶDiscoverの上限。 */
@@ -200,6 +200,8 @@ export interface RefillInput {
 export interface SoleLookup {
   readonly soleJpService?: SoleJpService | null;
   readonly youtubeTrailerId?: string | null;
+  /** 同じ複合応答の作品詳細（長期DBの期限前更新だけが使う）。 */
+  readonly details?: DiscoverItem | null;
 }
 
 /**

@@ -601,6 +601,139 @@ describe('CloudRefillと長期DB', () => {
     lib.syncCatalog(catalog([work(1)], BASE2, T0 + DAY), T0 + DAY + 1000);
     expect(lib.readPage(null, T0 + DAY + 2000).context!.version).toBe(BASE2);
   });
+
+  // ---- T107: 120日以上150日未満の期限前自動再取得 ----
+  const MIN = 60e3;
+  const at = (ms: number) => new Date(ms).toISOString();
+  const details = (id: number, title: string) => ({
+    mediaType: 'movie', id, title, originalTitle: null, overview: `${title}のあらすじ`, posterPath: '/new.jpg', date: '2021-05-06',
+    genreIds: [16], originCountries: ['JP'], adult: false, voteAverage: 8, voteCount: 500,
+  });
+  const wpOf = (id: number, ids: number[]) => ({
+    mediaType: 'movie', id, jpFlatrateProviderIds: ids, jpFlatrateProviders: ids.map((p) => ({ id: p, name: 'Netflix' })),
+  });
+  const ok = (id: number, o: Record<string, unknown> = {}) => ({
+    ok: true, value: { mediaType: 'movie', id, youtubeTrailerId: null, watchProviders: wpOf(id, []), details: details(id, `新${id}`), ...o },
+  });
+  const day = (store: ReturnType<typeof createMemoryStore>, prefix: string) => store.dump()[`${prefix}2026-12-17`] as number | undefined;
+
+  it('期限前更新: 120日以上150日未満を古い順に1回最大2件、余り2件は短期へ。本体・予告・単社を置換し時刻を進める（seq/rkey維持・配信終了でも保持）', async () => {
+    const { lib, db } = setupDb();
+    const { r, calls, store } = setup(lib, true, (id) =>
+      id === 301 ? ok(id, { youtubeTrailerId: 'newTrailer1', watchProviders: wpOf(id, [8]) }) : id >= 300 ? ok(id) : undefined,
+    );
+    const rows: [number, number][] = [
+      [301, ST - LIBRARY_RETENTION_MS + MIN], // 150日の1分前（対象・最古）
+      [302, ST - 130 * DAY],
+      [303, ST - 120 * DAY], // ちょうど120日（対象）
+      [304, ST - 120 * DAY + MIN], // 120日未満（対象外）
+    ];
+    for (const [id, ms] of rows) lib.upsert([{ work: work(id, { youtubeTrailerId: TRAILER, soleJpService: 'netflix' }), sourceFetchedAt: at(ms) }], ST);
+    const rkQ = "SELECT seq, rkey FROM library_works WHERE wkey LIKE 'movie:30_' ORDER BY seq";
+    const rk = db.prepare(rkQ).all();
+    expect(rk).toHaveLength(4);
+    await r.enrich(ST);
+    expect(ids(calls)).toEqual([301, 302, 1, 2]);
+    expect(day(store, 'enrich:refresh:')).toBe(2);
+    expect(day(store, 'enrich:day:')).toBe(4);
+    await r.enrich(ST + SLOT);
+    expect(ids(calls).slice(4)).toEqual([303, 3, 4, 5]); // 304（120日未満）は呼ばない
+    await r.enrich(ST + 2 * SLOT);
+    expect(ids(calls).slice(8)).toEqual([6, 304]); // 304は従来の未確認キュー（新規DB）側で照会
+    const now = ST + 3 * SLOT;
+    const page = lib.readPage(null, now);
+    const get = (id: number) => page.items.find((e) => e.work.key === `movie:${id}`)!;
+    expect(page.total).toBe(4 + 6); // 配信終了（単社なし）でも保持
+    expect(get(301).work).toMatchObject({ title: '新301', overview: '新301のあらすじ', posterPath: '/new.jpg', year: 2021, genreIds: [16], isJapaneseAnime: true, youtubeTrailerId: 'newTrailer1', soleJpService: 'netflix' });
+    expect(Date.parse(get(301).sourceFetchedAt)).toBeGreaterThan(ST);
+    // 予告なし・単社なしの応答では古い予告・単社を持ち越さない
+    expect(get(302).work.youtubeTrailerId).toBeUndefined();
+    expect(get(302).work.soleJpService).toBeUndefined();
+    expect(get(302).work.title).toBe('新302');
+    // 対象外の304は本体・時刻とも変わらない（予告は照会で保持）
+    expect(get(304).work.title).toBe('作品304');
+    expect(get(304).sourceFetchedAt).toBe(at(ST - 120 * DAY + MIN));
+    expect(db.prepare(rkQ).all()).toEqual(rk);
+    expect(lib.nextRefresh(2, ST)).toEqual([]);
+    // 時間が進み120日に達した304は対象になる（境界）
+    expect(lib.nextRefresh(2, ST + MIN).map((t) => t.work.key)).toEqual(['movie:304']);
+  });
+
+  it('期限前更新の上限: 1回2件・日500回（失敗込み）、全体1000回の内数。余りは短期・新規DBへ', async () => {
+    const { lib } = setupDb();
+    const { r, calls, store } = setup(lib, true, (id) => (id >= 300 ? ok(id) : undefined));
+    lib.upsert([301, 302, 303].map((id) => ({ work: work(id), sourceFetchedAt: at(ST - 125 * DAY + id) })), ST);
+    store.transaction((tx) => tx.put('enrich:refresh:2026-12-17', 499));
+    await r.enrich(ST);
+    expect(ids(calls)).toEqual([301, 1, 2, 3]); // 残り1回だけ、余り3件は短期
+    expect(day(store, 'enrich:refresh:')).toBe(500);
+    await r.enrich(ST + SLOT);
+    expect(ids(calls).slice(4)).toEqual([4, 5, 6, 303]); // 500到達: 期限前更新0、余りは短期→新規DB
+    // 全体1000の残り1: 期限前更新1件だけで終わる
+    const b = setup(lib, true, (id) => (id >= 300 ? ok(id) : undefined));
+    b.store.transaction((tx) => tx.put('enrich:day:2026-12-17', 999));
+    await b.r.enrich(ST + 2 * SLOT);
+    expect(ids(b.calls)).toEqual([302]);
+    expect(b.store.dump()['enrich:day:2026-12-17']).toBe(1000);
+    expect(await b.r.enrich(ST + 3 * SLOT)).toEqual({ kind: 'skip', reason: 'budget' });
+  });
+
+  it('期限前更新の失敗: 不正応答・失敗は延長せず2回で次へ（後続を塞がない）。429は数えず共通停止', async () => {
+    const { lib, db } = setupDb();
+    let mode: '429' | 'bad' | 'fail' = '429';
+    const { r, calls, store } = setup(lib, true, (id) => {
+      if (id === 301) {
+        if (mode === '429') return { ok: false, error: { kind: 'rate_limited', retryAt: ST + DAY } };
+        if (mode === 'bad') return ok(id, { details: { ...details(999, 'x') } }); // 別IDの詳細
+        return { ok: false, error: { kind: 'server', status: 500 } };
+      }
+      return id >= 300 ? ok(id) : undefined;
+    });
+    // 短期版は確認済みにして、期限前更新だけを見る
+    store.transaction((tx) => tx.put('enrich:progress', { base: BASE, expiresAtMs: SEED.expiresAtMs, done: [1, 2, 3, 4, 5, 6].map((i) => `movie:${i}`), failed: {} }));
+    lib.upsert([{ work: work(301), sourceFetchedAt: at(ST - 140 * DAY) }, { work: work(302), sourceFetchedAt: at(ST - 139 * DAY) }], ST);
+    lib.markChecked(['movie:301', 'movie:302'], ST);
+    expect(await r.enrich(ST)).toMatchObject({ kind: 'enriched', stopped: 'rate_limited' });
+    expect(store.dump()[KEYS.notBefore]).toBe(ST + DAY);
+    expect(ids(calls)).toEqual([301]); // 429で即停止（302へ進まない）
+    expect(day(store, 'enrich:refresh:')).toBe(1); // 予約は数える
+    store.transaction((tx) => tx.delete(KEYS.notBefore));
+    mode = 'bad';
+    await r.enrich(ST + SLOT); // 301失敗1回目（不正）+ 302成功
+    mode = 'fail';
+    await r.enrich(ST + 2 * SLOT); // 301失敗2回目
+    expect(ids(calls)).toEqual([301, 301, 302, 301]);
+    expect(lib.nextRefresh(2, ST + 3 * SLOT)).toEqual([]); // 上限で飛ばす（カーソル）
+    const page = lib.readPage(null, ST + 3 * SLOT);
+    const e = page.items.find((x) => x.work.key === 'movie:301')!;
+    expect(e.sourceFetchedAt).toBe(at(ST - 140 * DAY)); // 失敗・不正で延長しない
+    expect(e.work.title).toBe('作品301');
+    expect(day(store, 'enrich:refresh:')).toBe(4);
+    // 失敗回数表は掃除される・150日で行ごと消える
+    expect(db.prepare('SELECT COUNT(*) AS n FROM library_refresh_fail').get()).toEqual({ n: 0 });
+    expect(lib.purge(ST + 11 * DAY)).toBe(1);
+    // 索引の範囲だけを読む（全表走査なし）
+    const plan = (db.prepare(
+      'EXPLAIN QUERY PLAN SELECT w.seq FROM library_works w LEFT JOIN library_refresh_fail f ON f.seq = w.seq WHERE w.fetched_ms > ? AND w.fetched_ms <= ? AND w.fetched_ms >= ? AND (w.fetched_ms, w.seq) > (?, ?) ORDER BY w.fetched_ms, w.seq LIMIT 20',
+    ).all(1, 2, 3, 4, 5) as { detail: string }[]).map((p) => p.detail).join('\n');
+    expect(plan).toMatch(/library_works_fetched/);
+    expect(plan).not.toMatch(/SCAN w\b|TEMP B-TREE/);
+  });
+
+  it('通常の再発見: 最後の確認から120日以上の予告は持ち越さない（確認が新しければ保持）', () => {
+    const { lib, seqOf } = setupDb();
+    lib.upsert([{ work: work(401, { youtubeTrailerId: TRAILER }), sourceFetchedAt: at(ST - 121 * DAY) }], ST - 121 * DAY);
+    lib.upsert([{ work: work(402), sourceFetchedAt: at(ST - 121 * DAY) }], ST - 121 * DAY);
+    lib.applyEnrich(seqOf('movie:402'), { youtubeTrailerId: TRAILER }, ST - DAY);
+    lib.upsert([401, 402].map((id) => ({ work: work(id), sourceFetchedAt: at(ST) })), ST);
+    const page = lib.readPage(null, ST + 1000);
+    expect(page.items.find((e) => e.work.key === 'movie:401')!.work.youtubeTrailerId).toBeUndefined();
+    expect(page.items.find((e) => e.work.key === 'movie:402')!.work.youtubeTrailerId).toBe(TRAILER);
+    // 予告なしの確認でも、古い予告は消す
+    lib.upsert([{ work: work(403, { youtubeTrailerId: TRAILER }), sourceFetchedAt: at(ST - 125 * DAY) }], ST - 125 * DAY);
+    lib.applyEnrich(seqOf('movie:403'), { youtubeTrailerId: null }, ST);
+    expect(lib.readPage(null, ST + 1000).items.find((e) => e.work.key === 'movie:403')!.work.youtubeTrailerId).toBeUndefined();
+  });
 });
 
 // worker/index.tsはCloudflare型で検査するため型なし動的import（worker.test.tsと同じ）。

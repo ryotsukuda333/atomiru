@@ -593,7 +593,37 @@ function parseProvidersAndTrailer(mediaType: MediaType, id: number, v: unknown):
   let watchProviders: WatchProvidersJp | null = null;
   if (isObj(wpRaw) && (wpRaw['id'] === undefined || wpRaw['id'] === id)) watchProviders = parseJpFlatrate(mediaType, id, wpRaw);
   const trailer = pickOfficialYoutubeTrailer(id, v['videos']);
-  return { mediaType, id, watchProviders, youtubeTrailerId: trailer ?? null };
+  return { mediaType, id, watchProviders, youtubeTrailerId: trailer ?? null, details: parseDetailsItem(mediaType, id, v) };
+}
+
+/**
+ * 複合応答本体の詳細をDiscover項目として読む（追加の呼出しなし）。種類別の題名キー（movie: title/original_title、
+ * tv: name/original_name）が無い応答は別種類とみなしnull。genres[].id → genre_ids に変換し、既存のDiscover検証を通す。
+ */
+function parseDetailsItem(mediaType: MediaType, id: number, v: Obj): DiscoverItem | null {
+  const [t, o, d] = mediaType === 'movie' ? ['title', 'original_title', 'release_date'] : ['name', 'original_name', 'first_air_date'];
+  if (typeof v[t] !== 'string' && typeof v[o] !== 'string') return null;
+  const g = v['genres'] ?? [];
+  if (!Array.isArray(g) || g.length > 50) return null;
+  const genreIds: unknown[] = [];
+  for (const e of g as unknown[]) {
+    if (!isObj(e)) return null;
+    genreIds.push(e['id']);
+  }
+  const item = parseDiscoverItem(mediaType, {
+    id,
+    [t]: v[t],
+    [o]: v[o],
+    [d]: v[d],
+    overview: v['overview'],
+    poster_path: v['poster_path'],
+    genre_ids: genreIds,
+    origin_country: v['origin_country'],
+    adult: v['adult'],
+    vote_average: v['vote_average'],
+    vote_count: v['vote_count'],
+  });
+  return item !== null && item.id === id && item.mediaType === mediaType ? item : null;
 }
 
 function parseSearch(mediaType: MediaType, v: unknown): SearchSummary | null {

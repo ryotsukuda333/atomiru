@@ -157,6 +157,41 @@ export function toImageConfig(
   };
 }
 
+/**
+ * 長期DBの期限前更新用: 同じ作品の新しい詳細を初回と同じ規則で1作品に正規化する。
+ * 出自枠は不明なので保存済みの日本アニメ判定を出自として使い、判定不能なら保存値を保つ。
+ * 種類・ID不一致・adult・不正文字・genre数超過はnull（更新しない）。
+ */
+export function normalizeRefreshedWork(item: DiscoverItem, prev: Work, animationGenreId: number): Work | null {
+  if (item.mediaType !== prev.mediaType || item.id !== prev.id || item.adult) return null;
+  const genreIds = [...new Set(item.genreIds)];
+  if (genreIds.length > MAX_GENRE_IDS) return null;
+  let anime: boolean | null = null;
+  try {
+    anime = classifyJapaneseAnime(
+      { genreIds, originCountries: item.originCountries, fromJapaneseAnimeSlot: prev.isJapaneseAnime },
+      { animationGenreId },
+    );
+  } catch {
+    anime = null;
+  }
+  const title = pickTitle(item);
+  const overview = item.overview ?? '';
+  if (!textOk(title, MAX_TITLE_CHARS, TITLE_FORBIDDEN) || !textOk(overview, MAX_OVERVIEW_CHARS, OVERVIEW_FORBIDDEN)) return null;
+  return {
+    key: makeWorkKey(item.mediaType, item.id),
+    id: item.id,
+    mediaType: item.mediaType,
+    title,
+    overview,
+    posterPath: isPosterPath(item.posterPath) ? item.posterPath : null,
+    year: toYear(item.date),
+    genreIds,
+    isJapaneseAnime: anime ?? prev.isJapaneseAnime,
+    ...normalizeRating(item.voteAverage, item.voteCount),
+  };
+}
+
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');

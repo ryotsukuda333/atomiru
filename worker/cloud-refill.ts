@@ -41,6 +41,7 @@ import {
   type SoleLookup,
 } from './refill';
 import { candidateKeys, checkKvMetadata } from './read-catalog';
+import { normalizeRefreshedWork } from './catalog-builder';
 import { soleJpServiceFromWatchProviders, type TmdbAdapter } from './tmdb-adapter';
 import { catalogKvKey, type CatalogKvMetadata, type KvReadPort } from './types';
 import type { LibraryEnrichTarget, LibraryPort } from './library';
@@ -71,6 +72,15 @@ export const HOURLY_REFILL_UTC_MINUTE = 35;
 export const ENRICH_PROGRESS_KEY = 'enrich:progress';
 /** 予告付与の日次送信予約数（JST日ごと）。 */
 export const ENRICH_DAY_PREFIX = 'enrich:day:';
+/** 1回の付与Cronのうち長期DBの期限前更新（120日以上150日未満）に使う最大件数（ENRICH_PER_RUNの内数）。 */
+export const REFRESH_PER_RUN = 2;
+/** 期限前更新の送信予約上限（JST日・失敗込み。ENRICH_DAILY_LIMITの内数）。 */
+export const REFRESH_DAILY_LIMIT = 500;
+/** 期限前更新の日次送信予約数（JST日ごと）。 */
+export const ENRICH_REFRESH_DAY_PREFIX = 'enrich:refresh:';
+export function enrichRefreshDayKey(date: string): string {
+  return `${ENRICH_REFRESH_DAY_PREFIX}${date}`;
+}
 /** 最後に処理を始めたCron 5分枠の番号（重複Cronの永続抑止）。 */
 export const ENRICH_LAST_SLOT_KEY = 'enrich:lastSlot';
 
@@ -271,6 +281,8 @@ export function purgeExpiredRefill(tx: StoreTx, now: number): void {
   }
   const today = enrichDayKey(toJstDate(now));
   for (const k of tx.keys(ENRICH_DAY_PREFIX)) if (k !== today) tx.delete(k);
+  const todayRefresh = enrichRefreshDayKey(toJstDate(now));
+  for (const k of tx.keys(ENRICH_REFRESH_DAY_PREFIX)) if (k !== todayRefresh) tx.delete(k);
 }
 
 /** 残っているrefill種・状態・ジャンル別カーソルの最も早い期限（alarm用）。 */
@@ -701,22 +713,47 @@ export class CloudRefill {
         ? { base: series, expiresAtMs: latest.expiresAtMs, done: [...stored.done], failed: { ...stored.failed } }
         : { base: series, expiresAtMs: latest.expiresAtMs, done: [], failed: {} };
     const doneSet = new Set(progress.done);
-    const targets = base.items.filter((w) => !doneSet.has(w.key)).slice(0, ENRICH_PER_RUN);
-    // 短期分を優先し、余った枠だけ長期DBの未確認キュー（短期版にある作品は除外）を照会する。
-    let dbTargets: LibraryEnrichTarget[] = [];
     const lib = this.deps.library;
-    if (lib !== undefined && targets.length < ENRICH_PER_RUN) {
+    const shortKeys = new Set(base.items.map((w) => w.key));
+    // 長期DBの期限前更新（120日以上150日未満・古い順）を1回最大REFRESH_PER_RUN件・日REFRESH_DAILY_LIMIT回まで先に。
+    let refreshTargets: LibraryEnrichTarget[] = [];
+    if (lib?.nextRefresh !== undefined) {
+      const room = store.transaction((tx) => {
+        const date = toJstDate(now);
+        return Math.min(REFRESH_PER_RUN, REFRESH_DAILY_LIMIT - num(tx, enrichRefreshDayKey(date)), ENRICH_DAILY_LIMIT - enrichUsed(tx, date));
+      });
+      if (room > 0) {
+        try {
+          refreshTargets = lib.nextRefresh(room, now).filter((t) => !shortKeys.has(t.work.key)).slice(0, REFRESH_PER_RUN);
+        } catch {
+          refreshTargets = [];
+        }
+      }
+    }
+    // 余りは従来どおり短期分を優先し、さらに余った枠だけ長期DBの未確認キュー（短期版にある作品は除外）。
+    const targets = base.items.filter((w) => !doneSet.has(w.key)).slice(0, ENRICH_PER_RUN - refreshTargets.length);
+    let dbTargets: LibraryEnrichTarget[] = [];
+    const used = refreshTargets.length + targets.length;
+    if (lib !== undefined && used < ENRICH_PER_RUN) {
+      const refreshSeqs = new Set(refreshTargets.map((t) => t.seq));
       try {
-        dbTargets = lib.nextEnrich(ENRICH_PER_RUN - targets.length, now, new Set(base.items.map((w) => w.key)), doneSet);
+        dbTargets = lib
+          .nextEnrich(ENRICH_PER_RUN - targets.length, now, shortKeys, doneSet)
+          .filter((t) => !refreshSeqs.has(t.seq))
+          .slice(0, ENRICH_PER_RUN - used);
       } catch {
         dbTargets = [];
       }
     }
-    if (targets.length === 0 && dbTargets.length === 0) return skip('all_checked'); // 全件確認済み: 上流0
+    if (refreshTargets.length === 0 && targets.length === 0 && dbTargets.length === 0) return skip('all_checked'); // 全件確認済み: 上流0
 
     let adapter: TmdbAdapter | null = null;
     // クロージャ内で更新するためholderに置く（undefined=未予約）。
-    const io: { reserveOut: RefillDiscoverOutcome | null | undefined } = { reserveOut: undefined };
+    const io: { reserveOut: RefillDiscoverOutcome | null | undefined; refreshSeq: number | null; sentAt: number } = {
+      reserveOut: undefined,
+      refreshSeq: null,
+      sentAt: 0,
+    };
     let limited = false;
     const lookup = this.createSoleLookup({
       pace: async () => {
@@ -724,7 +761,18 @@ export class CloudRefill {
         if (wait > 0) await this.deps.sleep(Math.min(wait, MIN_SEND_INTERVAL_MS));
       },
       reserve: () => {
-        io.reserveOut = this.reserveEnrich(series, latest.expiresAtMs);
+        io.reserveOut = this.reserveEnrich(series, latest.expiresAtMs, io.refreshSeq !== null);
+        if (io.reserveOut === null) {
+          io.sentAt = this.deps.now();
+          // 期限前更新は予約した時点で試行1回（中断・失敗も含め有限回で後続へ進む）。
+          if (io.refreshSeq !== null) {
+            try {
+              lib?.beginRefresh?.(io.refreshSeq);
+            } catch {
+              // 長期DBの障害は付与処理に影響させない。
+            }
+          }
+        }
         return io.reserveOut;
       },
       adapter: () => (adapter ??= this.deps.createAdapter()),
@@ -740,12 +788,14 @@ export class CloudRefill {
     const newlyDone: string[] = [];
     let checked = 0;
     let stopped: string | null = null;
-    const runTargets: { work: Work; seq: number | null }[] = [
-      ...targets.map((w) => ({ work: w, seq: null })),
-      ...dbTargets.map((t) => ({ work: t.work, seq: t.seq })),
+    const runTargets: { work: Work; seq: number | null; refresh: boolean }[] = [
+      ...refreshTargets.map((t) => ({ work: t.work, seq: t.seq, refresh: true })),
+      ...targets.map((w) => ({ work: w, seq: null, refresh: false })),
+      ...dbTargets.map((t) => ({ work: t.work, seq: t.seq, refresh: false })),
     ];
-    for (const { work: w, seq } of runTargets) {
+    for (const { work: w, seq, refresh } of runTargets) {
       io.reserveOut = undefined;
+      io.refreshSeq = refresh ? seq : null;
       let r: SoleLookup | null;
       try {
         r = await lookup(w, base.providerIds[w.mediaType]);
@@ -761,7 +811,37 @@ export class CloudRefill {
       checked++;
       if (limited) {
         stopped = 'rate_limited'; // 429: 共有notBeforeへ反映済み。この作品は未確認のまま即停止。
+        if (refresh && seq !== null) {
+          try {
+            lib?.cancelRefresh?.(seq); // 作品の失敗には数えない（予約は日次に数えたまま）
+          } catch {
+            // 長期DBの障害は付与処理に影響させない。
+          }
+        }
         break;
+      }
+      if (refresh && seq !== null) {
+        // 期限前更新: 同じ応答の詳細を既存規則で正規化できたときだけ置換し元取得時刻を進める。
+        // 失敗・不正は何もしない（試行は予約時に数え済み・期限は延びない）。配信終了（単社なし）でも保持。
+        try {
+          const d = r?.details ?? null;
+          const fresh = r !== null && d !== null ? normalizeRefreshedWork(d, w, latest.animationGenreId) : null;
+          if (r !== null && fresh !== null) {
+            lib?.applyRefresh?.(
+              seq,
+              fresh,
+              {
+                youtubeTrailerId: isYoutubeTrailerId(r.youtubeTrailerId) ? r.youtubeTrailerId : null,
+                soleJpService: isSoleJpService(r.soleJpService) ? r.soleJpService : null,
+              },
+              io.sentAt,
+              this.deps.now(),
+            );
+          }
+        } catch {
+          // 長期DBの障害は付与処理に影響させない。
+        }
+        continue;
       }
       if (seq !== null) {
         // 長期DBだけの作品: 予告/単社の列へ即反映（失敗は2回で確認済み）。短期版・進捗は変えない。
@@ -841,7 +921,7 @@ export class CloudRefill {
   }
 
   /** 予告付与の送信前予約。null=予約済み。通常枠・検証枠・day.soleは動かさない。 */
-  private reserveEnrich(series: string, expiresAtMs: number): RefillDiscoverOutcome | null {
+  private reserveEnrich(series: string, expiresAtMs: number, refresh = false): RefillDiscoverOutcome | null {
     return this.deps.store.transaction((tx): RefillDiscoverOutcome | null => {
       const now = this.deps.now();
       if (!this.deps.gate.enabled || jobRunning(tx)) return { ok: false, reason: 'budget' };
@@ -854,6 +934,12 @@ export class CloudRefill {
       // 日跨ぎは予約時点のJST日で数える。
       const date = toJstDate(now);
       if (enrichUsed(tx, date) + 1 > ENRICH_DAILY_LIMIT) return { ok: false, reason: 'budget' };
+      // 期限前更新は全体1000の内数として、さらに専用500/JST日の範囲だけ。
+      if (refresh) {
+        const rk = enrichRefreshDayKey(date);
+        if (num(tx, rk) + 1 > REFRESH_DAILY_LIMIT) return { ok: false, reason: 'budget' };
+        tx.put(rk, num(tx, rk) + 1);
+      }
       tx.put(enrichDayKey(date), num(tx, enrichDayKey(date)) + 1);
       tx.put(KEYS.lastSendAt, now);
       return null;
@@ -886,7 +972,7 @@ export class CloudRefill {
         if (v.id !== w.id || v.mediaType !== w.mediaType) return null;
         const wp = v.watchProviders;
         const sole = wp !== null && wp.id === w.id && wp.mediaType === w.mediaType ? soleJpServiceFromWatchProviders(wp, providerIds) : null;
-        return { soleJpService: sole, youtubeTrailerId: v.youtubeTrailerId };
+        return { soleJpService: sole, youtubeTrailerId: v.youtubeTrailerId, details: v.details ?? null };
       }
       if (out.error.kind === 'rate_limited') io.backoff(out.error.retryAt);
       return null;
