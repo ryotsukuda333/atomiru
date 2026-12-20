@@ -1744,7 +1744,8 @@ dialog.remove-confirm {
 
 .service-search-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  /* アプリ最大480pxなので2列固定。社名は省略せず必要なら折返す。 */
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
   margin: 0;
   padding: 0;
@@ -1763,7 +1764,7 @@ dialog.remove-confirm {
   color: var(--ink);
   font-size: 0.8125rem;
   text-decoration: none;
-  white-space: nowrap;
+  line-height: 1.25;
 }
 
 .service-search-link:hover {
@@ -1784,8 +1785,8 @@ dialog.remove-confirm {
 
 .service-search-name {
   flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .service-search-ext {

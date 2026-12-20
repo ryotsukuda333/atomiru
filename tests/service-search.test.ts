@@ -53,4 +53,16 @@ describe('作品名で検索（5社）', () => {
     for (const id of ['netflix', 'prime', 'unext', 'hulu', 'abema']) expect(css).toContain(`.service-badge-${id}`);
     expect(css).toMatch(/\.service-search-grid\s*\{[^}]*display: grid/);
   });
+
+  it('作品名で検索は2列固定・社名を省略しない（折返し可）・44px維持', () => {
+    const block = (re: RegExp) => css.match(re)?.[1] ?? '';
+    const grid = block(/\.service-search-grid\s*\{([^}]*)\}/);
+    expect(grid).toContain('grid-template-columns: repeat(2, minmax(0, 1fr))');
+    expect(grid).not.toMatch(/auto-fill|auto-fit|repeat\(3/);
+    const link = block(/\.service-search-link\s*\{([^}]*)\}/);
+    expect(link).toContain('min-height: 44px');
+    expect(link).not.toContain('white-space: nowrap');
+    const name = block(/\.service-search-name\s*\{([^}]*)\}/);
+    expect(name).not.toMatch(/text-overflow: ellipsis|white-space: nowrap/);
+  });
 });
