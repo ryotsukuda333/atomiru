@@ -1,5 +1,4 @@
 // 探す/あとで観るの2画面。状態はメモリーに持ち、判断はMiruStorage経由でだけ保存する。
-import tmdbLogo from '../assets/tmdb-attribution.svg?no-inline';
 import {
   FRESH_MS,
   MAX_CATALOG_AGE_MS,
@@ -34,7 +33,7 @@ import { FirstSwipeHint, firstHintElement } from './first-hint';
 import { SHOW_ACTIONS_CLASS, defaultPrefStorage, readShowActions, writeShowActions } from './action-pref';
 import { openDraw } from './draw';
 import { onFontsLoaded } from './fonts';
-import { icon, serviceBadge } from './icons';
+import { icon, serviceBadge, tmdbFilmIcon } from './icons';
 import {
   FILTER_LABELS,
   FILTER_ORDER,
@@ -116,6 +115,8 @@ interface ShelfEntry {
 const MAX_TIMEOUT = 2_147_483_647;
 /** 通信中・クールダウン中の自動追加の再予約の上限（条件変更ごとに数え直す）。 */
 const REFILL_MAX_RETRIES = 3;
+/** 初回案内の表示中に「寄る」の開始を待つ間隔。 */
+const POSTER_PUSH_WAIT_MS = 150;
 
 export class App {
   private storage: MiruStorage | null = null;
@@ -175,6 +176,8 @@ export class App {
 
   /** 初回訪問時だけの短いスワイプ案内（表示専用・モード別に1回）。 */
   private readonly firstHint: FirstSwipeHint;
+  /** 「寄る」を開始した作品と開始時刻。再描画（補充・展開など）では最初からやり直さず続きから描く。 */
+  private readonly posterPushStarted = new Map<WorkKey, number>();
 
   private readonly view: HTMLElement;
   private readonly actions: HTMLElement;
@@ -1653,6 +1656,7 @@ export class App {
   private cardTmdbLink(key: WorkKey, title: string): HTMLElement[] {
     const url = this.isDemo ? null : tmdbUrl(key);
     if (!url) return [];
+    const label = `「${title}」の作品情報をTMDBで開く（新しいタブ）`;
     // 行自体は通常のカード面（スワイプ可）。リンク(a[href])だけがINTERACTIVE_SELECTORでスワイプ開始対象外。
     return [
       h(
@@ -1667,24 +1671,56 @@ export class App {
             rel: 'noopener noreferrer',
             draggable: 'false',
             'data-fid': 'card-tmdb',
-            'aria-label': `TMDBで「${title}」の作品詳細を見る（新しいタブ）`,
+            title: label,
+            'aria-label': label,
           },
-          // 見た目は小さなチップ、タップ領域はリンク全体（高さ44px）。
-          h(
-            'span',
-            { class: 'card-tmdb-chip', 'aria-hidden': 'true' },
-            h('img', { class: 'card-tmdb-logo', src: tmdbLogo, alt: '', width: 68, height: 9, decoding: 'async', draggable: 'false' }),
-            h('span', { class: 'card-tmdb-arrow' }, '↗'),
-          ),
+          // 46pxの丸（半透明の黒・白い細枠）に白いフィルムの自作SVGだけ。文字・ロゴは置かない。
+          tmdbFilmIcon(),
         ),
       ),
     ];
+  }
+
+  /**
+   * 「寄る」：探すの現在カードの実ポスター画像だけを100→109%へ4秒で滑らかに減速して寄せ、そのまま保持（1回）。
+   * 画像の読み込み成功から開始し、初回案内の表示中は終わるまで待つ。欠損・reduced-motionでは動かさない。
+   * 同じ作品の再描画では開始時刻からの経過を負のdelayで渡し、最初からやり直さない。
+   * 画像要素だけに掛けるので、カードのスワイプtransformや題名まわりのボタンとは独立。
+   */
+  private posterPush(key: WorkKey, poster: HTMLElement): void {
+    const img = poster.querySelector('img');
+    if (!img || prefersReducedMotion()) return;
+    const apply = (startedAt: number): void => {
+      img.style.setProperty('--push-elapsed', `-${Math.round(Math.max(0, performance.now() - startedAt))}ms`);
+      img.classList.add('poster-push');
+    };
+    const started = this.posterPushStarted.get(key);
+    if (started !== undefined) {
+      apply(started);
+      return;
+    }
+    const begin = (): void => {
+      // 差し替え済み（再描画・判断・読み込み失敗）の古い要素からは開始しない。
+      if (!img.isConnected || !img.closest('.ticket:not(.ticket-peek)') || prefersReducedMotion()) return;
+      const prev = this.posterPushStarted.get(key);
+      if (prev !== undefined) return apply(prev);
+      if (this.firstHint.active) {
+        setTimeout(begin, POSTER_PUSH_WAIT_MS);
+        return;
+      }
+      const now = performance.now();
+      this.posterPushStarted.set(key, now);
+      apply(now);
+    };
+    if (img.complete && img.naturalWidth > 0) requestAnimationFrame(begin);
+    else img.addEventListener('load', begin, { once: true });
   }
 
   private renderCard(work: Work): HTMLElement {
     const title = work.title || '作品名未登録';
     const wrap = h('div', { class: 'card-wrap' });
     const poster = this.posterEl(work.id, work.posterPath, work.title, 'card-poster');
+    this.posterPush(work.key, poster);
     // 選択中のジャンルは3つ以上あっても必ず表示する2つに含める（先頭）。
     const allGenres = genreLabels(work.genreIds);
     const genres = (

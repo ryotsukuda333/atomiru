@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import appSource from '../src/ui/app.ts?raw';
 import { INTERACTIVE_SELECTOR } from '../src/gestures/swipe';
 import { tmdbUrl } from '../src/ui/format';
+import iconsSource from '../src/ui/icons.ts?raw';
 
 // vitestではCSSの?rawが空になるため、ファイルを直接読む。
 const stylesCss = readFileSync(fileURLToPath(new URL('../src/styles.css', import.meta.url)), 'utf8');
@@ -30,14 +31,30 @@ describe('探すカードのTMDB作品詳細リンク', () => {
     expect(tmdbUrl('movie:900000001')).toBeNull(); // 架空デモID
   });
 
-  it('新規タブ・noopener noreferrer・作品名入りaria-label・公式ロゴ（?no-inline）', () => {
+  it('新規タブ・noopener noreferrer・作品名入りtitle/aria-label・文字やロゴなしの自作フィルムSVG', () => {
     const body = fnBody('cardTmdbLink');
     expect(body).toContain("target: '_blank'");
     expect(body).toContain("rel: 'noopener noreferrer'");
-    expect(body).toMatch(/'aria-label': `TMDBで「\$\{title\}」の作品詳細を見る（新しいタブ）`/);
-    expect(appSource).toContain("import tmdbLogo from '../assets/tmdb-attribution.svg?no-inline';");
-    expect(body).toContain('src: tmdbLogo');
-    expect(body).toContain('↗');
+    expect(body).toContain('const label = `「${title}」の作品情報をTMDBで開く（新しいタブ）`;');
+    expect(body).toContain('title: label');
+    expect(body).toContain("'aria-label': label");
+    expect(body).toContain('tmdbFilmIcon()');
+    expect(body).not.toContain('tmdbLogo');
+    expect(body).not.toContain('↗');
+    expect(appSource).not.toContain('tmdb-attribution.svg');
+  });
+
+  it('フィルムSVGは見本Dと同じ形（白線・24枠・aria-hidden）', () => {
+    const start = iconsSource.indexOf('export function tmdbFilmIcon(');
+    const body = iconsSource.slice(start, iconsSource.indexOf('\n}\n', start));
+    expect(body).toContain("viewBox: '0 0 24 24'");
+    expect(body).toContain("stroke: '#fff'");
+    expect(body).toContain("'stroke-width': '1.5'");
+    expect(body).toContain("'aria-hidden': 'true'");
+    expect(body).toContain("['rect', { x: 3.5, y: 4, width: 17, height: 16, rx: 2 }]");
+    expect(body).toContain("'M7.5 4 V20 M16.5 4 V20 M7.5 12 H16.5'");
+    expect(body).toContain("'M3.5 8 H7.5 M3.5 12 H7.5 M3.5 16 H7.5 M16.5 8 H20.5 M16.5 12 H20.5 M16.5 16 H20.5'");
+    expect(body).not.toContain("'text'");
   });
 
   it('現在カード（renderCard）の題名直上にだけ置き、背面カードには置かない', () => {
@@ -57,16 +74,50 @@ describe('探すカードのTMDB作品詳細リンク', () => {
     expect(fnBody('cardTmdbLink')).not.toContain('data-no-swipe');
   });
 
-  it('ロゴは横幅68px・縦横比保持、タップ領域は高さ44px、濃い地', () => {
-    const logo = ruleBody('.ticket .card-tmdb-logo');
-    expect(logo).toContain('width: 68px');
-    expect(logo).toContain('height: auto');
-    expect(logo).toContain('aspect-ratio: 273.42 / 35.52');
-    expect(logo).not.toContain('filter');
+  it('見本D：46pxの丸・白い細枠・半透明の黒、行は右寄せ', () => {
     const link = ruleBody('.ticket .card-tmdb-link');
-    expect(link).toContain('min-height: 44px');
-    expect(link).toContain('max-width: 100%');
-    expect(ruleBody('.ticket .card-tmdb-chip')).toContain('background: #0d253f');
+    expect(link).toContain('width: 46px');
+    expect(link).toContain('height: 46px');
+    expect(link).toContain('border-radius: 50%');
+    expect(link).toContain('border: 1.5px solid rgb(255 255 255 / 0.9)');
+    expect(link).toContain('background: rgb(0 0 0 / 0.45)');
+    expect(link).toContain('backdrop-filter: blur(4px)');
     expect(ruleBody('.ticket .card-tmdb-row')).toContain('justify-content: flex-end');
+    expect(stylesCss).not.toContain('card-tmdb-logo');
+    expect(stylesCss).not.toContain('card-tmdb-chip');
+  });
+});
+
+describe('探すカードのポスター「寄る」', () => {
+  it('現在カード（renderCard）だけで開始し、背面カード・一覧・詳細では呼ばない', () => {
+    expect(fnBody('renderCard')).toContain('this.posterPush(work.key, poster);');
+    expect(appSource.match(/this\.posterPush\(/g)).toHaveLength(1);
+    expect(fnBody('posterEl')).not.toContain('poster-push');
+  });
+
+  it('読み込み成功から開始、欠損・reduced-motionは動かさず、初回案内中は待つ', () => {
+    const body = fnBody('posterPush');
+    expect(body).toContain("poster.querySelector('img')");
+    expect(body).toContain('if (!img || prefersReducedMotion()) return;');
+    expect(body).toContain("img.addEventListener('load', begin, { once: true })");
+    expect(body).toContain('img.complete && img.naturalWidth > 0');
+    expect(body).toMatch(/if \(this\.firstHint\.active\) \{\s*setTimeout\(begin, POSTER_PUSH_WAIT_MS\)/);
+  });
+
+  it('同じ作品の再描画では開始時刻から続け、最初からやり直さない', () => {
+    const body = fnBody('posterPush');
+    expect(body).toContain('const started = this.posterPushStarted.get(key);');
+    expect(body).toMatch(/if \(started !== undefined\) \{\s*apply\(started\);\s*return;/);
+    expect(body).toContain("'--push-elapsed'");
+    expect(body.match(/this\.posterPushStarted\.set\(/g)).toHaveLength(1);
+  });
+
+  it('100→109%・4秒・滑らかな減速・1回・保持、reduced-motionでは止める', () => {
+    const rule = ruleBody('.ticket:not(.ticket-peek) .card-poster img.poster-push');
+    expect(rule).toContain('animation: poster-push 4000ms cubic-bezier(0.16, 0.84, 0.3, 1) var(--push-elapsed, 0ms) 1 both');
+    expect(stylesCss).toMatch(/@keyframes poster-push \{\s*from \{\s*transform: scale\(1\);\s*\}\s*to \{\s*transform: scale\(1\.09\);/);
+    expect(stylesCss).toMatch(
+      /@media \(prefers-reduced-motion: reduce\) \{\s*\.ticket:not\(\.ticket-peek\) \.card-poster img\.poster-push \{\s*animation: none;/,
+    );
   });
 });

@@ -724,28 +724,45 @@ test('shared: 現在カードの題名直上右寄せにTMDB作品詳細リン�
   const href = (await link.getAttribute('href')) ?? '';
   await expect(link).toHaveAttribute('target', '_blank');
   await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
-  await expect(link).toHaveAccessibleName(`TMDBで「${firstTitle}」の作品詳細を見る（新しいタブ）`);
+  await expect(link).toHaveAccessibleName(`「${firstTitle}」の作品情報をTMDBで開く（新しいタブ）`);
+  await expect(link).toHaveAttribute('title', `「${firstTitle}」の作品情報をTMDBで開く（新しいタブ）`);
+  // 文字・ロゴ画像は無く、白いフィルムの自作SVGだけ。
+  await expect(link.locator('img')).toHaveCount(0);
+  await expect(link.locator('svg.card-tmdb-icon')).toHaveCount(1);
+  expect(((await link.textContent()) ?? '').trim()).toBe('');
 
-  // 初回案内（実カードのtranslate/rotate）の終了とフォント読み込みを待ってから計測する。変形中の矩形はロゴ比率判定に使わない。
+  // 初回案内（実カードのtranslate/rotate）の終了とフォント読み込みを待ってから計測する。変形中の矩形は寸法判定に使わない。
   await expect(page.locator('.first-hint')).toHaveCount(0, { timeout: 15_000 });
   await page.evaluate(() => document.fonts.ready);
   await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
   expect(await card.evaluate((el) => getComputedStyle(el).rotate)).toMatch(/^(none|0deg)$/);
 
   const geom = async () => {
-    const [c, l, t, img] = await Promise.all([card.boundingBox(), link.boundingBox(), title.boundingBox(), link.locator('img').boundingBox()]);
-    if (!c || !l || !t || !img) throw new Error('not visible');
-    return { c, l, t, img };
+    const [c, l, t, svg] = await Promise.all([card.boundingBox(), link.boundingBox(), title.boundingBox(), link.locator('svg').boundingBox()]);
+    if (!c || !l || !t || !svg) throw new Error('not visible');
+    return { c, l, t, svg };
   };
-  const { c, l, t, img } = await geom();
-  expect(l.height).toBeGreaterThanOrEqual(44);
+  const { c, l, t, svg } = await geom();
+  // 46pxの丸（白い細枠・半透明の黒）。
+  expect(Math.abs(l.width - 46)).toBeLessThan(1);
+  expect(Math.abs(l.height - 46)).toBeLessThan(1);
+  const look = await link.evaluate((el) => {
+    const s = getComputedStyle(el);
+    return { radius: s.borderTopLeftRadius, border: s.borderTopWidth, borderColor: s.borderTopColor, bg: s.backgroundColor };
+  });
+  expect(look.radius).toBe('50%');
+  expect(look.border).toBe('1.5px');
+  expect(look.borderColor).toBe('rgba(255, 255, 255, 0.9)');
+  expect(look.bg).toBe('rgba(0, 0, 0, 0.45)');
+  // アイコンは丸の中央。
+  expect(Math.abs(svg.x + svg.width / 2 - (l.x + l.width / 2))).toBeLessThan(1);
+  expect(Math.abs(svg.y + svg.height / 2 - (l.y + l.height / 2))).toBeLessThan(1);
+  // カード内・題名の直上・右端寄せ。
   expect(l.x).toBeGreaterThanOrEqual(c.x);
   expect(l.x + l.width).toBeLessThanOrEqual(c.x + c.width + 0.5);
-  expect(l.y + l.height / 2).toBeLessThan(t.y); // 題名の直上
-  expect(l.x + l.width).toBeGreaterThan(t.x + t.width - 40); // 右寄せ
-  expect(img.width).toBeGreaterThanOrEqual(64);
-  expect(img.width).toBeLessThanOrEqual(72);
-  expect(Math.abs(img.height - (img.width * 35.52) / 273.42)).toBeLessThan(1); // 縦横比保持
+  expect(l.y + l.height).toBeLessThanOrEqual(t.y + 1); // 題名の直上
+  expect(l.y + l.height).toBeGreaterThan(t.y - 24);
+  expect(c.x + c.width - (l.x + l.width)).toBeLessThanOrEqual(24); // 右端寄せ（本文の余白16px）
 
   // リンクからの横ドラッグは判断しない（色も付かない）。
   const lx = l.x + l.width / 2;

@@ -56,6 +56,35 @@ export function serviceBadge(id: ServiceBadgeId): SVGSVGElement {
   return svg;
 }
 
+/** 探すカードのTMDB作品情報リンク用の白いフィルム（自作SVG・見本D）。TMDBの公式ロゴではない。 */
+export function tmdbFilmIcon(): SVGSVGElement {
+  const svg = document.createElementNS(NS, 'svg');
+  const svgAttrs: Record<string, string> = {
+    class: 'card-tmdb-icon',
+    viewBox: '0 0 24 24',
+    width: '24',
+    height: '24',
+    fill: 'none',
+    stroke: '#fff',
+    'stroke-width': '1.5',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+    focusable: 'false',
+  };
+  for (const [k, v] of Object.entries(svgAttrs)) svg.setAttribute(k, v);
+  const shapes: readonly Shape[] = [
+    ['rect', { x: 3.5, y: 4, width: 17, height: 16, rx: 2 }],
+    ['path', { d: 'M7.5 4 V20 M16.5 4 V20 M7.5 12 H16.5' }],
+    ['path', { d: 'M3.5 8 H7.5 M3.5 12 H7.5 M3.5 16 H7.5 M16.5 8 H20.5 M16.5 12 H20.5 M16.5 16 H20.5' }],
+  ];
+  for (const [tag, attrs] of shapes) {
+    const el = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    svg.append(el);
+  }
+  return svg;
+}
+
 export function icon(name: IconName): SVGSVGElement {
   const svg = document.createElementNS(NS, 'svg');
   svg.setAttribute('class', `icon icon-${name}`);
