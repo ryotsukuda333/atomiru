@@ -2,9 +2,9 @@
 // 既存カタログの項目・順序・時刻（sourceFetchedAt/jobDateJst/freshUntil/expiresAt）は一切変えず、
 // 新しい一意の作品を末尾に足した累積カタログを作る。TTLは延ばさない。
 import { buildCatalog, SLOT_MEDIA_TYPE, type SlotName } from './catalog-builder';
-import type { Catalog, Filter, Work, WorkKey } from '../src/domain/types';
+import type { Catalog, Filter, SoleJpService, Work, WorkKey } from '../src/domain/types';
 import { FILTERS } from '../src/domain/types';
-import { MAX_CATALOG_BYTES, MAX_ITEMS, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
+import { MAX_CATALOG_BYTES, MAX_ITEMS, isSoleJpService, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
 import type { DiscoverPage } from './types';
 import type { MediaType } from '../src/domain/types';
 
@@ -183,6 +183,13 @@ export interface RefillInput {
   readonly now: number;
   /** 各Discoverの直前に呼ばれる。呼出し側が予算を予約してから上流を呼ぶ。 */
   readonly discover: (req: RefillDiscoverRequest) => Promise<RefillDiscoverOutcome>;
+  /** Discoverの上限（任意。1〜MAX_DISCOVER_PER_REFILLに丸める。既定3）。 */
+  readonly maxDiscover?: number;
+  /**
+   * 任意。Discoverが全て成功し新規追加があったとき、新規の先頭1作品だけに1回呼ぶ（予約は呼出し側）。
+   * 単社ならそのキー、それ以外（省略・失敗・予約不可）はnull。例外もnull扱い。既存作品には呼ばない。
+   */
+  readonly lookupSole?: (work: Work, providerIds: readonly number[]) => Promise<SoleJpService | null>;
 }
 
 export type RefillResult =
@@ -255,7 +262,9 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
   const pages = new Map<SlotName, DiscoverPage[]>();
   const used = new Map<SlotName, number>();
   let failure: Extract<RefillResult, { kind: 'error' }> | null = null;
-  while (calls < MAX_DISCOVER_PER_REFILL) {
+  const md = input.maxDiscover;
+  const maxDiscover = typeof md === 'number' && Number.isSafeInteger(md) ? Math.min(Math.max(md, 1), MAX_DISCOVER_PER_REFILL) : MAX_DISCOVER_PER_REFILL;
+  while (calls < maxDiscover) {
     const slot = pickSlot(cursors, slots, used);
     if (slot === null) break;
     const cur = cursors[slot];
@@ -326,5 +335,22 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
   const body = JSON.stringify(catalog);
   const check = parseCatalogJson(body);
   if (!check.ok || utf8ByteLength(body) > MAX_CATALOG_BYTES) return err('invalid_output');
-  return { kind: 'catalog', catalog: check.catalog, body, cursors: snapshot(), added, calls };
+  const plain: RefillResult = { kind: 'catalog', catalog: check.catalog, body, cursors: snapshot(), added, calls };
+
+  // 4) 任意: 新規の先頭1作品だけ単社判定（失敗・省略でも通常補充はそのまま返す）。
+  if (input.lookupSole === undefined || failure !== null) return plain;
+  const first = items[base.items.length] as Work;
+  let sole: SoleJpService | null = null;
+  try {
+    sole = await input.lookupSole(first, first.mediaType === 'movie' ? movieProviders : tvProviders);
+  } catch {
+    sole = null;
+  }
+  if (sole === null || !isSoleJpService(sole)) return plain;
+  const tagged: Work[] = [...items];
+  tagged[base.items.length] = { ...first, soleJpService: sole };
+  const body2 = JSON.stringify({ ...catalog, items: tagged } satisfies Catalog);
+  const check2 = parseCatalogJson(body2);
+  if (!check2.ok || utf8ByteLength(body2) > MAX_CATALOG_BYTES) return plain;
+  return { kind: 'catalog', catalog: check2.catalog, body: body2, cursors: snapshot(), added, calls };
 }

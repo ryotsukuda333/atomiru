@@ -147,6 +147,11 @@ export interface WatchProvidersJp {
   readonly id: number;
   /** JPの定額(flatrate)のprovider ID。JP以外の地域は読まない。 */
   readonly jpFlatrateProviderIds: readonly number[];
+  /**
+   * JP定額欄の全項目（他社・名称不明も除外しない。順序は応答どおり）。
+   * provider_nameが文字列でなければnull（不明）。単社判定はID数をこの全項目で数える。
+   */
+  readonly jpFlatrateProviders: readonly { readonly id: number; readonly name: string | null }[];
 }
 
 export interface SearchSummary {

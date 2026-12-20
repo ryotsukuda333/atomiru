@@ -4,7 +4,7 @@
 //   （Locationは追わず、キーを他へ送らず、追加送信0）。本文込み10秒、展開後本文1MiBで打切り。
 // - retryしない。予算・再試行・429の永続化はcoordinator側の責務。
 import { isMediaType, isWorkId } from '../src/domain/key';
-import type { MediaType } from '../src/domain/types';
+import { SOLE_JP_SERVICES, type MediaType, type SoleJpService } from '../src/domain/types';
 import {
   NOOP_METER,
   type DiscoverItem,
@@ -530,16 +530,20 @@ function parseDetails(mediaType: MediaType, id: number, v: unknown): TitleDetail
 function parseWatchProviders(mediaType: MediaType, id: number, v: unknown): WatchProvidersJp | null {
   if (!isObj(v) || v['id'] !== id || !isObj(v['results'])) return null;
   const jp = v['results']['JP'];
-  if (jp === undefined) return { mediaType, id, jpFlatrateProviderIds: [] };
+  if (jp === undefined) return { mediaType, id, jpFlatrateProviderIds: [], jpFlatrateProviders: [] };
   if (!isObj(jp)) return null;
   const flat = jp['flatrate'] ?? [];
   if (!Array.isArray(flat) || flat.length > 200) return null;
+  // ID数の検査より前に他社・不明を除外しない（全項目を保持し、判定側で数える）。
   const ids: number[] = [];
+  const entries: { id: number; name: string | null }[] = [];
   for (const p of flat) {
     if (!isObj(p) || !isWorkId(p['provider_id'])) return null;
+    const name = p['provider_name'];
     ids.push(p['provider_id']);
+    entries.push({ id: p['provider_id'], name: typeof name === 'string' ? name : null });
   }
-  return { mediaType, id, jpFlatrateProviderIds: ids };
+  return { mediaType, id, jpFlatrateProviderIds: ids, jpFlatrateProviders: entries };
 }
 
 function parseSearch(mediaType: MediaType, v: unknown): SearchSummary | null {
@@ -629,6 +633,37 @@ export function resolveJpProviderIds(providers: readonly ProviderEntry[]): Resol
   }
   if (ids.length === 0) return { ok: false, reason: 'not_found' };
   return { ok: true, ids, services };
+}
+
+/**
+ * 作品別watchProvidersから「見放題は◯◯のみ」の1社を判定する。
+ * JP定額欄の全項目（他社・名称不明を含む）でIDがちょうど1つ、その名称（全項目）が1社の許可名と完全一致、
+ * かつallowedIds（元の種別のカタログproviderIds）指定時はそこに含まれるときだけキーを返す。
+ * 空・不明・複数・不整合はnull（省略）。
+ */
+export function soleJpServiceFromWatchProviders(
+  wp: WatchProvidersJp | null | undefined,
+  allowedIds?: readonly number[] | null,
+): SoleJpService | null {
+  const entries = wp?.jpFlatrateProviders;
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const ids = new Set(entries.map((e) => e?.id));
+  if (ids.size !== 1) return null;
+  const id = entries[0]?.id;
+  if (!isWorkId(id)) return null;
+  if (Array.isArray(wp?.jpFlatrateProviderIds) && wp.jpFlatrateProviderIds.some((x) => x !== id)) return null;
+  let key: string | null = null;
+  for (const e of entries) {
+    if (typeof e.name !== 'string') return null;
+    const hits = JP_FLATRATE_SERVICES.filter((s) => s.names.includes(e.name as string));
+    if (hits.length !== 1) return null;
+    const k = (hits[0] as (typeof JP_FLATRATE_SERVICES)[number]).key;
+    if (key !== null && key !== k) return null;
+    key = k;
+  }
+  if (key === null || !(SOLE_JP_SERVICES as readonly string[]).includes(key)) return null;
+  if (allowedIds != null && !allowedIds.includes(id)) return null;
+  return key as SoleJpService;
 }
 
 /** 確認候補の名称（ja-JP一覧は`アニメーション`の想定。実API未検証）。 */

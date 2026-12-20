@@ -149,7 +149,15 @@ export interface DayRecord {
   total: number;
   normal: number;
   verify: number;
+  /**
+   * 毎時Cronの補充で通常枠から振り替えた作品別watchProviders（単社判定）の送信予約数（失敗含む）。
+   * normal/totalにも同時に数える。旧記録は省略（=0）。
+   */
+  sole?: number;
 }
+
+/** 毎時Cronが作品別watchProvidersへ振り替えてよい通常枠の日次上限（JST）。 */
+export const SOLE_LOOKUP_DAILY_LIMIT = 3;
 
 export interface PublishRecord {
   date: string;

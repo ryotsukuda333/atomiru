@@ -17,7 +17,7 @@ import {
 import { FILTERS, type Catalog, type Filter, type Work } from '../src/domain/types';
 import { DEMO_GENRE_IDS } from '../src/demo/catalog';
 import { genreName, genreRefillId } from '../src/ui/genres';
-import { MAX_ITEMS, parseCatalogJson } from '../src/domain/validate';
+import { MAX_CATALOG_BYTES, MAX_ITEMS, parseCatalogJson } from '../src/domain/validate';
 import type { DiscoverItem, DiscoverPage } from '../worker/types';
 
 const BASE = 'jp-2026-12-17-0123456789abcdef0123456789abcdef';
@@ -179,6 +179,86 @@ describe('refillCatalog', () => {
     const r = await run(m.discover, { base: baseCatalog(full) });
     expect(r.kind).toBe('catalog');
     if (r.kind === 'catalog') expect(r.catalog.items).toHaveLength(MAX_ITEMS);
+  });
+});
+
+describe('refillCatalog: 任意の単社照会（Cron振替）', () => {
+  it('maxDiscover=2でDiscoverは2回、新規の先頭1作品だけ照会して付与（既存は照会しない）', async () => {
+    const m = mockDiscover();
+    const seen: [Work, readonly number[]][] = [];
+    const base = baseCatalog();
+    const r = await run(m.discover, {
+      base,
+      maxDiscover: 2,
+      lookupSole: async (w, ids) => {
+        seen.push([w, ids]);
+        return 'hulu';
+      },
+    });
+    expect(m.reqs).toHaveLength(2);
+    expect(r.kind).toBe('catalog');
+    if (r.kind !== 'catalog') return;
+    expect(seen).toHaveLength(1);
+    expect(seen[0]![0].key).toBe(r.catalog.items[base.items.length]!.key);
+    expect(seen[0]![1]).toEqual([8]);
+    expect(r.catalog.items[base.items.length]!.soleJpService).toBe('hulu');
+    expect(r.catalog.items.filter((w) => w.soleJpService !== undefined)).toHaveLength(1);
+    expect(r.catalog.items.slice(0, base.items.length)).toEqual(base.items);
+    expect(parseCatalogJson(r.body).ok).toBe(true);
+  });
+
+  it('maxDiscoverは1〜3に丸め、省略・不正は3', async () => {
+    for (const [md, n] of [[undefined, 3], [0, 1], [9, 3], [1.5, 3]] as const) {
+      const m = mockDiscover();
+      await run(m.discover, md === undefined ? {} : { maxDiscover: md });
+      expect(m.reqs).toHaveLength(n);
+    }
+  });
+
+  it('照会がnull・例外・不正値なら通常補充のまま。Discover失敗・新規0件なら照会しない', async () => {
+    for (const lookupSole of [async () => null, async () => { throw new Error('x'); }, async () => 'disney' as never]) {
+      const r = await run(mockDiscover().discover, { maxDiscover: 2, lookupSole });
+      expect(r.kind === 'catalog' && r.catalog.items.some((w) => w.soleJpService !== undefined)).toBe(false);
+      expect(r.kind === 'catalog' && r.added).toBe(4);
+    }
+    let called = 0;
+    const lookupSole = async () => {
+      called++;
+      return 'netflix' as const;
+    };
+    const failing = mockDiscover({ fail: (n) => (n === 2 ? { ok: false, reason: 'upstream' } : null) });
+    expect((await run(failing.discover, { maxDiscover: 2, lookupSole })).kind).toBe('catalog');
+    const empty = mockDiscover({ ids: () => [] });
+    expect((await run(empty.discover, { maxDiscover: 2, lookupSole })).kind).toBe('exhausted');
+    expect(called).toBe(0);
+  });
+
+  it('付与で1MiBを越えるなら付けずに通常補充（1MiB維持）', async () => {
+    const filler = (id: number): Work => ({ ...work(id), overview: 'あ'.repeat(4000) });
+    const fb = new TextEncoder().encode(JSON.stringify(filler(1))).length + 1;
+    const k = Math.floor((MAX_CATALOG_BYTES - 15000) / fb);
+    const make = (pad: number[]) => baseCatalog([
+      ...Array.from({ length: k }, (_, i) => filler(10_000 + i)),
+      ...pad.map((n, i) => ({ ...work(20_000 + i), overview: 'a'.repeat(n) })),
+    ]);
+    const zero = Array<number>(12).fill(0);
+    const probe = await run(mockDiscover().discover, { base: make(zero), maxDiscover: 2 });
+    expect(probe.kind).toBe('catalog');
+    if (probe.kind !== 'catalog') return;
+    let delta = MAX_CATALOG_BYTES - 10 - new TextEncoder().encode(probe.body).length;
+    const pads = zero.map(() => {
+      const n = Math.min(4000, Math.max(0, delta));
+      delta -= n;
+      return n;
+    });
+    expect(delta).toBe(0);
+    const base = make(pads);
+    const r = await run(mockDiscover().discover, { base, maxDiscover: 2, lookupSole: async () => 'netflix' });
+    expect(r.kind).toBe('catalog');
+    if (r.kind !== 'catalog') return;
+    expect(new TextEncoder().encode(r.body).length).toBe(MAX_CATALOG_BYTES - 10);
+    expect(r.catalog.items.some((w) => w.soleJpService !== undefined)).toBe(false);
+    expect(r.added).toBe(probe.added);
   });
 });
 

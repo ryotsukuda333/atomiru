@@ -9,6 +9,7 @@ import {
   resolveAnimationGenreId,
   resolveJpProviderIds,
   resolveNetflixProviderId,
+  soleJpServiceFromWatchProviders,
   type TmdbRequest,
 } from '../worker/tmdb-adapter';
 import { createMemoryMeter, type FetchPort } from '../worker/types';
@@ -434,5 +435,60 @@ describe('一覧照合: IDを決め打ちしない', () => {
   it('Animationはgenre一覧の名称から確認', () => {
     expect(resolveAnimationGenreId([{ id: 28, name: 'アクション' }, { id: 16, name: 'アニメーション' }])).toEqual({ ok: true, id: 16 });
     expect(resolveAnimationGenreId([{ id: 28, name: 'アクション' }])).toEqual({ ok: false, reason: 'not_found' });
+  });
+});
+
+describe('作品別watchProviders: 単社判定', () => {
+  type Wp = Parameters<typeof soleJpServiceFromWatchProviders>[0];
+  type Entry = { id: number; name: string | null };
+  const wp = (entries: Entry[]): Wp => ({
+    mediaType: 'movie', id: 7, jpFlatrateProviderIds: entries.map((e) => e.id), jpFlatrateProviders: entries,
+  });
+
+  it('parseWatchProvidersはID数検査の前に他社・名称不明を除外しない（JPのみ・順序維持）', async () => {
+    const s = setup(async () =>
+      jsonResponse({
+        id: 7,
+        results: {
+          US: { flatrate: [{ provider_id: 99, provider_name: 'Netflix' }] },
+          JP: { flatrate: [{ provider_id: 8, provider_name: 'Netflix' }, { provider_id: 555, provider_name: 'Other' }, { provider_id: 556 }] },
+        },
+      }),
+    );
+    const w = await s.adapter.execute({ kind: 'watchProviders', mediaType: 'movie', id: 7 });
+    expect(w.ok && w.value.jpFlatrateProviders).toEqual([{ id: 8, name: 'Netflix' }, { id: 555, name: 'Other' }, { id: 556, name: null }]);
+    expect(w.ok && w.value.jpFlatrateProviderIds).toEqual([8, 555, 556]);
+    expect(w.ok && soleJpServiceFromWatchProviders(w.value, [8])).toBeNull();
+    const none = setup(async () => jsonResponse({ id: 7, results: {} }));
+    const n = await none.adapter.execute({ kind: 'watchProviders', mediaType: 'movie', id: 7 });
+    expect(n.ok && n.value).toEqual({ mediaType: 'movie', id: 7, jpFlatrateProviderIds: [], jpFlatrateProviders: [] });
+  });
+
+  it('ID1つ・許可名と完全一致・元の種別のproviderIdsに含まれるときだけキー', () => {
+    expect(soleJpServiceFromWatchProviders(wp([{ id: 8, name: 'Netflix' }]), [8, 9])).toBe('netflix');
+    expect(soleJpServiceFromWatchProviders(wp([{ id: 9, name: 'Amazon Prime Video' }]), [8, 9])).toBe('primeVideo');
+    expect(soleJpServiceFromWatchProviders(wp([{ id: 84, name: 'U-NEXT' }]))).toBe('unext');
+    expect(soleJpServiceFromWatchProviders(wp([{ id: 15, name: 'Hulu' }, { id: 15, name: 'Hulu' }]), [15])).toBe('hulu');
+    expect(soleJpServiceFromWatchProviders(wp([{ id: 1860, name: 'ABEMA' }]), [1860])).toBe('abema');
+  });
+
+  it('空・複数・他社混在・不明・名称不一致・ID不一致・同IDで別名は省略', () => {
+    const bad: [Entry[], number[]][] = [
+      [[], [8]],
+      [[{ id: 8, name: 'Netflix' }, { id: 9, name: 'Amazon Prime Video' }], [8, 9]],
+      [[{ id: 8, name: 'Netflix' }, { id: 555, name: 'Other' }], [8]],
+      [[{ id: 8, name: 'Netflix' }, { id: 556, name: null }], [8]],
+      [[{ id: 8, name: null }], [8]],
+      [[{ id: 8, name: 'Netflix basic with Ads' }], [8]],
+      [[{ id: 8, name: ' Netflix' }], [8]],
+      [[{ id: 8, name: 'NETFLIX' }], [8]],
+      [[{ id: 555, name: 'Other' }], [555]],
+      [[{ id: 8, name: 'Netflix' }, { id: 8, name: 'Hulu' }], [8]],
+      [[{ id: 8, name: 'Netflix' }], [9]],
+    ];
+    for (const [entries, allowed] of bad) expect(soleJpServiceFromWatchProviders(wp(entries), allowed)).toBeNull();
+    expect(soleJpServiceFromWatchProviders(null)).toBeNull();
+    const inconsistent = { mediaType: 'movie', id: 7, jpFlatrateProviderIds: [8, 9], jpFlatrateProviders: [{ id: 8, name: 'Netflix' }] } as const;
+    expect(soleJpServiceFromWatchProviders(inconsistent, [8])).toBeNull();
   });
 });
