@@ -672,3 +672,91 @@ test('shared: 準備中(503)と候補追加401でも、一般画面に/setup・�
   await expect(page.locator('.refill-status')).toHaveText('候補の追加は現在利用できません');
   await expectNoSetupGuide('追加401');
 });
+
+test('shared: 現在カードの題名直上右寄せにTMDB作品詳細リンク（新規タブ・44px・カード内）、リンクからは判断せず周辺は従来どおりスワイプ', async ({
+  page,
+  context,
+}, testInfo) => {
+  const sharedBase = String(testInfo.config.metadata['sharedBaseURL'] ?? '');
+  test.skip(sharedBase === '', 'MIRU_SHARED_E2E_BASE_URL 未指定のため shared 試験は未実施');
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 360, height: 800 });
+  const origin = new URL(sharedBase).origin;
+  const body = JSON.stringify(makeTestCatalog(Date.now() - 60_000));
+  await context.route(
+    () => true,
+    async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === origin && url.pathname === '/api/catalog') {
+        await route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body });
+        return;
+      }
+      if (url.origin === origin) {
+        await route.continue();
+        return;
+      }
+      await route.abort('blockedbyclient'); // 新規タブのTMDBも実通信しない
+    },
+  );
+  await page.goto(`${origin}/`);
+  await expect(appRoot(page)).toHaveAttribute('data-ready', 'true');
+  await expect(ticket(page)).toBeVisible();
+  await idle(page);
+
+  const card = ticket(page);
+  const title = card.locator('.card-title');
+  const link = card.locator('a.card-tmdb-link');
+  const firstTitle = (await title.textContent()) ?? '';
+  await expect(link).toHaveCount(1);
+  await expect(page.locator('.ticket-peek .card-tmdb-link')).toHaveCount(0);
+  await expect(link).toHaveAttribute('href', /^https:\/\/www\.themoviedb\.org\/(movie|tv)\/\d+$/);
+  await expect(link).toHaveAttribute('target', '_blank');
+  await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+  await expect(link).toHaveAccessibleName(`TMDBで「${firstTitle}」の作品詳細を見る（新しいタブ）`);
+
+  const geom = async () => {
+    const [c, l, t, img] = await Promise.all([card.boundingBox(), link.boundingBox(), title.boundingBox(), link.locator('img').boundingBox()]);
+    if (!c || !l || !t || !img) throw new Error('not visible');
+    return { c, l, t, img };
+  };
+  const { c, l, t, img } = await geom();
+  expect(l.height).toBeGreaterThanOrEqual(44);
+  expect(l.x).toBeGreaterThanOrEqual(c.x);
+  expect(l.x + l.width).toBeLessThanOrEqual(c.x + c.width + 0.5);
+  expect(l.y + l.height / 2).toBeLessThan(t.y); // 題名の直上
+  expect(l.x + l.width).toBeGreaterThan(t.x + t.width - 40); // 右寄せ
+  expect(img.width).toBeGreaterThanOrEqual(64);
+  expect(img.width).toBeLessThanOrEqual(72);
+  expect(Math.abs(img.height - (img.width * 35.52) / 273.42)).toBeLessThan(1); // 縦横比保持
+
+  // リンクからの横ドラッグは判断しない（色も付かない）。
+  const lx = l.x + l.width / 2;
+  const ly = l.y + l.height / 2;
+  await page.mouse.move(lx, ly);
+  await page.mouse.down();
+  await page.mouse.move(lx - c.width * 0.6, ly, { steps: 8 });
+  await expect(card).not.toHaveAttribute('data-lean', /.+/);
+  await page.mouse.up();
+  await idle(page);
+  await expect(title).toHaveText(firstTitle);
+
+  // タップは新規タブを開くだけ。判断・あらすじ展開は起きない。
+  const popup = context.waitForEvent('page');
+  await link.click();
+  const tab = await popup;
+  expect(tab.url()).toMatch(/themoviedb\.org\/(movie|tv)\/\d+/);
+  await tab.close();
+  await idle(page);
+  await expect(title).toHaveText(firstTitle);
+  await expect(card.locator('.ticket-body')).not.toHaveClass(/expanded/);
+
+  // リンク横の行の余白からは従来どおりスワイプで判断できる。
+  const sx = Math.max(c.x + 24, l.x - 24);
+  await page.mouse.move(sx, ly);
+  await page.mouse.down();
+  await page.mouse.move(sx + c.width * 0.5, ly, { steps: 8 });
+  await page.mouse.up();
+  await idle(page);
+  await expect(statusLine(page)).toHaveText(`『${firstTitle}』をあとで観るに保存しました`);
+  await expect(ticket(page).locator('a.card-tmdb-link')).toHaveCount(1);
+});

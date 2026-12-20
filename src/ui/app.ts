@@ -1,4 +1,5 @@
 // 探す/あとで観るの2画面。状態はメモリーに持ち、判断はMiruStorage経由でだけ保存する。
+import tmdbLogo from '../assets/tmdb-attribution.svg?no-inline';
 import {
   FRESH_MS,
   MAX_CATALOG_AGE_MS,
@@ -1648,6 +1649,38 @@ export class App {
     );
   }
 
+  /** 本物の現在カードだけ、題名の直上右寄せにTMDB作品詳細への小さな外部リンクを置く（デモ・無効キーは無し）。 */
+  private cardTmdbLink(key: WorkKey, title: string): HTMLElement[] {
+    const url = this.isDemo ? null : tmdbUrl(key);
+    if (!url) return [];
+    // 行自体は通常のカード面（スワイプ可）。リンク(a[href])だけがINTERACTIVE_SELECTORでスワイプ開始対象外。
+    return [
+      h(
+        'div',
+        { class: 'card-tmdb-row' },
+        h(
+          'a',
+          {
+            class: 'card-tmdb-link',
+            href: url,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            draggable: 'false',
+            'data-fid': 'card-tmdb',
+            'aria-label': `TMDBで「${title}」の作品詳細を見る（新しいタブ）`,
+          },
+          // 見た目は小さなチップ、タップ領域はリンク全体（高さ44px）。
+          h(
+            'span',
+            { class: 'card-tmdb-chip', 'aria-hidden': 'true' },
+            h('img', { class: 'card-tmdb-logo', src: tmdbLogo, alt: '', width: 68, height: 9, decoding: 'async', draggable: 'false' }),
+            h('span', { class: 'card-tmdb-arrow' }, '↗'),
+          ),
+        ),
+      ),
+    ];
+  }
+
   private renderCard(work: Work): HTMLElement {
     const title = work.title || '作品名未登録';
     const wrap = h('div', { class: 'card-wrap' });
@@ -1698,6 +1731,7 @@ export class App {
       h(
         'div',
         { class: expanded ? 'ticket-body expanded' : 'ticket-body' },
+        ...this.cardTmdbLink(work.key, title),
         h('h3', { id: 'card-title', class: 'card-title' }, title),
         tags,
         overview,

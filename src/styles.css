@@ -1075,6 +1075,76 @@ select:disabled {
   font-weight: 700;
 }
 
+/* 題名直上・右寄せのTMDB作品詳細リンク。行の余白はスワイプ可、リンク(a[href])だけスワイプ開始対象外。 */
+.ticket .card-tmdb-row {
+  display: flex;
+  justify-content: flex-end;
+  min-width: 0;
+  /* 44pxのタップ領域を保ちつつ、題名との間を詰める（見た目のチップは約20px）。 */
+  margin: 0 -8px -10px 0;
+}
+
+.ticket .card-tmdb-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  max-width: 100%;
+  padding: 0 8px;
+  border-radius: 999px;
+  text-decoration: none;
+  touch-action: manipulation;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.ticket .card-tmdb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 1px solid rgb(255 247 232 / 0.35);
+  border-radius: 999px;
+  /* 不透明な濃い地（判断色やポスターが透けてもロゴの色が変わらない）。 */
+  background: #0d253f;
+  color: var(--paper);
+  text-shadow: none;
+}
+
+.ticket .card-tmdb-logo {
+  display: block;
+  width: 68px;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 273.42 / 35.52;
+  pointer-events: none;
+}
+
+.ticket .card-tmdb-arrow {
+  font-size: 0.8125rem;
+  line-height: 1;
+}
+
+.ticket .card-tmdb-link:hover .card-tmdb-chip {
+  border-color: rgb(255 247 232 / 0.7);
+}
+
+.ticket .card-tmdb-link:focus-visible {
+  outline: none;
+}
+
+.ticket .card-tmdb-link:focus-visible .card-tmdb-chip {
+  outline: 2px solid var(--paper);
+  outline-offset: 2px;
+}
+
+.ticket .ticket-body.expanded .card-tmdb-row {
+  margin-top: -8px;
+}
+
 .ticket .card-title {
   color: var(--paper);
   font-size: 1.375rem;

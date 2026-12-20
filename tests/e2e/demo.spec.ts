@@ -1096,6 +1096,8 @@ test.describe('架空デモ: チケット全体スワイプと色表示', () => 
   test('題名・タグ・あらすじ（展開中も）・余白・ポスターのどこからでも横スワイプで判断', async ({ page }) => {
     await openApp(page);
     const card = ticket(page);
+    // 架空デモでは現在カード・背面カードともTMDB作品詳細リンクを出さない。
+    await expect(page.locator('.card-tmdb-link')).toHaveCount(0);
     const regions: Array<() => Promise<{ x: number; y: number }>> = [
       () => centerOf(card.locator('.card-title')),
       () => centerOf(card.locator('.tags')),
