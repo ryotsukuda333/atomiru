@@ -242,3 +242,48 @@ describe('初回案内の組み込み（回帰）', () => {
     expect(stylesCss).toContain('overflow-x: clip');
   });
 });
+
+describe('初回案内の終了通知（T92回帰）', () => {
+  const mk = (onDone: () => void, seen = false) => {
+    const timers: (() => void)[] = [];
+    const listeners = new Map<string, () => void>();
+    const hint = new FirstSwipeHint({
+      mode: 'shared',
+      storage: memStorage(seen ? { [firstHintKey('shared')]: '1' } : {}),
+      setTimer: (fn) => timers.push(fn),
+      clearTimer: () => undefined,
+      target: {
+        addEventListener: (t: string, fn: () => void) => void listeners.set(t, fn),
+        removeEventListener: () => undefined,
+      } as unknown as EventTarget,
+      onDone,
+    });
+    return { hint, timers, listeners };
+  };
+
+  it('時間切れ・入力で1回だけonDoneを呼ぶ（予告編の待機を自動で始めるため）', () => {
+    let n = 0;
+    const a = mk(() => n++);
+    expect(a.hint.offer(false)).toBe(true);
+    a.timers[0]!();
+    a.hint.dismiss();
+    expect(n).toBe(1);
+    let m = 0;
+    const b = mk(() => m++);
+    b.hint.offer(false);
+    b.listeners.get('pointerdown')!();
+    expect(m).toBe(1);
+  });
+
+  it('表示しなかった（既読）時は呼ばない', () => {
+    let n = 0;
+    const a = mk(() => n++, true);
+    expect(a.hint.offer(false)).toBe(false);
+    a.hint.dismiss();
+    expect(n).toBe(0);
+  });
+
+  it('appは案内終了で予告編を再評価する', () => {
+    expect(appSource).toMatch(/new FirstSwipeHint\(\{[^}]*onDone: \(\) => this\.trailer\.evaluate\(\)/);
+  });
+});

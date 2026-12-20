@@ -69,6 +69,8 @@ export interface FirstHintOptions {
   /** 入力で即解除するための購読先（既定はdocument）。 */
   readonly target?: Pick<EventTarget, 'addEventListener' | 'removeEventListener'> | null;
   readonly duration?: number;
+  /** 表示が終わった時（時間切れ・入力）に1回だけ呼ぶ。案内中は止めていた処理の再開用。 */
+  readonly onDone?: () => void;
 }
 
 const DISMISS_EVENTS = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
@@ -139,11 +141,13 @@ export class FirstSwipeHint {
 
   dismiss(): void {
     if (this.state === 'done') return;
+    const wasActive = this.state === 'active';
     this.state = 'done';
     if (this.timer !== null) this.clearTimer(this.timer);
     this.timer = null;
     for (const t of DISMISS_EVENTS) this.target?.removeEventListener(t, this.onInput, { capture: true });
     this.el?.remove();
     this.el = null;
+    if (wasActive) this.opts.onDone?.();
   }
 }

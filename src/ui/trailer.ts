@@ -86,20 +86,40 @@ export interface TrailerLayout {
   readonly height: number;
 }
 
+/** プレイヤーを上寄せにする割合（余白の40%を上、60%を下）。 */
+export const TRAILER_UPPER_BIAS = 0.4;
+
+function intersects(a: { left: number; top: number; right: number; bottom: number }, b: Rect): boolean {
+  return b.width > 0 && b.height > 0 && a.left < b.left + b.width && a.right > b.left && a.top < b.top + b.height && a.bottom > b.top;
+}
+
 /**
- * ポスター領域内のプレイヤー配置。角丸（inset）より内側、下に「ポスターに戻す」の段を確保し、中央に置く。
- * 幅・高さ各200px未満、カード外にはみ出す、または表示領域に半分超が見えない時は null（再生しない）。
+ * ポスター領域内のプレイヤー配置（カード上半部）。角丸（inset）より内側、下側に作品名・タグの高さ（bottomReserve）と
+ * 「ポスターに戻す」の段を確保し、残りの中で少し上寄せに置く。動画には何も重ねない（題名とは重ならない）。
+ * 幅・高さ各200px未満、カード外にはみ出す、表示領域に半分超が見えない、追従ヘッダー・下部帯（obstacles）と重なる時は null。
  */
-export function trailerLayout(input: { readonly poster: Rect; readonly card: Rect; readonly radius: number; readonly viewport: { readonly width: number; readonly height: number } }): TrailerLayout | null {
+export function trailerLayout(input: {
+  readonly poster: Rect;
+  readonly card: Rect;
+  readonly radius: number;
+  readonly viewport: { readonly width: number; readonly height: number };
+  /** ポスター下端から確保する高さ（作品名＋タグ）。 */
+  readonly bottomReserve?: number;
+  /** 重なってはいけない追従要素（stickyヘッダー・下部帯など）の画面上の矩形。 */
+  readonly obstacles?: readonly Rect[];
+}): TrailerLayout | null {
   const { poster, card, viewport } = input;
   const inset = Math.max(8, Math.ceil(Number.isFinite(input.radius) ? input.radius : 0));
+  const reserve = Math.max(0, Math.ceil(Number.isFinite(input.bottomReserve) ? (input.bottomReserve as number) : 0));
   const width = Math.floor(poster.width - inset * 2);
-  const availH = Math.floor(poster.height - inset * 2 - TRAILER_BACK_H - TRAILER_GAP);
+  const regionTop = inset;
+  const regionBottom = Math.floor(poster.height - Math.max(inset, reserve + TRAILER_GAP));
+  const availH = regionBottom - regionTop - TRAILER_BACK_H - TRAILER_GAP;
   if (width < TRAILER_MIN_PX || availH < TRAILER_MIN_PX) return null;
   const height = Math.min(availH, Math.max(TRAILER_MIN_PX, Math.round((width * 9) / 16)));
   const blockH = height + TRAILER_GAP + TRAILER_BACK_H;
   const left = Math.round((poster.width - width) / 2);
-  const top = Math.round((poster.height - blockH) / 2);
+  const top = regionTop + Math.round((regionBottom - regionTop - blockH) * TRAILER_UPPER_BIAS);
   const abs = { left: poster.left + left, top: poster.top + top, right: poster.left + left + width, bottom: poster.top + top + height };
   // カードの角丸の内側に収まること。
   if (abs.left < card.left + inset || abs.right > card.left + card.width - inset) return null;
@@ -108,6 +128,8 @@ export function trailerLayout(input: { readonly poster: Rect; readonly card: Rec
   const visW = Math.max(0, Math.min(abs.right, viewport.width) - Math.max(abs.left, 0));
   const visH = Math.max(0, Math.min(abs.bottom, viewport.height) - Math.max(abs.top, 0));
   if (visW * visH <= (width * height) / 2) return null;
+  // 追従ヘッダー・下部帯（メニュー・スクロールで重なる）とは1pxも重ならないこと。
+  if ((input.obstacles ?? []).some((o) => intersects(abs, o))) return null;
   return { left, top, width, height };
 }
 
@@ -123,6 +145,8 @@ export interface YTPlayerEvents {
   readonly onReady?: () => void;
   readonly onStateChange?: (e: { readonly data: number }) => void;
   readonly onError?: () => void;
+  /** 自動再生がブラウザーに止められた（公式APIのイベント）。 */
+  readonly onAutoplayBlocked?: () => void;
 }
 export interface YTApi {
   readonly Player: new (el: HTMLIFrameElement, opts: { readonly events: YTPlayerEvents }) => YTPlayer;
@@ -171,6 +195,8 @@ export interface TrailerTarget {
 
 export interface MountedTrailer {
   readonly iframe: HTMLIFrameElement;
+  /** 画面リサイズ等で配置を見直す（省略時は位置を保ったまま、配置不可になれば破棄）。 */
+  relayout?(layout: TrailerLayout): void;
   remove(): void;
 }
 
@@ -285,7 +311,9 @@ export class TrailerController {
     if (!t) return;
     const ok = this.env.allowed(t) && !this.interacting;
     if (this.active) {
-      if (!ok || !this.env.layout(t)) this.stop();
+      const layout = ok ? this.env.layout(t) : null;
+      if (!layout) return this.stop();
+      this.mounted?.relayout?.(layout);
       return;
     }
     if (!ok || this.attempted.has(t.key)) {
@@ -344,6 +372,10 @@ export class TrailerController {
               onError: () => {
                 if (live()) this.stop();
               },
+              // 自動再生ブロックはタイムアウトを待たず、すぐポスターへ戻す。
+              onAutoplayBlocked: () => {
+                if (live()) this.stop();
+              },
             },
           });
         } catch {
@@ -359,6 +391,18 @@ export class TrailerController {
 
 // ---------- DOM既定実装 ----------
 
+/** 再生中にポスター下部へ残す作品名＋タグの高さ（あらすじ・TMDBは再生中に隠すので含めない）。位置に依存しない。 */
+export function trailerBottomReserve(card: HTMLElement): number {
+  const body = card.querySelector<HTMLElement>('.ticket-body');
+  const title = body?.querySelector<HTMLElement>('.card-title');
+  if (!body || !title) return 0;
+  const tags = body.querySelector<HTMLElement>('.tags');
+  const last = tags ?? title;
+  const px = (el: Element, prop: 'marginTop' | 'marginBottom' | 'paddingBottom'): number => parseFloat(getComputedStyle(el)[prop]) || 0;
+  const span = last.getBoundingClientRect().bottom - title.getBoundingClientRect().top;
+  return Math.ceil(span + px(title, 'marginTop') + px(last, 'marginBottom') + px(body, 'paddingBottom'));
+}
+
 type NetConnection = EventTarget & { readonly type?: string; readonly saveData?: boolean };
 
 export function navigatorConnection(): NetConnection | null {
@@ -371,16 +415,27 @@ export function defaultTrailerEnv(allowed: (t: TrailerTarget) => boolean): Trail
     allowed,
     layout: (t) => {
       if (!t.poster.isConnected || !t.card.isConnected) return null;
-      const r = (el: HTMLElement): Rect => {
+      const r = (el: Element): Rect => {
         const b = el.getBoundingClientRect();
         return { left: b.left, top: b.top, width: b.width, height: b.height };
       };
+      const card = r(t.card);
+      // 再生中に幅が変わった（回転・リサイズ）らカード高の固定が合わないので破棄してポスターへ戻す。
+      const mountedW = Number(t.card.dataset['trailerW']);
+      if (t.card.classList.contains('trailer-on') && Number.isFinite(mountedW) && Math.abs(mountedW - card.width) > 1) return null;
+      const obstacles: Rect[] = [];
+      for (const el of document.querySelectorAll<HTMLElement>('.top, .dock, .shelf-sticky')) {
+        const pos = getComputedStyle(el).position;
+        if (pos === 'sticky' || pos === 'fixed') obstacles.push(r(el));
+      }
       const vv = window.visualViewport;
       return trailerLayout({
         poster: r(t.poster),
-        card: r(t.card),
+        card,
         radius: parseFloat(getComputedStyle(t.card).borderTopLeftRadius) || 0,
         viewport: { width: vv?.width ?? window.innerWidth, height: vv?.height ?? window.innerHeight },
+        bottomReserve: trailerBottomReserve(t.card),
+        obstacles,
       });
     },
     loadApi: () => loadYouTubeApi(),
@@ -410,16 +465,31 @@ export function defaultTrailerEnv(allowed: (t: TrailerTarget) => boolean): Trail
       });
       const layer = document.createElement('div');
       layer.className = 'trailer-layer';
-      layer.style.setProperty('--trailer-top', `${layout.top}px`);
-      layer.style.setProperty('--trailer-w', `${layout.width}px`);
+      const place = (l: TrailerLayout): void => {
+        layer.style.setProperty('--trailer-top', `${l.top}px`);
+        layer.style.setProperty('--trailer-left', `${l.left}px`);
+        layer.style.setProperty('--trailer-w', `${l.width}px`);
+        iframe.width = String(l.width);
+        iframe.height = String(l.height);
+        iframe.style.width = `${l.width}px`;
+        iframe.style.height = `${l.height}px`;
+      };
+      place(layout);
       layer.append(iframe, back);
+      // 再生中だけ、幅は変えずカードの高さを維持（あらすじ・TMDBを隠しても縮まない）。
+      const cb = t.card.getBoundingClientRect();
+      t.card.dataset['trailerW'] = String(cb.width);
+      if (cb.height > 0) t.card.style.minHeight = `${cb.height}px`;
       t.poster.append(layer);
       t.card.classList.add('trailer-on');
       return {
         iframe,
+        relayout: place,
         remove: () => {
           layer.remove();
           t.card.classList.remove('trailer-on');
+          t.card.style.removeProperty('min-height');
+          delete t.card.dataset['trailerW'];
         },
       };
     },

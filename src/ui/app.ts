@@ -222,7 +222,8 @@ export class App {
     this.mode = options.mode ?? 'demo';
     this.fetchPort = options.fetch ?? ((input, init) => fetch(input, init));
     this.localNotesEnabled = options.localNotes === true;
-    this.firstHint = new FirstSwipeHint({ mode: this.mode });
+    // 初回案内の終了（時間切れ・入力）で予告編の3秒待機を自動で始める。
+    this.firstHint = new FirstSwipeHint({ mode: this.mode, onDone: () => this.trailer.evaluate() });
     // スマホ（狭いタッチ端末）でもスキップ・あとで観るボタンを常に表示する設定（メニューで切替）。
     root.classList.toggle(SHOW_ACTIONS_CLASS, readShowActions(defaultPrefStorage()));
     // ヘッダー右は線画アイコンだけ（名前はaria-label、タップ領域44px）。
@@ -787,6 +788,8 @@ export class App {
         const el = this.root.querySelector<HTMLElement>(`[data-fid="${CSS.escape(fid)}"]`);
         if (el && !(el as HTMLButtonElement).disabled) el.focus({ preventScroll: true });
       }
+      // busy中に登録したカード（判断直後の次カード等）は条件不成立で待機を始めていないため、解除直後に再評価する。
+      this.trailer.evaluate();
     }
   }
 

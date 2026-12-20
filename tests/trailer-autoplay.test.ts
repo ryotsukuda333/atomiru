@@ -5,6 +5,9 @@ import { describe, expect, it } from 'vitest';
 import appSource from '../src/ui/app.ts?raw';
 import trailerSource from '../src/ui/trailer.ts?raw';
 import {
+  TRAILER_BACK_H,
+  TRAILER_GAP,
+  TRAILER_UPPER_BIAS,
   TRAILER_DELAY_MS,
   TRAILER_LOAD_TIMEOUT_MS,
   TrailerController,
@@ -80,14 +83,47 @@ describe('trailerLayout', () => {
   const card = { left: 10, top: 60, width: 380, height: 720 };
   const poster = { left: 10, top: 60, width: 380, height: 570 };
 
-  it('角丸の内側・中央・幅高さ各200以上', () => {
+  it('角丸の内側・少し上寄せ・幅高さ各200以上', () => {
     const l = trailerLayout({ poster, card, radius: 16, viewport: vp })!;
     expect(l).not.toBeNull();
     expect(l.width).toBe(380 - 32);
     expect(l.height).toBeGreaterThanOrEqual(200);
     expect(l.left).toBe(16);
-    // 下に「ポスターに戻す」(44px)+間隔8pxを含めて縦中央。
-    expect(Math.abs(l.top - (570 - (l.height + 52)) / 2)).toBeLessThanOrEqual(1);
+    // 下に「ポスターに戻す」(44px)+間隔8pxを含めた塊を、角丸内側の領域で上40%:下60%に置く。
+    const free = 570 - 16 - 16 - (l.height + 52);
+    expect(Math.abs(l.top - (16 + free * TRAILER_UPPER_BIAS))).toBeLessThanOrEqual(1);
+    expect(l.top - 16).toBeLessThan(570 - 16 - (l.top + l.height + 52));
+  });
+
+  it('下側に作品名・タグ（bottomReserve）と「ポスターに戻す」の位置を確保し、動画と重ねない', () => {
+    for (const reserve of [70, 110, 160]) {
+      const l = trailerLayout({ poster, card, radius: 16, viewport: vp, bottomReserve: reserve })!;
+      expect(l, String(reserve)).not.toBeNull();
+      // 動画の下端＋間隔＋戻すボタン(44)＋間隔 ≦ 作品名の上端。
+      expect(l.top + l.height + TRAILER_GAP + TRAILER_BACK_H + TRAILER_GAP).toBeLessThanOrEqual(570 - reserve);
+      expect(l.top).toBeGreaterThanOrEqual(16);
+    }
+    // 作品名が高すぎて200px確保できなければ再生しない。
+    expect(trailerLayout({ poster, card, radius: 16, viewport: vp, bottomReserve: 300 })).toBeNull();
+  });
+
+  it('360×640（カード278px幅・2:3）でも200px以上で再生でき、作品名2行＋タグを残せる', () => {
+    const p = { left: 41, top: 150, width: 278, height: 417 };
+    const l = trailerLayout({ poster: p, card: p, radius: 16, viewport: { width: 360, height: 640 }, bottomReserve: 110 })!;
+    expect(l).not.toBeNull();
+    expect(l.width).toBeGreaterThanOrEqual(200);
+    expect(l.height).toBeGreaterThanOrEqual(200);
+    expect(l.top + l.height + TRAILER_GAP + TRAILER_BACK_H + TRAILER_GAP).toBeLessThanOrEqual(417 - 110);
+  });
+
+  it('追従ヘッダー・下部帯と1pxでも重なれば再生しない（重ならなければ可）', () => {
+    const l = trailerLayout({ poster, card, radius: 16, viewport: vp })!;
+    const videoTop = 60 + l.top;
+    const videoBottom = videoTop + l.height;
+    const dockAt = (top: number) => ({ left: 0, top, width: 400, height: 70 });
+    expect(trailerLayout({ poster, card, radius: 16, viewport: vp, obstacles: [dockAt(videoBottom - 1)] })).toBeNull();
+    expect(trailerLayout({ poster, card, radius: 16, viewport: vp, obstacles: [{ left: 0, top: videoTop - 56 + 1, width: 400, height: 56 }] })).toBeNull();
+    expect(trailerLayout({ poster, card, radius: 16, viewport: vp, obstacles: [dockAt(videoBottom), { left: 0, top: 0, width: 400, height: 0 }] })).not.toBeNull();
   });
 
   it('空間不足は再生しない', () => {
@@ -113,7 +149,7 @@ function fakeEnv() {
   let resolveApi: ((api: YTApi) => void) | null = null;
   let rejectApi: ((e: unknown) => void) | null = null;
   const players: { events: YTPlayerEvents; muted: boolean; destroyed: boolean; calls: string[] }[] = [];
-  const mounts: { removed: boolean; onBack: () => void }[] = [];
+  const mounts: { removed: boolean; onBack: () => void; relayouts: number }[] = [];
   let card: { down: () => void; up: () => void; swipe: () => void } | null = null;
   let global: { recheck: () => void; connection: () => void; hide: () => void } | null = null;
   const api: YTApi = {
@@ -150,9 +186,9 @@ function fakeEnv() {
     },
     mount: (_t, _l, onBack) => {
       log.push('mount');
-      const m = { removed: false, onBack };
+      const m = { removed: false, onBack, relayouts: 0 };
       mounts.push(m);
-      return { iframe: {} as HTMLIFrameElement, remove: () => void (m.removed = true) };
+      return { iframe: {} as HTMLIFrameElement, relayout: () => void m.relayouts++, remove: () => void (m.removed = true) };
     },
     watchCard: (_t, h) => {
       card = h;
@@ -353,6 +389,64 @@ describe('TrailerController', () => {
     expect(f.mounts.filter((m) => !m.removed)).toHaveLength(0);
   });
 
+  it('T92回帰: busy中にattachした次カードも、解除後の再評価から3秒で再生を始める（古い待機は残さない）', () => {
+    const f = fakeEnv();
+    const c = new TrailerController(f.env);
+    // 判断中（busy）に次カードを描画・登録 → 条件不成立で待機しない。
+    f.state.allowed = false;
+    c.attach(target('movie:2'));
+    f.advance(4300);
+    expect(f.log).toEqual([]);
+    // setBusy(false) 直後の再評価で待機開始。
+    f.state.allowed = true;
+    c.evaluate();
+    c.evaluate(); // 重複呼び出しでもタイマーは1つ
+    expect(f.timers.size).toBe(1);
+    f.advance(TRAILER_DELAY_MS - 1);
+    expect(f.log).toEqual([]);
+    f.advance(1);
+    expect(f.log).toEqual(['loadApi']);
+  });
+
+  it('T92回帰: 初回案内中は待たず、案内終了の再評価で自動的に待機を始める', () => {
+    const f = fakeEnv();
+    const c = new TrailerController(f.env);
+    f.state.allowed = false; // firstHintActive
+    c.attach(target());
+    f.advance(4200);
+    f.state.allowed = true;
+    c.evaluate(); // onDone
+    f.advance(TRAILER_DELAY_MS);
+    expect(f.log).toEqual(['loadApi']);
+  });
+
+  it('onAutoplayBlockedはタイムアウトを待たずすぐポスターへ戻す', async () => {
+    const f = fakeEnv();
+    const c = new TrailerController(f.env);
+    c.attach(target());
+    f.advance(TRAILER_DELAY_MS);
+    f.resolve();
+    await f.flush();
+    f.players[0]!.events.onAutoplayBlocked!();
+    expect(f.players[0]!.destroyed).toBe(true);
+    expect(f.mounts[0]!.removed).toBe(true);
+    expect(c.playing).toBe(false);
+    expect(f.timers.size).toBe(0);
+  });
+
+  it('再生中のリサイズ等は配置を見直し、配置不可なら破棄', async () => {
+    const f = fakeEnv();
+    const c = new TrailerController(f.env);
+    const p = await startPlaying(f, c);
+    f.global().recheck();
+    expect(f.mounts[0]!.relayouts).toBe(1);
+    expect(p.destroyed).toBe(false);
+    f.state.layout = false;
+    f.global().recheck();
+    expect(p.destroyed).toBe(true);
+    expect(f.mounts[0]!.removed).toBe(true);
+  });
+
   it('古いカードの監視イベントは無効', () => {
     const f = fakeEnv();
     const c = new TrailerController(f.env);
@@ -388,8 +482,39 @@ describe('DOM実装・app・CSS（ソース検証）', () => {
     expect(appSource).toContain('this.trailer.attach({ key: work.key, videoId: work.youtubeTrailerId, card, poster })');
   });
 
-  it('動画の上に何も重ねない（リボン・ジャンル・グラデーション・バッジを隠す）', () => {
-    expect(stylesCss).toMatch(/\.ticket\.trailer-on \.card-poster::after,[\s\S]*?\.ticket\.trailer-on > \.rating-ribbon,[\s\S]*?display: none;/);
-    expect(stylesCss).toMatch(/\.card-poster \.trailer-back \{[^}]*min-height: 44px/);
+  it('動画の上に何も重ねない（リボン・ジャンル・バッジ・あらすじ・TMDBを隠し、作品名・タグは残す）', () => {
+    const hide = stylesCss.match(/\.ticket\.trailer-on \.card-poster \.poster-genres,[^{]*\{\s*display: none;\s*\}/)?.[0] ?? '';
+    for (const sel of ['> .rating-ribbon', '> .swipe-badge', '.ticket-body .card-tmdb-row', '.ticket-body .overview', '.ticket-body .expand-toggle']) {
+      expect(hide, sel).toContain(`.ticket.trailer-on ${sel}`);
+    }
+    expect(stylesCss).not.toMatch(/\.ticket\.trailer-on[^{,]*\.(card-title|tags)[^{,]*[,{][^}]*display: none/);
+    expect(stylesCss).toMatch(/\.card-poster \.trailer-back \{[^}]*height: 44px;[^}]*min-height: 44px/);
+  });
+
+  it('T92回帰: 層はポスター全面を黒で覆わず（透明・pointer-eventsなし）、動画の隅を角丸で切らない', () => {
+    const layer = stylesCss.match(/\.card-poster \.trailer-layer \{[^}]*\}/)?.[0] ?? '';
+    expect(layer).toContain('background: transparent');
+    expect(layer).toContain('pointer-events: none');
+    expect(layer).toContain('padding-left: var(--trailer-left, 0px)');
+    expect(layer).not.toContain('#14110e');
+    const frame = stylesCss.match(/\.card-poster \.trailer-frame \{[^}]*\}/)?.[0] ?? '';
+    expect(frame).toContain('border-radius: 0');
+    expect(frame).toContain('pointer-events: auto');
+    // ポスターは消さず暗く沈める（黒一色の広い余白を作らない）。
+    expect(stylesCss).toMatch(/\.ticket\.trailer-on \.card-poster img \{\s*filter: brightness/);
+    expect(stylesCss).not.toMatch(/\.ticket\.trailer-on \.card-poster img,/);
+  });
+
+  it('T92回帰: 配置は作品名・タグの高さと追従ヘッダー/下部帯を考慮し、再生中はカード高を維持・幅変化で破棄', () => {
+    expect(trailerSource).toContain('bottomReserve: trailerBottomReserve(t.card)');
+    expect(trailerSource).toMatch(/querySelectorAll<HTMLElement>\('\.top, \.dock, \.shelf-sticky'\)/);
+    expect(trailerSource).toMatch(/t\.card\.style\.minHeight = /);
+    expect(trailerSource).toMatch(/t\.card\.style\.removeProperty\('min-height'\)/);
+    expect(trailerSource).toMatch(/Math\.abs\(mountedW - card\.width\) > 1\) return null/);
+    expect(trailerSource).toContain('relayout: place');
+  });
+
+  it('T92回帰: setBusy(false)の直後に予告編を再評価する', () => {
+    expect(appSource).toMatch(/private setBusy\([\s\S]*?if \(!busy\) \{[\s\S]*?this\.trailer\.evaluate\(\);\s*\}\s*\}/);
   });
 });

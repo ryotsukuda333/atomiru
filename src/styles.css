@@ -1023,20 +1023,22 @@ select:disabled {
   pointer-events: none;
 }
 
-/* 予告編（T90）：ポスター領域の中央に無音のYouTubeプレイヤーを1つ。動画の上には文字・リボン・グラデーション・
-   透明なジェスチャー領域など何も重ねない。「ポスターに戻す」は動画の外（下）。題名・操作はポスターの下に残る。
-   動画の外側の余白はカード面のままなので、そこから左右スワイプできる（iframe内の操作はYouTube側）。 */
+/* 予告編（T90/T92）：カード上半部（下に作品名・タグと「ポスターに戻す」の高さを確保し、余りの中で少し上寄せ）に
+   無音のYouTubeプレイヤーを1つ。動画の上には文字・リボン・グラデーション・透明な層など1pxも重ねない。
+   層自体は透明・pointer-events:none で全面を覆わない（黒一色で塞がない）。動画とボタン以外の面は
+   暗くしたポスターのままで、そこから左右スワイプできる（iframe内の操作はYouTube側）。 */
 .card-poster .trailer-layer {
   position: absolute;
   inset: 0;
   z-index: 5;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   padding-top: var(--trailer-top, 0px);
-  background: #14110e;
-  cursor: grab;
+  padding-left: var(--trailer-left, 0px);
+  background: transparent;
+  pointer-events: none;
 }
 
 .card-poster .trailer-frame {
@@ -1044,23 +1046,40 @@ select:disabled {
   flex: none;
   max-width: 100%;
   border: 0;
-  border-radius: 6px;
+  /* 角丸で動画の隅を切らない。 */
+  border-radius: 0;
   background: #000;
+  pointer-events: auto;
 }
 
+/* 高さは配置計算と同じ44px固定（文字拡大でも下の作品名へはみ出さない）。 */
 .card-poster .trailer-back {
   flex: none;
+  box-sizing: border-box;
   width: var(--trailer-w, auto);
   max-width: 100%;
+  height: 44px;
   min-height: 44px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  pointer-events: auto;
   cursor: pointer;
 }
 
-.ticket.trailer-on .card-poster::after,
+/* 再生中のポスターは暗く沈めて背景に残す（広い黒一色の余白を作らない）。動画より下層。 */
+.ticket.trailer-on .card-poster img {
+  filter: brightness(0.32) saturate(0.7);
+}
+
+/* 再生中は下側に作品名＋タグだけを残し、あらすじ・TMDB（46pxの丸ボタン）・展開ボタンを隠して動画と重ねない。 */
 .ticket.trailer-on .card-poster .poster-genres,
-.ticket.trailer-on .card-poster img,
+.ticket.trailer-on .card-poster .poster-missing,
 .ticket.trailer-on > .rating-ribbon,
-.ticket.trailer-on > .swipe-badge {
+.ticket.trailer-on > .swipe-badge,
+.ticket.trailer-on .ticket-body .card-tmdb-row,
+.ticket.trailer-on .ticket-body .overview,
+.ticket.trailer-on .ticket-body .expand-toggle {
   display: none;
 }
 
