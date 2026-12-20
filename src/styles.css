@@ -2960,6 +2960,11 @@ dialog.draw::backdrop {
     flex-direction: column;
   }
 
+  /* 縦flexでは自動追加の状態（1 0 100%）が余白を食い、予告前後でカード上端が跳ねる。必要な高さだけにし、残りはカードへ。 */
+  #app.discover-fit .discover > .refill-status {
+    flex: 0 0 auto;
+  }
+
   #app.discover-fit .filter-row {
     margin-bottom: 8px;
   }

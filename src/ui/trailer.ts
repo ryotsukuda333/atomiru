@@ -404,6 +404,26 @@ export function trailerBottomReserve(card: HTMLElement): number {
   return Math.ceil(span + px(title, 'marginTop') + px(last, 'marginBottom') + px(body, 'paddingBottom'));
 }
 
+const CARD_LOCK_PROPS = ['height', 'min-height', 'max-height', 'flex', 'box-sizing'] as const;
+
+/** 再生中のカード高を実寸で固定（.discover-fitのflex伸長やmin-heightより優先させるためimportant）。 */
+export function lockCardHeight(card: HTMLElement, height: number): void {
+  if (!(height > 0)) return;
+  const px = `${height}px`;
+  card.style.setProperty('box-sizing', 'border-box', 'important');
+  card.style.setProperty('height', px, 'important');
+  card.style.setProperty('min-height', px, 'important');
+  card.style.setProperty('max-height', px, 'important');
+  card.style.setProperty('flex', '0 0 auto', 'important');
+  card.classList.add('trailer-lock');
+}
+
+/** ×・失敗・終了・カード送りなどで固定を解除して元の配置へ戻す。 */
+export function unlockCardHeight(card: HTMLElement): void {
+  for (const p of CARD_LOCK_PROPS) card.style.removeProperty(p);
+  card.classList.remove('trailer-lock');
+}
+
 type NetConnection = EventTarget & { readonly type?: string; readonly saveData?: boolean };
 
 export function navigatorConnection(): NetConnection | null {
@@ -480,10 +500,11 @@ export function defaultTrailerEnv(allowed: (t: TrailerTarget) => boolean): Trail
       };
       place(layout);
       layer.append(iframe, close);
-      // 再生中だけ、幅は変えずカードの高さを維持（あらすじ・TMDBを隠しても縮まない）。
+      // 再生中だけ、再生直前のカード実寸（高さ）を厳密に固定する。min-heightだけだとflexの余白分まで伸び、
+      // 上下に跳ねる（T97）。高さ・最小・最大を同値にし、flexの伸縮も止める。幅は変えない。
       const cb = t.card.getBoundingClientRect();
       t.card.dataset['trailerW'] = String(cb.width);
-      if (cb.height > 0) t.card.style.minHeight = `${cb.height}px`;
+      lockCardHeight(t.card, t.card.offsetHeight || cb.height);
       t.poster.append(layer);
       t.card.classList.add('trailer-on');
       return {
@@ -492,7 +513,7 @@ export function defaultTrailerEnv(allowed: (t: TrailerTarget) => boolean): Trail
         remove: () => {
           layer.remove();
           t.card.classList.remove('trailer-on');
-          t.card.style.removeProperty('min-height');
+          unlockCardHeight(t.card);
           delete t.card.dataset['trailerW'];
         },
       };

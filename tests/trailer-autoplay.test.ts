@@ -13,6 +13,8 @@ import {
   TRAILER_LOAD_TIMEOUT_MS,
   TrailerController,
   YT_STATE,
+  lockCardHeight,
+  unlockCardHeight,
   trailerAllowed,
   trailerEmbedUrl,
   trailerLayout,
@@ -597,6 +599,17 @@ describe('DOM実装・app・CSS（ソース検証）', () => {
     expect(stylesCss).toMatch(/\.ticket\.trailer-on > \.rating-ribbon,/);
   });
 
+  it('T98回帰: 縦flexのカード画面では直下の自動追加状態が余白を食わず、カード上端が予告前後で跳ねない', () => {
+    const fit = stylesCss.match(/#app\.discover-fit \.discover > \.refill-status \{[^}]*\}/)?.[0] ?? '';
+    expect(fit).toContain('flex: 0 0 auto');
+    expect(fit).not.toMatch(/flex-grow|min-height|margin/);
+    // 縦flexの.discoverより後に置き、伸長を確実に打ち消す。
+    expect(stylesCss.indexOf(fit)).toBeGreaterThan(stylesCss.search(/#app\.discover-fit \.discover \{/));
+    // 空のときは場所を取らない／横並び用の既定は変えない。
+    expect(stylesCss).toMatch(/\.refill-status:empty \{\s*display: none;\s*\}/);
+    expect(stylesCss).toMatch(/\.refill-status \{[^}]*flex: 1 0 100%;/);
+  });
+
   it('T92回帰: 層はポスター全面を黒で覆わず（透明・pointer-eventsなし）、動画の隅を角丸で切らない', () => {
     const layer = stylesCss.match(/\.card-poster \.trailer-layer \{[^}]*\}/)?.[0] ?? '';
     expect(layer).toContain('background: transparent');
@@ -616,10 +629,36 @@ describe('DOM実装・app・CSS（ソース検証）', () => {
   it('T92回帰: 配置は作品名・タグの高さと追従ヘッダー/下部帯を考慮し、再生中はカード高を維持・幅変化で破棄', () => {
     expect(trailerSource).toContain('bottomReserve: trailerBottomReserve(t.card)');
     expect(trailerSource).toMatch(/querySelectorAll<HTMLElement>\('\.top, \.dock, \.shelf-sticky'\)/);
-    expect(trailerSource).toMatch(/t\.card\.style\.minHeight = /);
-    expect(trailerSource).toMatch(/t\.card\.style\.removeProperty\('min-height'\)/);
+    expect(trailerSource).toContain('lockCardHeight(t.card, t.card.offsetHeight || cb.height)');
+    expect(trailerSource).toMatch(/unlockCardHeight\(t\.card\);/);
+    expect(trailerSource).not.toMatch(/t\.card\.style\.minHeight = /);
     expect(trailerSource).toMatch(/Math\.abs\(mountedW - card\.width\) > 1\) return null/);
     expect(trailerSource).toContain('relayout: place');
+  });
+
+  it('T97回帰: 再生中はカード高を実寸で厳密に固定（flex伸長しない）し、解除で全て戻す', () => {
+    const props = new Map<string, { v: string; p: string }>();
+    const classes = new Set<string>();
+    const card = {
+      style: {
+        setProperty: (k: string, v: string, p = '') => props.set(k, { v, p }),
+        removeProperty: (k: string) => props.delete(k),
+      },
+      classList: { add: (c: string) => classes.add(c), remove: (c: string) => classes.delete(c) },
+    } as unknown as HTMLElement;
+    lockCardHeight(card, 410);
+    for (const k of ['height', 'min-height', 'max-height']) expect(props.get(k)).toEqual({ v: '410px', p: 'important' });
+    expect(props.get('flex')).toEqual({ v: '0 0 auto', p: 'important' });
+    expect(props.get('box-sizing')?.v).toBe('border-box');
+    expect(classes.has('trailer-lock')).toBe(true);
+    unlockCardHeight(card);
+    expect(props.size).toBe(0);
+    expect(classes.has('trailer-lock')).toBe(false);
+    // 実寸が取れない時は固定しない（0pxで潰さない）。
+    lockCardHeight(card, 0);
+    expect(props.size).toBe(0);
+    // 停止経路（×・失敗・終了・スワイプ・幅変化）は全てmounted.remove()を通り、そこで解除する。
+    expect(trailerSource).toMatch(/remove: \(\) => \{[\s\S]*?unlockCardHeight\(t\.card\);[\s\S]*?\}/);
   });
 
   it('T92回帰: setBusy(false)の直後に予告編を再評価する', () => {
