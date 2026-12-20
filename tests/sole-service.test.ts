@@ -106,8 +106,7 @@ describe('soleJpService: 探すカードのタグ', () => {
     expect(appSource.match(/tag-sole/g)).toHaveLength(1); // 現在カードの1か所のみ
   });
 
-  it('5社色は見本と同じで不透明、狭い幅では折り返す', () => {
-    const doc = readFileSync(fileURLToPath(new URL('../docs/atomiru-motion.html', import.meta.url)), 'utf8');
+  it('5社色は固定値どおりで不透明、狭い幅では折り返す', () => {
     const pairs: Array<[string, string, string]> = [
       ['netflix', 'Netflix', '#d9101b'],
       ['primeVideo', 'Prime Video', '#0a5fb4'],
@@ -116,7 +115,7 @@ describe('soleJpService: 探すカードのタグ', () => {
       ['abema', 'ABEMA', '#111'],
     ];
     for (const [id, name, color] of pairs) {
-      expect(doc).toContain(`[data-svc="${name}"]{--svc:${color};`);
+      expect(SOLE_SERVICE_LABELS[id as keyof typeof SOLE_SERVICE_LABELS]).toBe(name);
       const m = stylesCss.match(new RegExp(`\\.ticket \\.tag-sole\\[data-svc='${id}'\\]\\s*\\{([^}]*)\\}`));
       expect(m?.[1]).toContain(`--svc: ${color};`);
     }
@@ -127,6 +126,11 @@ describe('soleJpService: 探すカードのタグ', () => {
     expect(base).toContain('max-width: 100%;');
     expect(base).not.toMatch(/opacity|transparent/);
     expect(stylesCss.match(/\n\.tags\s*\{([^}]*)\}/)?.[1]).toContain('flex-wrap: wrap;');
+  });
+
+  it('色ルールは対象5社ちょうど(資料ファイルに依存せず実CSSのみで判定)', () => {
+    const ids = [...stylesCss.matchAll(/\.ticket \.tag-sole\[data-svc='([^']+)'\]/g)].map((m) => m[1]);
+    expect(ids.sort()).toEqual([...SOLE_JP_SERVICES].sort());
   });
 });
 
