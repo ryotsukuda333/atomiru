@@ -5,7 +5,8 @@ import { describe, expect, it } from 'vitest';
 import appSource from '../src/ui/app.ts?raw';
 import trailerSource from '../src/ui/trailer.ts?raw';
 import {
-  TRAILER_BACK_H,
+  TRAILER_CLOSE_INSET,
+  TRAILER_CLOSE_SIZE,
   TRAILER_GAP,
   TRAILER_UPPER_BIAS,
   TRAILER_DELAY_MS,
@@ -44,7 +45,7 @@ describe('trailerEmbedUrl', () => {
     const u = new URL(trailerEmbedUrl(ID, 'https://atomiru.example')!);
     expect(u.origin).toBe('https://www.youtube-nocookie.com');
     expect(u.pathname).toBe(`/embed/${ID}`);
-    for (const [k, v] of <[string, string][]>[['enablejsapi', '1'], ['origin', 'https://atomiru.example'], ['playsinline', '1'], ['controls', '1'], ['mute', '1']]) {
+    for (const [k, v] of <[string, string][]>[['enablejsapi', '1'], ['origin', 'https://atomiru.example'], ['playsinline', '1'], ['controls', '0'], ['mute', '1']]) {
       expect(u.searchParams.get(k)).toBe(v);
     }
     expect(u.searchParams.get('autoplay')).not.toBe('1');
@@ -83,37 +84,51 @@ describe('trailerLayout', () => {
   const card = { left: 10, top: 60, width: 380, height: 720 };
   const poster = { left: 10, top: 60, width: 380, height: 570 };
 
-  it('角丸の内側・少し上寄せ・幅高さ各200以上', () => {
+  const closeBottom = TRAILER_CLOSE_INSET + TRAILER_CLOSE_SIZE;
+
+  it('T94: 幅いっぱい（左右余白なし）・16:9・右上の×より下で少し上寄せ', () => {
     const l = trailerLayout({ poster, card, radius: 16, viewport: vp })!;
     expect(l).not.toBeNull();
-    expect(l.width).toBe(380 - 32);
-    expect(l.height).toBeGreaterThanOrEqual(200);
-    expect(l.left).toBe(16);
-    // 下に「ポスターに戻す」(44px)+間隔8pxを含めた塊を、角丸内側の領域で上40%:下60%に置く。
-    const free = 570 - 16 - 16 - (l.height + 52);
-    expect(Math.abs(l.top - (16 + free * TRAILER_UPPER_BIAS))).toBeLessThanOrEqual(1);
-    expect(l.top - 16).toBeLessThan(570 - 16 - (l.top + l.height + 52));
+    expect(l.left).toBe(0);
+    expect(l.width).toBe(380);
+    expect(l.height).toBe(Math.round((380 * 9) / 16));
+    // ×のタップ域（4〜48px）と1pxも重ならない。
+    expect(l.top).toBeGreaterThanOrEqual(closeBottom + TRAILER_GAP);
+    const regionTop = closeBottom + TRAILER_GAP;
+    const free = 570 - 16 - regionTop - l.height;
+    expect(Math.abs(l.top - (regionTop + free * TRAILER_UPPER_BIAS))).toBeLessThanOrEqual(1);
+    // 上の余白 < 下の余白（上寄り）。下には元のポスターが残る。
+    expect(l.top - regionTop).toBeLessThan(570 - 16 - (l.top + l.height));
   });
 
-  it('下側に作品名・タグ（bottomReserve）と「ポスターに戻す」の位置を確保し、動画と重ねない', () => {
+  it('下側に作品名・タグ（bottomReserve）の位置を確保し、動画と重ねない', () => {
     for (const reserve of [70, 110, 160]) {
       const l = trailerLayout({ poster, card, radius: 16, viewport: vp, bottomReserve: reserve })!;
       expect(l, String(reserve)).not.toBeNull();
-      // 動画の下端＋間隔＋戻すボタン(44)＋間隔 ≦ 作品名の上端。
-      expect(l.top + l.height + TRAILER_GAP + TRAILER_BACK_H + TRAILER_GAP).toBeLessThanOrEqual(570 - reserve);
-      expect(l.top).toBeGreaterThanOrEqual(16);
+      expect(l.top + l.height + TRAILER_GAP).toBeLessThanOrEqual(570 - reserve);
+      expect(l.top).toBeGreaterThanOrEqual(closeBottom + TRAILER_GAP);
     }
     // 作品名が高すぎて200px確保できなければ再生しない。
-    expect(trailerLayout({ poster, card, radius: 16, viewport: vp, bottomReserve: 300 })).toBeNull();
+    expect(trailerLayout({ poster, card, radius: 16, viewport: vp, bottomReserve: 320 })).toBeNull();
   });
 
   it('360×640（カード278px幅・2:3）でも200px以上で再生でき、作品名2行＋タグを残せる', () => {
     const p = { left: 41, top: 150, width: 278, height: 417 };
     const l = trailerLayout({ poster: p, card: p, radius: 16, viewport: { width: 360, height: 640 }, bottomReserve: 110 })!;
     expect(l).not.toBeNull();
-    expect(l.width).toBeGreaterThanOrEqual(200);
+    expect(l.width).toBe(278);
     expect(l.height).toBeGreaterThanOrEqual(200);
-    expect(l.top + l.height + TRAILER_GAP + TRAILER_BACK_H + TRAILER_GAP).toBeLessThanOrEqual(417 - 110);
+    expect(l.top).toBeGreaterThanOrEqual(closeBottom + TRAILER_GAP);
+    expect(l.top + l.height + TRAILER_GAP).toBeLessThanOrEqual(417 - 110);
+  });
+
+  it('T94: 412×782・PCでも幅いっぱい、16:9優先で最小200×200', () => {
+    const m = { left: 24, top: 120, width: 364, height: 546 };
+    const lm = trailerLayout({ poster: m, card: { ...m, height: 680 }, radius: 16, viewport: { width: 412, height: 782 }, bottomReserve: 110 })!;
+    expect(lm).toMatchObject({ left: 0, width: 364, height: 205 });
+    const pc = { left: 500, top: 120, width: 420, height: 630 };
+    const lp = trailerLayout({ poster: pc, card: { ...pc, height: 780 }, radius: 16, viewport: { width: 1440, height: 900 }, bottomReserve: 110 })!;
+    expect(lp).toMatchObject({ left: 0, width: 420, height: Math.round((420 * 9) / 16) });
   });
 
   it('追従ヘッダー・下部帯と1pxでも重なれば再生しない（重ならなければ可）', () => {
@@ -127,7 +142,7 @@ describe('trailerLayout', () => {
   });
 
   it('空間不足は再生しない', () => {
-    expect(trailerLayout({ poster: { ...poster, width: 220 }, card, radius: 16, viewport: vp })).toBeNull();
+    expect(trailerLayout({ poster: { ...poster, width: 199 }, card, radius: 16, viewport: vp })).toBeNull();
     expect(trailerLayout({ poster: { ...poster, height: 260 }, card, radius: 16, viewport: vp })).toBeNull();
   });
 
@@ -389,6 +404,22 @@ describe('TrailerController', () => {
     expect(f.mounts.filter((m) => !m.removed)).toHaveLength(0);
   });
 
+  it('T94回帰: ×で閉じた後は同じカードで再生し直さない（再評価・再登録・スクロールでも）', async () => {
+    const f = fakeEnv();
+    const c = new TrailerController(f.env);
+    const p = await startPlaying(f, c, 'movie:1');
+    f.mounts[0]!.onBack();
+    expect(p.destroyed).toBe(true);
+    expect(f.mounts[0]!.removed).toBe(true);
+    expect(c.playing).toBe(false);
+    f.global().recheck();
+    c.evaluate();
+    c.attach(target('movie:1'));
+    f.advance(60_000);
+    expect(f.log.filter((x) => x === 'loadApi')).toHaveLength(1);
+    expect(f.mounts).toHaveLength(1);
+  });
+
   it('T92回帰: busy中にattachした次カードも、解除後の再評価から3秒で再生を始める（古い待機は残さない）', () => {
     const f = fakeEnv();
     const c = new TrailerController(f.env);
@@ -467,7 +498,10 @@ describe('DOM実装・app・CSS（ソース検証）', () => {
     expect(trailerSource).toContain("TRAILER_REFERRER_POLICY = 'strict-origin-when-cross-origin'");
     expect(trailerSource).toContain('iframe.referrerPolicy = TRAILER_REFERRER_POLICY');
     expect(trailerSource).toContain('iframe.allow = TRAILER_ALLOW');
-    expect(trailerSource).toContain("'ポスターに戻す'");
+    expect(trailerSource).not.toMatch(/['"`]ポスターに戻す['"`]/);
+    expect(trailerSource).not.toContain('textContent =');
+    expect(trailerSource).toContain("close.setAttribute('aria-label', '予告編を閉じる')");
+    expect(trailerSource).toMatch(/close\.innerHTML =\s*'<svg /);
     expect(trailerSource).not.toMatch(/key=|apiKey|api_key/i);
     expect(trailerSource.match(/^import .*$/gm)!.every((l) => /from '\.\.?\//.test(l))).toBe(true);
   });
@@ -488,14 +522,32 @@ describe('DOM実装・app・CSS（ソース検証）', () => {
       expect(hide, sel).toContain(`.ticket.trailer-on ${sel}`);
     }
     expect(stylesCss).not.toMatch(/\.ticket\.trailer-on[^{,]*\.(card-title|tags)[^{,]*[,{][^}]*display: none/);
-    expect(stylesCss).toMatch(/\.card-poster \.trailer-back \{[^}]*height: 44px;[^}]*min-height: 44px/);
+    expect(stylesCss).not.toContain('trailer-back');
+    const close = stylesCss.match(/\.card-poster \.trailer-close \{[^}]*\}/)?.[0] ?? '';
+    expect(close).toContain('top: 4px');
+    expect(close).toContain('right: 4px');
+    expect(close).toContain('width: 44px');
+    expect(close).toContain('height: 44px');
+    expect(close).toContain('pointer-events: auto');
+  });
+
+  it('T94回帰: 公式プレイヤーを透明化・切り抜き・覆わない。ポスターはゆっくり暗くし、reduced motionでは即時', () => {
+    const frame = stylesCss.match(/\.card-poster \.trailer-frame \{[^}]*\}/)?.[0] ?? '';
+    expect(frame).not.toMatch(/opacity|clip|overflow|visibility|transform|filter/);
+    expect(stylesCss).not.toMatch(/\.trailer-(layer|frame)[^{]*::(before|after)/);
+    expect(stylesCss).toMatch(/\.ticket \.card-poster img \{\s*transition: filter 0\.7s ease;\s*\}/);
+    expect(stylesCss).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*\.ticket \.card-poster img \{\s*transition: none;\s*\}\s*\}/);
+    // 再生中は星（右上の評価）を隠し、×と重ねない。
+    expect(stylesCss).toMatch(/\.ticket\.trailer-on > \.rating-ribbon,/);
   });
 
   it('T92回帰: 層はポスター全面を黒で覆わず（透明・pointer-eventsなし）、動画の隅を角丸で切らない', () => {
     const layer = stylesCss.match(/\.card-poster \.trailer-layer \{[^}]*\}/)?.[0] ?? '';
     expect(layer).toContain('background: transparent');
     expect(layer).toContain('pointer-events: none');
-    expect(layer).toContain('padding-left: var(--trailer-left, 0px)');
+    const frameRule = stylesCss.match(/\.card-poster \.trailer-frame \{[^}]*\}/)?.[0] ?? '';
+    expect(frameRule).toContain('left: var(--trailer-left, 0px)');
+    expect(frameRule).toContain('top: var(--trailer-top, 0px)');
     expect(layer).not.toContain('#14110e');
     const frame = stylesCss.match(/\.card-poster \.trailer-frame \{[^}]*\}/)?.[0] ?? '';
     expect(frame).toContain('border-radius: 0');

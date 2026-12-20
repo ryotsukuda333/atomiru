@@ -1023,53 +1023,87 @@ select:disabled {
   pointer-events: none;
 }
 
-/* 予告編（T90/T92）：カード上半部（下に作品名・タグと「ポスターに戻す」の高さを確保し、余りの中で少し上寄せ）に
-   無音のYouTubeプレイヤーを1つ。動画の上には文字・リボン・グラデーション・透明な層など1pxも重ねない。
-   層自体は透明・pointer-events:none で全面を覆わない（黒一色で塞がない）。動画とボタン以外の面は
-   暗くしたポスターのままで、そこから左右スワイプできる（iframe内の操作はYouTube側）。 */
+/* 予告編（T90/T92/T94）：ポスター幅いっぱい・上寄り（下に作品名・タグの高さを確保）に無音のYouTubeプレイヤーを1つ。
+   公式プレイヤーは隠さず・覆わず・切り抜かず・透明にしない。動画の上には文字・星・×・グラデーション・層を1pxも重ねない。
+   層自体は透明・pointer-events:none で全面を覆わない。動画と×以外の面は暗くしたポスターのままで、
+   そこから左右スワイプできる（iframe内の操作はYouTube側）。 */
 .card-poster .trailer-layer {
   position: absolute;
   inset: 0;
   z-index: 5;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  padding-top: var(--trailer-top, 0px);
-  padding-left: var(--trailer-left, 0px);
   background: transparent;
   pointer-events: none;
 }
 
 .card-poster .trailer-frame {
+  position: absolute;
+  top: var(--trailer-top, 0px);
+  left: var(--trailer-left, 0px);
   display: block;
-  flex: none;
   max-width: 100%;
   border: 0;
-  /* 角丸で動画の隅を切らない。 */
+  /* 角丸で動画の隅を切らない。読込前は下の暗いポスターが見え、黒い板が唐突に出ない。 */
   border-radius: 0;
-  background: #000;
+  background: transparent;
   pointer-events: auto;
 }
 
-/* 高さは配置計算と同じ44px固定（文字拡大でも下の作品名へはみ出さない）。 */
-.card-poster .trailer-back {
-  flex: none;
-  box-sizing: border-box;
-  width: var(--trailer-w, auto);
-  max-width: 100%;
+/* カード右上の小さな丸い×。タップ域44px、見た目は30pxの円。動画とは重ならない（配置計算で×の下に置く）。 */
+.card-poster .trailer-close {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 44px;
   height: 44px;
-  min-height: 44px;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #f4efe6;
   pointer-events: auto;
   cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
 }
 
-/* 再生中のポスターは暗く沈めて背景に残す（広い黒一色の余白を作らない）。動画より下層。 */
+.card-poster .trailer-close::before {
+  content: '';
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: rgb(20 17 14 / 0.62);
+  box-shadow: 0 0 0 1px rgb(244 239 230 / 0.28);
+}
+
+.card-poster .trailer-close svg {
+  position: relative;
+}
+
+.card-poster .trailer-close:focus-visible {
+  outline: none;
+}
+
+.card-poster .trailer-close:focus-visible::before {
+  box-shadow: 0 0 0 2px var(--paper, #f4efe6);
+}
+
+/* ポスターは消さず、ゆっくり暗く沈めて背景に残す（唐突な黒の切替・パネル感を出さない）。動画より下層。 */
+.ticket .card-poster img {
+  transition: filter 0.7s ease;
+}
+
 .ticket.trailer-on .card-poster img {
   filter: brightness(0.32) saturate(0.7);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ticket .card-poster img {
+    transition: none;
+  }
 }
 
 /* 再生中は下側に作品名＋タグだけを残し、あらすじ・TMDB（46pxの丸ボタン）・展開ボタンを隠して動画と重ねない。 */

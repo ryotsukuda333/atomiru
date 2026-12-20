@@ -9,7 +9,9 @@ export const TRAILER_DELAY_MS = 3000;
 /** APIの読込からPLAYINGまでの上限。超えたら（自動再生ブロック等）ポスターへ戻す。 */
 export const TRAILER_LOAD_TIMEOUT_MS = 10000;
 export const TRAILER_MIN_PX = 200;
-export const TRAILER_BACK_H = 44;
+/** カード右上の「×」のタップ域（px）と、カード端からの距離。動画とは重ねない。 */
+export const TRAILER_CLOSE_SIZE = 44;
+export const TRAILER_CLOSE_INSET = 4;
 export const TRAILER_GAP = 8;
 export const YT_API_SRC = 'https://www.youtube.com/iframe_api';
 export const YT_EMBED_HOST = 'https://www.youtube-nocookie.com';
@@ -35,7 +37,7 @@ export function trailerEmbedUrl(videoId: unknown, origin: unknown): string | nul
   if (!isYoutubeTrailerId(videoId)) return null;
   const o = safeOrigin(origin);
   if (!o) return null;
-  const q = new URLSearchParams({ enablejsapi: '1', origin: o, playsinline: '1', controls: '1', mute: '1', autoplay: '0', rel: '0' });
+  const q = new URLSearchParams({ enablejsapi: '1', origin: o, playsinline: '1', controls: '0', mute: '1', autoplay: '0', rel: '0' });
   return `${YT_EMBED_HOST}/embed/${videoId}?${q.toString()}`;
 }
 
@@ -86,16 +88,17 @@ export interface TrailerLayout {
   readonly height: number;
 }
 
-/** プレイヤーを上寄せにする割合（余白の40%を上、60%を下）。 */
-export const TRAILER_UPPER_BIAS = 0.4;
+/** プレイヤーを上寄せにする割合（余白の35%を上、65%を下）。 */
+export const TRAILER_UPPER_BIAS = 0.35;
 
 function intersects(a: { left: number; top: number; right: number; bottom: number }, b: Rect): boolean {
   return b.width > 0 && b.height > 0 && a.left < b.left + b.width && a.right > b.left && a.top < b.top + b.height && a.bottom > b.top;
 }
 
 /**
- * ポスター領域内のプレイヤー配置（カード上半部）。角丸（inset）より内側、下側に作品名・タグの高さ（bottomReserve）と
- * 「ポスターに戻す」の段を確保し、残りの中で少し上寄せに置く。動画には何も重ねない（題名とは重ならない）。
+ * ポスター領域内のプレイヤー配置。幅はポスター幅いっぱい（左右余白なし）、16:9優先・最小200×200。
+ * 上は右上の「×」より下かつ角丸より内側、下は作品名・タグの高さ（bottomReserve）を確保し、その間で少し上寄せ。
+ * 動画には何も重ねない（×・題名とも重ならない）。余った上下は暗くしたポスターがそのまま見える。
  * 幅・高さ各200px未満、カード外にはみ出す、表示領域に半分超が見えない、追従ヘッダー・下部帯（obstacles）と重なる時は null。
  */
 export function trailerLayout(input: {
@@ -111,18 +114,17 @@ export function trailerLayout(input: {
   const { poster, card, viewport } = input;
   const inset = Math.max(8, Math.ceil(Number.isFinite(input.radius) ? input.radius : 0));
   const reserve = Math.max(0, Math.ceil(Number.isFinite(input.bottomReserve) ? (input.bottomReserve as number) : 0));
-  const width = Math.floor(poster.width - inset * 2);
-  const regionTop = inset;
+  const width = Math.floor(poster.width);
+  const regionTop = Math.max(inset, TRAILER_CLOSE_INSET + TRAILER_CLOSE_SIZE + TRAILER_GAP);
   const regionBottom = Math.floor(poster.height - Math.max(inset, reserve + TRAILER_GAP));
-  const availH = regionBottom - regionTop - TRAILER_BACK_H - TRAILER_GAP;
+  const availH = regionBottom - regionTop;
   if (width < TRAILER_MIN_PX || availH < TRAILER_MIN_PX) return null;
   const height = Math.min(availH, Math.max(TRAILER_MIN_PX, Math.round((width * 9) / 16)));
-  const blockH = height + TRAILER_GAP + TRAILER_BACK_H;
-  const left = Math.round((poster.width - width) / 2);
-  const top = regionTop + Math.round((regionBottom - regionTop - blockH) * TRAILER_UPPER_BIAS);
+  const left = 0;
+  const top = regionTop + Math.round((availH - height) * TRAILER_UPPER_BIAS);
   const abs = { left: poster.left + left, top: poster.top + top, right: poster.left + left + width, bottom: poster.top + top + height };
-  // カードの角丸の内側に収まること。
-  if (abs.left < card.left + inset || abs.right > card.left + card.width - inset) return null;
+  // カード内に収まり、上下は角丸より内側（角で動画の隅が切れない）。
+  if (abs.left < card.left - 0.5 || abs.right > card.left + card.width + 0.5) return null;
   if (abs.top < card.top + inset || abs.bottom > card.top + card.height - inset) return null;
   // 表示領域に半分超が見えること。
   const visW = Math.max(0, Math.min(abs.right, viewport.width) - Math.max(abs.left, 0));
@@ -206,7 +208,7 @@ export interface TrailerEnv {
   /** 現在の配置。空間不足・画面外は null。 */
   layout(target: TrailerTarget): TrailerLayout | null;
   loadApi(): Promise<YTApi>;
-  mount(target: TrailerTarget, layout: TrailerLayout, onBack: () => void): MountedTrailer | null;
+  mount(target: TrailerTarget, layout: TrailerLayout, onClose: () => void): MountedTrailer | null;
   /** カードの操作（押下・離す・スワイプ開始）を監視。解除関数を返す。 */
   watchCard(target: TrailerTarget, h: { readonly down: () => void; readonly up: () => void; readonly swipe: () => void }): () => void;
   /** 全体のイベント（可視性・設定・接続・スクロール・ダイアログ閉じ）。解除関数を返す。 */
@@ -439,7 +441,7 @@ export function defaultTrailerEnv(allowed: (t: TrailerTarget) => boolean): Trail
       });
     },
     loadApi: () => loadYouTubeApi(),
-    mount: (t, layout, onBack) => {
+    mount: (t, layout, onClose) => {
       const src = trailerEmbedUrl(t.videoId, window.location.origin);
       if (!src) return null;
       const iframe = document.createElement('iframe');
@@ -453,14 +455,17 @@ export function defaultTrailerEnv(allowed: (t: TrailerTarget) => boolean): Trail
       iframe.style.width = `${layout.width}px`;
       iframe.style.height = `${layout.height}px`;
       iframe.src = src;
-      const back = document.createElement('button');
-      back.type = 'button';
-      back.className = 'btn trailer-back';
-      back.dataset['fid'] = 'trailer-back';
-      back.textContent = 'ポスターに戻す';
-      back.addEventListener('click', () => {
-        const hadFocus = document.activeElement === back;
-        onBack();
+      // カード右上の小さな丸い×（動画には重ねない）。閉じた作品は同じカードで再生しない（attemptedで保持）。
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'trailer-close';
+      close.dataset['fid'] = 'trailer-close';
+      close.setAttribute('aria-label', '予告編を閉じる');
+      close.innerHTML =
+        '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/></svg>';
+      close.addEventListener('click', () => {
+        const hadFocus = document.activeElement === close;
+        onClose();
         if (hadFocus) t.card.focus({ preventScroll: true });
       });
       const layer = document.createElement('div');
@@ -475,7 +480,7 @@ export function defaultTrailerEnv(allowed: (t: TrailerTarget) => boolean): Trail
         iframe.style.height = `${l.height}px`;
       };
       place(layout);
-      layer.append(iframe, back);
+      layer.append(iframe, close);
       // 再生中だけ、幅は変えずカードの高さを維持（あらすじ・TMDBを隠しても縮まない）。
       const cb = t.card.getBoundingClientRect();
       t.card.dataset['trailerW'] = String(cb.width);
@@ -494,9 +499,9 @@ export function defaultTrailerEnv(allowed: (t: TrailerTarget) => boolean): Trail
       };
     },
     watchCard: (t, h) => {
-      const isBack = (e: Event): boolean => e.target instanceof Element && e.target.closest('.trailer-back') !== null;
+      const isClose = (e: Event): boolean => e.target instanceof Element && e.target.closest('.trailer-close') !== null;
       const down = (e: PointerEvent): void => {
-        if (!isBack(e)) h.down();
+        if (!isClose(e)) h.down();
       };
       const up = (): void => h.up();
       t.card.addEventListener('pointerdown', down);
