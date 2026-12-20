@@ -1,23 +1,9 @@
 // 自作の線画アイコン（インラインSVG・外部画像なし）。色はcurrentColor、装飾なのでaria-hidden。
 const NS = 'http://www.w3.org/2000/svg';
 
-export type IconName = 'bell' | 'gear' | 'cross' | 'heart' | 'film' | 'bookmark' | 'chevron' | 'dice' | 'arrow';
+export type IconName = 'bell' | 'menu' | 'cross' | 'heart' | 'film' | 'bookmark' | 'chevron' | 'dice' | 'arrow';
 
 type Shape = readonly [tag: 'path' | 'circle' | 'rect', attrs: Readonly<Record<string, string | number>>];
-
-/** 歯車の外形（8枚歯）。中心(12,12)、歯先r=9.6、歯元r=7.2。 */
-function gearPath(): string {
-  const pt = (r: number, deg: number): string => {
-    const a = (deg * Math.PI) / 180;
-    return `${(12 + r * Math.cos(a)).toFixed(2)} ${(12 + r * Math.sin(a)).toFixed(2)}`;
-  };
-  const parts: string[] = [];
-  for (let i = 0; i < 8; i++) {
-    const c = i * 45;
-    parts.push(`${i === 0 ? 'M' : 'L'}${pt(7.2, c - 13)}`, `L${pt(9.6, c - 7.5)}`, `L${pt(9.6, c + 7.5)}`, `L${pt(7.2, c + 13)}`);
-  }
-  return `${parts.join(' ')} Z`;
-}
 
 const SHAPES: Record<IconName, readonly Shape[]> = {
   bell: [
@@ -25,10 +11,8 @@ const SHAPES: Record<IconName, readonly Shape[]> = {
     ['path', { d: 'M10.2 20.6a1.9 1.9 0 0 0 3.6 0' }],
     ['path', { d: 'M12 3.6v1.9' }],
   ],
-  gear: [
-    ['path', { d: gearPath() }],
-    ['circle', { cx: 12, cy: 12, r: 3 }],
-  ],
+  // メニュー（3本線のハンバーガー）。横4〜20、縦6・12・18。
+  menu: [['path', { d: 'M4 6h16M4 12h16M4 18h16' }]],
   // ×は3〜21の18×18。線幅2でも2〜22に収まる。
   cross: [['path', { d: 'M3 3l18 18M21 3L3 21' }]],
   // ハートは横1.86〜22.14（約20.3）、縦3.93〜21.64。線幅2でも24枠内に収まる。

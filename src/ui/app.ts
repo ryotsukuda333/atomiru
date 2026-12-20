@@ -196,9 +196,9 @@ export class App {
       'button',
       {
         type: 'button', class: 'header-button', 'data-fid': 'settings', 'data-lock': true, 'aria-haspopup': 'dialog',
-        'aria-label': '設定', title: '設定', onclick: () => this.openSettings(),
+        'aria-label': 'メニュー', title: 'メニュー', onclick: () => this.openSettings(),
       },
-      icon('gear'),
+      icon('menu'),
     );
     // 案内（お知らせ等）は記録DBを使わないので、処理中・DB障害中でも開ける（data-lockなし）。
     this.noticesButton = h(
@@ -221,7 +221,16 @@ export class App {
           'div',
           { class: 'brand' },
           // 黒猫＋アトミルのSVGロゴ（viewBox 1040×256、幅140px・縦横比維持）。名称はaltで読み上げる。
-          h('h1', { class: 'logo' }, h('img', { src: '/brand/atomiru.svg', alt: 'アトミル', width: 140, height: 34, decoding: 'async' })),
+          // ロゴはボタン（クリック・Enter/Spaceで探すTOPへ）。名前はimgのaltで「アトミル」のまま。
+          h(
+            'h1',
+            { class: 'logo' },
+            h(
+              'button',
+              { type: 'button', class: 'logo-button', 'data-fid': 'home', title: '探すのトップへ', onclick: () => this.goHome() },
+              h('img', { src: '/brand/atomiru.svg', alt: 'アトミル', width: 140, height: 34, decoding: 'async' }),
+            ),
+          ),
           // 架空デモのビルドだけ開発用の表示を残す。通常（共通）モードは名称だけ。
           this.mode === 'demo' ? h('p', { class: 'dev-notice' }, '開発用・架空データ') : null,
         ),
@@ -753,7 +762,7 @@ export class App {
         case 'conflict':
           return '別の画面で変更されたため、最新の状態に合わせました。もう一度操作してください';
         case 'limit':
-          return `記録の上限（${MAX_DECISIONS.toLocaleString('ja-JP')}件）に達しました。設定→データ管理から書き出し・スキップ見直しができます`;
+          return `記録の上限（${MAX_DECISIONS.toLocaleString('ja-JP')}件）に達しました。メニュー→データ管理から書き出し・スキップ見直しができます`;
         case 'quota':
           return 'この端末に保存できませんでした（空き容量不足）。書き出しや記録の整理をお試しください';
         case 'closed':
@@ -1093,6 +1102,29 @@ export class App {
     }
   }
 
+  /**
+   * ヘッダーのロゴ: 探すのトップへ（種類=すべて・ジャンル解除・先頭へスクロール）。
+   * 記録（あとで観る・スキップ）は変更しない。処理中は何もしない。
+   */
+  private goHome(): void {
+    if (this.busy) return;
+    this.undo = null;
+    if (this.detailKey) this.closeDetail(false);
+    const screenChanged = this.screen !== 'discover';
+    this.screen = 'discover';
+    this.expandedKey = null;
+    const genreChanged = this.genre !== NO_GENRE;
+    this.genre = NO_GENRE;
+    if (this.filter !== 'all') void this.changeFilter('all');
+    else {
+      if (genreChanged) this.reshuffleDeck();
+      this.render();
+      if (genreChanged || screenChanged) this.scheduleRefill();
+    }
+    this.announce('探すのトップに戻りました');
+    window.scrollTo(0, 0);
+  }
+
   private setScreen(screen: Screen): void {
     if (this.busy || this.screen === screen) return;
     this.undo = null;
@@ -1196,7 +1228,8 @@ export class App {
     }
   }
 
-  private openSettings(): void {
+  /** メニューを開く。initial='data'ならデータ管理画面から（戻るでメニュー一覧へ）。 */
+  private openSettings(initial: 'menu' | 'data' = 'menu'): void {
     if (this.busy || !this.storage || !this.snap) {
       if (!this.storage) this.announce('データベースを利用できないため、データ管理は使えません');
       return;
@@ -1216,11 +1249,12 @@ export class App {
         await this.refresh();
       },
       openInfo: (page, opener, closeSettings) => this.openInfo(page, opener, closeSettings),
+      initial,
     });
     this.addSettingsContact();
   }
 
-  /** 設定の「このアプリについて」の案内リンク末尾に、問い合わせ先（X）を直接開くリンクを足す。 */
+  /** メニューの項目一覧の末尾に、問い合わせ先（X）を直接開くリンクを足す。 */
   private addSettingsContact(): void {
     const links = document.querySelector<HTMLElement>('dialog.settings[aria-labelledby="settings-title"] .settings-links');
     if (!links || links.querySelector('[data-fid="contact"]')) return;
@@ -1459,7 +1493,7 @@ export class App {
     if (this.limitReached) {
       sec.append(
         h('p', { class: 'banner', role: 'alert' },
-          `記録の上限（${MAX_DECISIONS.toLocaleString('ja-JP')}件）に達しました。新しい判断は受け付けません。設定→データ管理から書き出し・スキップの見直し、または「あとで観る」から外す操作ができます。古い記録は自動では消しません。`),
+          `記録の上限（${MAX_DECISIONS.toLocaleString('ja-JP')}件）に達しました。新しい判断は受け付けません。メニュー→データ管理から書き出し・スキップの見直し、または「あとで観る」から外す操作ができます。古い記録は自動では消しません。`),
       );
     }
 
@@ -1552,7 +1586,7 @@ export class App {
       h('div', { class: 'row' },
         h('button', { type: 'button', class: 'btn', 'data-lock': true, onclick: () => this.setScreen('shelf') }, 'あとで観る'),
         skipped > 0
-          ? h('button', { type: 'button', class: 'btn', 'data-lock': true, onclick: () => this.openSettings() }, 'スキップを見直す')
+          ? h('button', { type: 'button', class: 'btn', 'data-lock': true, onclick: () => this.openSettings('data') }, 'スキップを見直す')
           : null,
       ),
     );

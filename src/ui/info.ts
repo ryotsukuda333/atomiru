@@ -1,6 +1,6 @@
 // 案内dialog（お知らせ一覧・配信情報とクレジット・利用規約・プライバシーポリシー）。
 // 記録DBを使わないので、DBが使えない時もヘッダーの「お知らせ」から開ける。
-// 各ページはdialog内で切り替え、戻る（ページ履歴→設定）・閉じる・Escape・focus復帰を持つ。
+// 各ページはdialog内で切り替え、戻る（ページ履歴→メニュー）・閉じる・Escape・focus復帰を持つ。
 import type { FreshnessStatus } from '../domain/index';
 // CSPがimg-src 'self'（data:不可）なので、小さなSVGでもインライン化せず別ファイルとして同梱する。
 import tmdbLogo from '../assets/tmdb-attribution.svg?no-inline';
@@ -48,7 +48,7 @@ export const NOTICES: readonly Notice[] = [
     title: 'アトミルをリリースしました',
     body: [
       'アトミルをリリースしました。Netflixで配信されている可能性のある作品をカードで表示し、右へスワイプで「あとで観る」、左へスワイプで「スキップ」を記録できます。',
-      '記録はこの端末のブラウザー内だけに保存されます。ご意見・不具合のご連絡は、設定の「お問い合わせ（X）」からお寄せください。',
+      '記録はこの端末のブラウザー内だけに保存されます。ご意見・不具合のご連絡は、メニューの「お問い合わせ（X）」からお寄せください。',
     ],
   },
 ];
@@ -111,7 +111,7 @@ export interface InfoContext {
   readonly opener: HTMLElement;
   /** 開いた時点・ページ表示時点の配信情報。 */
   readonly getSource: () => SourceInfo;
-  /** 設定dialogから開いた場合。最初のページの「戻る」は設定へ戻り、「閉じる」は設定ごと閉じる。 */
+  /** メニューdialogから開いた場合。最初のページの「戻る」はメニューへ戻り、「閉じる」はメニューごと閉じる。 */
   readonly fromSettings?: boolean;
   readonly onCloseAll?: () => void;
   readonly now?: () => number;
@@ -284,7 +284,7 @@ function renderTerms(): HTMLElement[] {
     ),
     section(
       '5. 記録の管理',
-      h('p', {}, '記録はこの端末のブラウザー内だけに保存されます。ブラウザーのデータ削除等で失われることがあるため、必要に応じて設定からバックアップを書き出してください。'),
+      h('p', {}, '記録はこの端末のブラウザー内だけに保存されます。ブラウザーのデータ削除等で失われることがあるため、必要に応じてメニューの「データ管理」からバックアップを書き出してください。'),
     ),
     section(
       '6. 提供の変更・中断と免責',
@@ -318,7 +318,7 @@ function renderPrivacy(): HTMLElement[] {
     ),
     section(
       '2. バックアップと削除',
-      h('p', {}, '設定の「データ管理」から、記録をJSONファイルに書き出す・復元する・スキップを見直す・すべて消去することができます。書き出したファイルは端末に保存され、利用者が管理します。'),
+      h('p', {}, 'メニューの「データ管理」から、記録をJSONファイルに書き出す・復元する・スキップを見直す・すべて消去することができます。書き出したファイルは端末に保存され、利用者が管理します。'),
       h('p', {}, 'ブラウザーのサイトデータを削除した場合も、この端末の記録は消えます。'),
     ),
     section(
@@ -360,7 +360,7 @@ export function openInfo(ctx: InfoContext, first: InfoPage): HTMLDialogElement {
     title.textContent = INFO_PAGE_TITLES[page];
     const canBack = stack.length > 1 || ctx.fromSettings === true;
     backBtn.hidden = !canBack;
-    backBtn.textContent = stack.length > 1 ? `← ${INFO_PAGE_TITLES[stack[stack.length - 2]!]}に戻る` : '← 設定に戻る';
+    backBtn.textContent = stack.length > 1 ? `← ${INFO_PAGE_TITLES[stack[stack.length - 2]!]}に戻る` : '← メニューに戻る';
     const content =
       page === 'notices' ? renderNotices() : page === 'credits' ? renderCredits(ctx.getSource(), now()) : page === 'terms' ? renderTerms() : renderPrivacy();
     body.replaceChildren(...content);
@@ -397,7 +397,7 @@ export function openInfo(ctx: InfoContext, first: InfoPage): HTMLDialogElement {
     closeAll = ctx.fromSettings === true;
     dialog.close();
   });
-  // Escape: ページ履歴があれば1つ戻り、無ければ閉じる（設定から開いた場合は設定へ戻る）。
+  // Escape: ページ履歴があれば1つ戻り、無ければ閉じる（メニューから開いた場合はメニューへ戻る）。
   dialog.addEventListener('cancel', (e) => {
     if (stack.length > 1) {
       e.preventDefault();

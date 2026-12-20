@@ -101,8 +101,8 @@ test('shared: 初期の共通キャッシュ確認1回、その後100判断（Un
       await idle(page);
     }
     if (i === 60) {
-      await page.getByRole('button', { name: '設定', exact: true }).click();
-      await expect(page.getByRole('dialog', { name: '設定・データ管理' })).toBeVisible();
+      await page.getByRole('button', { name: 'メニュー', exact: true }).click();
+      await expect(page.getByRole('dialog', { name: 'メニュー' })).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(page.getByRole('dialog')).toHaveCount(0);
     }
@@ -361,7 +361,7 @@ const JST_MINUTE = new Intl.DateTimeFormat('ja-JP', {
   hour12: false,
 });
 const infoDialog = (p: Page, name: string): Locator => p.getByRole('dialog', { name, exact: true });
-const settingsDialog = (p: Page): Locator => p.getByRole('dialog', { name: '設定・データ管理' });
+const settingsDialog = (p: Page): Locator => p.getByRole('dialog', { name: 'メニュー' });
 const infoTitle = (p: Page): Locator => p.locator('#info-title');
 
 /** dialog内が横にはみ出さず、画面の高さに収まり、縦スクロールで末尾（著作権表示）まで届く。 */
@@ -386,7 +386,7 @@ async function expectDialogScrollable(dialog: Locator, where: string): Promise<v
   expect(await dialog.page().evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `${where}: 横はみ出し`).toBe(true);
 }
 
-test('shared: ヘッダーはアトミル＋お知らせ＋設定の1行、案内4画面（戻る/閉じる/Escape/focus/縦スクロール）とクレジット・TMDBロゴ、探す/詳細に配信元・更新日時なし', async ({
+test('shared: ヘッダーはアトミル＋お知らせ＋メニューの1行、案内4画面（戻る/閉じる/Escape/focus/縦スクロール）とクレジット・TMDBロゴ、探す/詳細に配信元・更新日時なし', async ({
   page,
   context,
 }, testInfo) => {
@@ -436,7 +436,11 @@ test('shared: ヘッダーはアトミル＋お知らせ＋設定の1行、案�
   // ---- ヘッダー: 360pxで1行（名称とボタンが同じ行、高さが増えない）。開発用・共通キャッシュの表示なし。
   const header = page.getByRole('banner');
   const noticesBtn = header.getByRole('button', { name: 'お知らせ', exact: true });
-  const settingsBtn = header.getByRole('button', { name: '設定', exact: true });
+  const settingsBtn = header.getByRole('button', { name: 'メニュー', exact: true });
+  // ロゴ（アトミル）は探すTOPへのボタン。右上は3本線のメニュー（歯車なし）。
+  await expect(header.getByRole('button', { name: 'アトミル', exact: true })).toBeVisible();
+  await expect(settingsBtn.locator('svg.icon-menu')).toHaveCount(1);
+  await expect(header.locator('.icon-gear')).toHaveCount(0);
   // 見出しはテキストの無いロゴ画像（名称はalt）。読み上げ名で確認する。
   await expect(header.getByRole('heading', { level: 1 })).toHaveAccessibleName('アトミル');
   await expect(noticesBtn).toBeVisible();
@@ -449,9 +453,9 @@ test('shared: ヘッダーはアトミル＋お知らせ＋設定の1行、案�
     const nb = (await noticesBtn.boundingBox())!;
     const sb = (await settingsBtn.boundingBox())!;
     expect(hb.height, 'ヘッダーの高さ（1行）').toBeLessThanOrEqual(64);
-    expect(Math.abs(nb.y - sb.y), 'お知らせと設定が同じ行').toBeLessThan(2);
+    expect(Math.abs(nb.y - sb.y), 'お知らせとメニューが同じ行').toBeLessThan(2);
     expect(h1.y + h1.height, '名称がボタンと同じ行').toBeLessThanOrEqual(nb.y + nb.height + 1);
-    expect(sb.x + sb.width, '設定が画面内').toBeLessThanOrEqual(360);
+    expect(sb.x + sb.width, 'メニューが画面内').toBeLessThanOrEqual(360);
   }
 
   // ---- 探す: 配信元・更新日時・遅れの文言を出さない。
@@ -512,12 +516,16 @@ test('shared: ヘッダーはアトミル＋お知らせ＋設定の1行、案�
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(noticesBtn).toBeFocused();
 
-  // ---- 設定→配信情報・クレジット: 実際の最新版取得時刻（JST）と鮮度、提供元、TMDBロゴ（同梱・CSP self）と文言。
+  // ---- メニュー→配信情報・クレジット: 実際の最新版取得時刻（JST）と鮮度、提供元、TMDBロゴ（同梱・CSP self）と文言。
   await settingsBtn.click();
   const settings = settingsDialog(page);
   await expect(settings).toBeVisible();
   await expect(settings).not.toContainText('予定');
   await expect(settings).not.toContainText('開発段階');
+  // メニューは項目一覧（データ管理・案内・問い合わせ）。データ操作は「データ管理」画面にだけある。
+  await expect(settings.getByRole('button', { name: 'データ管理', exact: true })).toBeVisible();
+  await expect(settings.locator('[data-fid="contact"]')).toBeVisible();
+  await expect(settings.getByRole('button', { name: 'JSONに書き出す' })).toBeHidden();
   const creditsLink = settings.getByRole('button', { name: '配信情報・クレジット', exact: true });
   await creditsLink.click();
   const credits = infoDialog(page, '配信情報・クレジット');
@@ -553,14 +561,14 @@ test('shared: ヘッダーはアトミル＋お知らせ＋設定の1行、案�
     await expect(a).toHaveAttribute('href', /^https:\/\//);
   }
   await expectDialogScrollable(credits, '配信情報・クレジット');
-  // 設定から開いた最初のページ: Escapeで設定へ戻り、開いたボタンへfocus。
-  await expect(credits.getByRole('button', { name: '← 設定に戻る' })).toBeVisible();
+  // メニューから開いた最初のページ: Escapeでメニューへ戻り、開いたボタンへfocus。
+  await expect(credits.getByRole('button', { name: '← メニューに戻る' })).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(credits).toHaveCount(0);
   await expect(settings).toBeVisible();
   await expect(creditsLink).toBeFocused();
 
-  // ---- 設定→利用規約: 「← 設定に戻る」で設定へ、もう一度開いて「閉じる」で設定ごと閉じ、設定ボタンへfocus。
+  // ---- メニュー→利用規約: 「← メニューに戻る」でメニューへ、もう一度開いて「閉じる」でメニューごと閉じ、メニューボタンへfocus。
   const termsLink = settings.getByRole('button', { name: '利用規約', exact: true });
   await termsLink.click();
   await expect(terms).toBeVisible();
@@ -572,7 +580,7 @@ test('shared: ヘッダーはアトミル＋お知らせ＋設定の1行、案�
     await expect(terms).toContainText(t);
   }
   await expectDialogScrollable(terms, '利用規約');
-  await terms.getByRole('button', { name: '← 設定に戻る' }).click();
+  await terms.getByRole('button', { name: '← メニューに戻る' }).click();
   await expect(terms).toHaveCount(0);
   await expect(termsLink).toBeFocused();
   await settings.getByRole('button', { name: 'お知らせ', exact: true }).click();

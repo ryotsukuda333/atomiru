@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import infoSource from '../src/ui/info.ts?raw';
 import appSource from '../src/ui/app.ts?raw';
+import settingsSource from '../src/ui/settings.ts?raw';
+import iconsSource from '../src/ui/icons.ts?raw';
 
 const stylesCss = readFileSync(fileURLToPath(new URL('../src/styles.css', import.meta.url)), 'utf8');
 
@@ -44,7 +46,7 @@ describe('問い合わせ先・利用規約等', () => {
     expect(fn).toContain('新しいタブ');
   });
 
-  it('設定の「このアプリについて」に問い合わせリンクを直接置く（案内ページを経由しない）', () => {
+  it('メニューの項目一覧に問い合わせリンクを直接置く（案内ページを経由しない）', () => {
     expect(appSource).toMatch(/openSettings\(\{[\s\S]*?\}\);\s*this\.addSettingsContact\(\);/);
     expect(appSource).toContain(".settings-links');");
     expect(appSource).toContain("contactLink('btn settings-link settings-contact')");
@@ -58,6 +60,51 @@ describe('問い合わせ先・利用規約等', () => {
     expect(infoSource).not.toMatch(/ドラフト|草案|draftBadge/);
     expect(stylesCss).not.toContain('.draft-badge');
     expect(infoSource).toContain('お問い合わせ先のXなど外部サイトへのリンクを押したときだけ');
+  });
+});
+
+describe('ナビゲーション: ロゴで探すTOP・メニュー・データ管理画面（T68）', () => {
+  it('ヘッダーのロゴはボタン（クリック/Enter）で goHome を呼び、名前は「アトミル」のまま', () => {
+    expect(appSource).toMatch(/h\(\s*'button',\s*\{ type: 'button', class: 'logo-button'[^}]*onclick: \(\) => this\.goHome\(\) \},\s*h\('img', \{ src: '\/brand\/atomiru\.svg', alt: 'アトミル'/);
+    expect(stylesCss).toMatch(/\.logo-button:focus-visible \{[^}]*outline:/);
+  });
+
+  it('goHome は処理中なら何もせず、探す・種類すべて・ジャンル解除・先頭スクロール。記録は変更しない', () => {
+    const fn = appSource.match(/private goHome\(\): void \{[\s\S]*?\n  \}\n/)![0];
+    expect(fn).toMatch(/if \(this\.busy\) return;/);
+    expect(fn).toContain("this.screen = 'discover';");
+    expect(fn).toContain('this.genre = NO_GENRE;');
+    expect(fn).toContain("this.changeFilter('all')");
+    expect(fn).toContain('window.scrollTo(0, 0);');
+    expect(fn).not.toMatch(/storage\.(clear|reset|put|delete|apply|save|skip)/i);
+  });
+
+  it('右上はハンバーガー（3本線）の「メニュー」。歯車・「設定」ラベルは残さない', () => {
+    expect(iconsSource).toContain("menu: [['path', { d: 'M4 6h16M4 12h16M4 18h16' }]]");
+    expect(iconsSource).not.toMatch(/gear/);
+    expect(appSource).toContain("'aria-label': 'メニュー', title: 'メニュー'");
+    expect(appSource).toContain("icon('menu')");
+    expect(appSource).not.toContain("'aria-label': '設定'");
+    expect(appSource + infoSource + settingsSource).not.toMatch(/設定→データ管理|← 設定に戻る|設定・データ管理|設定の「/);
+  });
+
+  it('メニューは項目一覧（データ管理＋案内）で、データ管理は同じdialog内の独立画面（戻る・Escape・ロック）', () => {
+    expect(settingsSource).toContain("h('h2', { id: 'settings-title' }, 'メニュー')");
+    expect(settingsSource).toMatch(/'data-menu-item': 'data' \}, 'データ管理'\)/);
+    expect(settingsSource).toContain("'← メニューに戻る'");
+    expect(settingsSource).toMatch(/'data-screen': 'data'[^)]*hidden: true/);
+    // 書き出し・復元・見直し・消去はデータ管理画面にだけ置く。
+    const data = settingsSource.slice(settingsSource.indexOf("const dataScreen"), settingsSource.indexOf('const onData'));
+    for (const el of ['exportBtn', 'fileInput', 'resetBtn', 'clearBtn', 'work']) expect(data).toContain(el);
+    const menu = settingsSource.slice(settingsSource.indexOf('const menuScreen'), settingsSource.indexOf('const backBtn'));
+    for (const el of ['exportBtn', 'fileInput', 'resetBtn', 'clearBtn']) expect(menu).not.toContain(el);
+    // Escape: 処理中は閉じない→確認を閉じる→データ管理ならメニューへ。
+    const cancel = settingsSource.match(/addEventListener\('cancel'[\s\S]*?\n {2}\}\);/)![0];
+    expect(cancel.indexOf('ctx.isBusy()')).toBeLessThan(cancel.indexOf('work.firstChild'));
+    expect(cancel.indexOf('work.firstChild')).toBeLessThan(cancel.indexOf('showMenu()'));
+    expect(settingsSource).toMatch(/'data-dlock': true, 'data-menu-item'/);
+    expect(appSource).toContain("this.openSettings('data') }, 'スキップを見直す')");
+    expect(infoSource).toContain("'← メニューに戻る'");
   });
 });
 

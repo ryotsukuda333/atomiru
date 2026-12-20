@@ -156,6 +156,23 @@ a {
   aspect-ratio: 1040 / 256;
 }
 
+/* ロゴのボタン（探すTOPへ）。見た目はロゴのまま、focus-visibleで輪郭を出す。 */
+.logo-button {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.logo-button:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
 .dev-notice {
   display: inline-block;
   margin-top: 1px;
@@ -1994,7 +2011,20 @@ dialog section p {
   outline: none;
 }
 
-/* 設定内の案内ページへの入口 */
+/* メニュー内の画面切替（項目一覧 / データ管理）。hiddenの画面は確実に非表示。 */
+dialog section[data-screen][hidden] {
+  display: none;
+}
+
+.data-back {
+  margin-bottom: 10px;
+}
+
+#data-title:focus {
+  outline: none;
+}
+
+/* メニュー内の項目一覧（データ管理・案内ページ・問い合わせ） */
 .settings-links {
   display: flex;
   flex-wrap: wrap;

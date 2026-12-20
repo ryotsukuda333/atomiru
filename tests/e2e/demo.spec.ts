@@ -116,8 +116,8 @@ async function discoverCounts(p: Page): Promise<{ total: number; remaining: numb
   return { total: n(m[1]!), remaining: n(m[2]!), scope: m[3] ?? null };
 }
 const shelfItems = (p: Page): Locator => p.locator('section.shelf').getByRole('list').getByRole('listitem');
-const settingsButton = (p: Page): Locator => p.getByRole('button', { name: '設定', exact: true });
-const settingsDialog = (p: Page): Locator => p.getByRole('dialog', { name: '設定・データ管理' });
+const settingsButton = (p: Page): Locator => p.getByRole('button', { name: 'メニュー', exact: true });
+const settingsDialog = (p: Page): Locator => p.getByRole('dialog', { name: 'メニュー' });
 // 折りたたみ中の「続きを表示」はキーボード/スクリーンリーダー向け（視覚的には隠し、focus-visible時だけ表示）。
 // はみ出しが無いカードではhidden（アクセシビリティツリーに無い）なので、有無はcountで見る。
 const expandButton = (p: Page): Locator => p.getByRole('button', { name: '続きを表示' });
@@ -241,6 +241,14 @@ async function openSettings(p: Page): Promise<Locator> {
   await settingsButton(p).click();
   const d = settingsDialog(p);
   await expect(d).toBeVisible();
+  return d;
+}
+
+/** メニュー→「データ管理」（同じdialog内の独立画面）。 */
+async function openDataManagement(p: Page): Promise<Locator> {
+  const d = await openSettings(p);
+  await d.getByRole('button', { name: 'データ管理', exact: true }).click();
+  await expect(d.getByRole('heading', { name: 'データ管理' })).toBeFocused();
   return d;
 }
 
@@ -390,7 +398,7 @@ test.describe('架空デモ: 判断と棚', () => {
     expect(tally.key).toBeGreaterThanOrEqual(15);
 
     const total = saved + skipped;
-    const dialog = await openSettings(page);
+    const dialog = await openDataManagement(page);
     await expect(dialog.getByText(/^現在の記録:/)).toHaveText(
       `現在の記録: あとで観る ${saved}件・スキップ ${skipped}件（合計 ${total} / 20,000件）`,
     );
@@ -494,6 +502,42 @@ test.describe('架空デモ: 判断と棚', () => {
     await expect(shelfItems(page).filter({ hasText: t(picked.animeMovie) }).locator('.shelf-meta')).toHaveText('映画・アニメ');
     await expect(page.locator('section.shelf .lead')).toContainText('4作品');
     await expect(page.locator('section.shelf .lead')).toContainText('表示中 2作品');
+  });
+
+  test('ヘッダーのアトミル（クリック/Enter）で探すTOPへ: 種類すべて・ジャンル解除・先頭。記録は保持', async ({ page }) => {
+    await openApp(page);
+    await decide(page, 'save');
+    await decide(page, 'skip');
+    const before = await readDecisions(page);
+    const logo = page.getByRole('banner').getByRole('button', { name: 'アトミル', exact: true });
+    await expect(page.getByRole('banner').getByRole('heading', { level: 1 })).toHaveAccessibleName('アトミル');
+
+    // 棚・種類=映画 → クリックで探すTOP（すべて）。
+    await shelfTab(page).click();
+    await setFilter(page, '映画');
+    await logo.click();
+    await idle(page);
+    await expect(page.locator('section.discover')).toBeVisible();
+    await expect(filterRadio(page, 'すべて')).toBeChecked();
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
+
+    // 探す・種類=アニメ・ジャンル選択・下へスクロール → Enterで解除して先頭へ。
+    await setFilter(page, 'アニメ');
+    const select = page.locator('.genre-select');
+    const genre = await select.locator('option').nth(1).getAttribute('value');
+    if (genre) {
+      await select.selectOption(genre);
+      await idle(page);
+      await expect(page.locator('.genre-field.chosen')).toHaveCount(1);
+    }
+    await page.evaluate(() => window.scrollTo(0, 400));
+    await logo.focus();
+    await page.keyboard.press('Enter');
+    await idle(page);
+    await expect(filterRadio(page, 'すべて')).toBeChecked();
+    await expect(page.locator('.genre-field.chosen')).toHaveCount(0);
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
+    expect(await readDecisions(page)).toEqual(before);
   });
 
   test('棚から外す→Undo、詳細のEscape/フォーカス復帰', async ({ page }) => {
@@ -799,7 +843,7 @@ test.describe('架空デモ: バックアップ', () => {
     expect(original).toHaveLength(6);
 
     // 書き出し（ファイルはtest-results配下の一時領域だけ。Git追跡外）
-    let dialog = await openSettings(page);
+    let dialog = await openDataManagement(page);
     const status = dialog.getByRole('status');
     const [download] = await Promise.all([
       page.waitForEvent('download'),
@@ -844,7 +888,7 @@ test.describe('架空デモ: バックアップ', () => {
     await decide(page, 'save');
     await decide(page, 'skip');
     expect(await readDecisions(page)).toHaveLength(8);
-    dialog = await openSettings(page);
+    dialog = await openDataManagement(page);
     await dialog.getByLabel('バックアップから復元（JSON・5MBまで）').setInputFiles(backupPath);
     await dialog.getByRole('button', { name: '全置換…' }).click();
     await dialog.getByRole('button', { name: '置き換える' }).click();
@@ -934,7 +978,7 @@ test.describe('架空デモ: キー操作とアクセシビリティ', () => {
     await idle(page);
     expect(await total()).toBe(n);
 
-    // dialog内の矢印は判断しない。Escapeで閉じ、設定ボタンへ戻る。
+    // dialog内の矢印は判断しない。Escapeで閉じ、メニューボタンへ戻る。
     const dialog = await openSettings(page);
     await page.keyboard.press('ArrowRight');
     await page.keyboard.press('ArrowLeft');
@@ -943,14 +987,22 @@ test.describe('架空デモ: キー操作とアクセシビリティ', () => {
     await expect(dialog).toHaveCount(0);
     await expect(settingsButton(page)).toBeFocused();
 
-    // 確認パネル表示中のEscapeは確認だけを閉じる。
-    const d2 = await openSettings(page);
+    // 確認パネル表示中のEscapeは確認だけを閉じ、次のEscapeでデータ管理→メニュー、その次で閉じる。
+    const d2 = await openDataManagement(page);
     await d2.getByRole('button', { name: 'すべての記録を消去…' }).click();
     await expect(d2.getByRole('button', { name: 'キャンセル' })).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(d2.getByRole('button', { name: '消去する' })).toHaveCount(0);
     await expect(d2).toBeVisible();
-    await expect(d2.getByRole('button', { name: '閉じる' })).toBeFocused();
+    await expect(d2.getByRole('heading', { name: 'データ管理' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(d2).toBeVisible();
+    await expect(d2.getByRole('button', { name: 'JSONに書き出す' })).toBeHidden();
+    await expect(d2.getByRole('button', { name: 'データ管理', exact: true })).toBeFocused();
+    // 「← メニューに戻る」でも戻れる。
+    await d2.getByRole('button', { name: 'データ管理', exact: true }).click();
+    await d2.getByRole('button', { name: '← メニューに戻る' }).click();
+    await expect(d2.getByRole('button', { name: 'データ管理', exact: true })).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(d2).toHaveCount(0);
     await expect(settingsButton(page)).toBeFocused();

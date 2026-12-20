@@ -1,4 +1,5 @@
-// 設定/データ管理dialog。常設タブにはしない。Escape・閉じる・focus復帰を持つ。
+// メニューdialog（項目一覧）と、その中で切り替えるデータ管理画面（書き出し・復元・見直し・消去）。
+// 常設タブにはしない。戻る・閉じる・Escape・focus復帰・確認・処理中ロックを持つ。
 import {
   applyRestore,
   checkBackupFileSize,
@@ -23,6 +24,8 @@ export interface SettingsContext {
   readonly onDataChanged: (message: string) => Promise<void>;
   /** 案内ページを設定の上に開く。opener=戻り先、closeSettings=「閉じる」で設定ごと閉じる。 */
   readonly openInfo: (page: InfoPage, opener: HTMLElement, closeSettings: () => void) => void;
+  /** 最初に表示する画面（既定はメニューの項目一覧）。 */
+  readonly initial?: 'menu' | 'data';
 }
 
 const INFO_PAGES: readonly InfoPage[] = ['notices', 'credits', 'terms', 'privacy'];
@@ -224,37 +227,68 @@ export function openSettings(ctx: SettingsContext): void {
       clearBtn);
   });
 
+  // --- 画面: メニュー（項目一覧） / データ管理（独立した1画面）。同じdialog内でhiddenを切り替える。 ---
+  const dataBtn = h('button', { type: 'button', class: 'btn settings-link', 'data-dlock': true, 'data-menu-item': 'data' }, 'データ管理');
+  const menuScreen = h('section', { class: 'menu-screen', 'data-screen': 'menu', 'aria-labelledby': 'about-title' },
+    h('h3', { id: 'about-title' }, 'このアプリについて'),
+    h('p', {}, '非公式・非商用のアプリです。Netflix・TMDB・JustWatchとは関係がなく、Netflixのマイリストとも連携しません。'),
+    ctx.isDemo ? h('p', { class: 'warn' }, '現在は架空デモデータだけを表示しています。作品名・あらすじ・画像は実在の作品や配信情報ではありません。') : null,
+    h('ul', { class: 'settings-links' },
+      h('li', {}, dataBtn),
+      ...INFO_PAGES.map((p) => {
+        const btn = h('button', { type: 'button', class: 'btn settings-link', 'data-info-page': p }, INFO_PAGE_TITLES[p]);
+        btn.addEventListener('click', () => {
+          if (ctx.isBusy()) return;
+          ctx.openInfo(p, btn, () => dialog.close());
+        });
+        return h('li', {}, btn);
+      }),
+    ),
+  );
+  const backBtn = h('button', { type: 'button', class: 'btn data-back', 'data-dlock': true }, '← メニューに戻る');
+  const dataTitle = h('h3', { id: 'data-title', tabindex: -1 }, 'データ管理');
+  const dataScreen = h('section', { class: 'data-screen', 'data-screen': 'data', 'aria-labelledby': 'data-title', hidden: true },
+    backBtn,
+    dataTitle,
+    h('p', {}, '記録はこのブラウザー内だけに保存されます。ログイン・同期はありません。ブラウザーのデータを消すと記録も消えます。'),
+    countsLine,
+    h('div', { class: 'stack' },
+      exportBtn,
+      h('label', { for: 'restore-file', class: 'file-label' }, 'バックアップから復元（JSON・5MBまで）'),
+      fileInput,
+      resetBtn,
+      clearBtn,
+    ),
+    work,
+  );
+  const onData = (): boolean => !dataScreen.hidden;
+  const showData = (): void => {
+    if (ctx.isBusy()) return;
+    updateCounts();
+    menuScreen.hidden = true;
+    dataScreen.hidden = false;
+    dialog.dataset['screen'] = 'data';
+    dialog.scrollTop = 0;
+    dataTitle.focus();
+  };
+  const showMenu = (): void => {
+    if (ctx.isBusy()) return;
+    work.replaceChildren();
+    dataScreen.hidden = true;
+    menuScreen.hidden = false;
+    dialog.dataset['screen'] = 'menu';
+    dialog.scrollTop = 0;
+    dataBtn.focus();
+  };
+  dataBtn.addEventListener('click', showData);
+  backBtn.addEventListener('click', showMenu);
+
+  dialog.dataset['screen'] = 'menu';
   dialog.append(
-    h('div', { class: 'dialog-head' }, h('h2', { id: 'settings-title' }, '設定・データ管理'), closeBtn),
+    h('div', { class: 'dialog-head' }, h('h2', { id: 'settings-title' }, 'メニュー'), closeBtn),
     status,
-    h('section', { 'aria-labelledby': 'about-title' },
-      h('h3', { id: 'about-title' }, 'このアプリについて'),
-      h('p', {}, '非公式・非商用のアプリです。Netflix・TMDB・JustWatchとは関係がなく、Netflixのマイリストとも連携しません。'),
-      ctx.isDemo ? h('p', { class: 'warn' }, '現在は架空デモデータだけを表示しています。作品名・あらすじ・画像は実在の作品や配信情報ではありません。') : null,
-      h('ul', { class: 'settings-links' },
-        ...INFO_PAGES.map((p) => {
-          const btn = h('button', { type: 'button', class: 'btn settings-link', 'data-info-page': p }, INFO_PAGE_TITLES[p]);
-          btn.addEventListener('click', () => {
-            if (ctx.isBusy()) return;
-            ctx.openInfo(p, btn, () => dialog.close());
-          });
-          return h('li', {}, btn);
-        }),
-      ),
-    ),
-    h('section', { 'aria-labelledby': 'data-title' },
-      h('h3', { id: 'data-title' }, 'データ管理'),
-      h('p', {}, '記録はこのブラウザー内だけに保存されます。ログイン・同期はありません。ブラウザーのデータを消すと記録も消えます。'),
-      countsLine,
-      h('div', { class: 'stack' },
-        exportBtn,
-        h('label', { for: 'restore-file', class: 'file-label' }, 'バックアップから復元（JSON・5MBまで）'),
-        fileInput,
-        resetBtn,
-        clearBtn,
-      ),
-      work,
-    ),
+    menuScreen,
+    dataScreen,
   );
 
   const close = (): void => {
@@ -263,15 +297,20 @@ export function openSettings(ctx: SettingsContext): void {
   };
   closeBtn.addEventListener('click', close);
   dialog.addEventListener('cancel', (e) => {
-    // Escape。処理中は閉じない。確認パネル表示中は先に確認を閉じる。
+    // Escape。処理中は閉じない。確認・復元の確認表示中は先にそれを閉じ、データ管理ではメニューへ戻る。
     if (ctx.isBusy()) {
       e.preventDefault();
       return;
     }
-    if (work.querySelector('.confirm')) {
+    if (work.firstChild) {
       e.preventDefault();
       work.replaceChildren();
-      closeBtn.focus();
+      dataTitle.focus();
+      return;
+    }
+    if (onData()) {
+      e.preventDefault();
+      showMenu();
     }
   });
   dialog.addEventListener('close', () => {
@@ -280,5 +319,6 @@ export function openSettings(ctx: SettingsContext): void {
   });
   document.body.append(dialog);
   dialog.showModal();
-  closeBtn.focus();
+  if (ctx.initial === 'data') showData();
+  else closeBtn.focus();
 }
