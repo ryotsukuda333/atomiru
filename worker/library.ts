@@ -132,6 +132,8 @@ export interface LibraryPort {
   ): void;
   /** 短期側で確認した作品をキューから外す（failedに含むkeyは失敗打ち切りとして記録）。 */
   markChecked(keys: readonly string[], now: number, failed?: ReadonlySet<string>): void;
+  /** 任意。Cron用: 未確認キューの件数（capで打ち切り。読取りは最大cap行・書込みなし）。 */
+  pendingCount?(cap: number): number;
   /** 任意。Cron用: 前回から1時間以上（初回はすぐ）なら集計してメタへ保存。集計したらtrue。 */
   refreshStats?(now: number): boolean;
   /**
@@ -534,6 +536,14 @@ export class SqliteLibrary implements LibraryPort {
       this.setMeta('count', String(Math.max(0, countBefore - seqs.length)));
       return seqs.length;
     });
+  }
+
+  pendingCount(cap: number): number {
+    if (!Number.isSafeInteger(cap) || cap < 1) throw new Error('invalid cap');
+    this.init();
+    const n = this.sql.exec(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${LIBRARY_QUEUE_TABLE} LIMIT ?)`, cap).toArray()[0]?.['n'];
+    if (!Number.isSafeInteger(n) || (n as number) < 0) throw new Error('invalid count');
+    return n as number;
   }
 
   nextEnrich(

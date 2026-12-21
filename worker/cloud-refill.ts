@@ -5,7 +5,7 @@
 // 各Discoverの直前にtransactionで予約する（返却なし・自動再試行なし）。通常枠は全ユーザー共通で
 // NORMAL_DAILY_LIMIT（600/JST日）。カタログの期限当日は初回ジョブ用に未使用NORMAL_JOB_LIMIT（18）だけ残す。
 // 直列化・同一version要求の合流はこのクラスのインスタンス（=単一DO）内で行う。
-// 5分ごとのCronはDiscover最大2回だけ。旧Cronの新規先頭1作品の複合照会（単社+予告）は廃止し、
+// 5分ごとのCronはDiscover 1〜2回だけ（長期DBの未確認件数で自動配分: cronDiscoverPages）。旧Cronの新規先頭1作品の複合照会（単社+予告）は廃止し、
 // 照会ロジック（createSoleLookup）は毎5分の予告付与（enrich、独立11520/JST日枠。旧DayRecord.soleも合算）で使う。
 // 1枠の付与件数はDO SQLiteの書込行の実測予算（row-budget.ts）で0〜ENRICH_MAX_PER_RUN件。計測なしは既定のENRICH_PER_RUN件。
 import { toJstDate } from '../src/domain/time';
@@ -61,6 +61,26 @@ export function manualDayKey(date: string): string {
 }
 /** Cron 1枠あたりの新規補充Discover上限（288枠×2=576/JST日）。 */
 export const CRON_DISCOVER_PER_SLOT = 2;
+/** 未確認がこの件数以下なら毎枠2ページ。 */
+export const BACKLOG_LOW = 20;
+/** 未確認がこの件数以下（BACKLOG_LOW超）なら1と2を交互。 */
+export const BACKLOG_MID = 100;
+/** 未確認がこの件数以下（BACKLOG_MID超）なら4枠に1回だけ2ページ。超えたら毎枠1ページ。 */
+export const BACKLOG_HIGH = 500;
+/** 未確認件数の数え上げ上限（これ以上は区別しない）。 */
+export const BACKLOG_COUNT_CAP = BACKLOG_HIGH + 1;
+
+/**
+ * 詳細未確認の件数とCron 5分枠の番号から、この枠の新規Discoverページ数（1か2）を決める。
+ * 減らした分の書込行は、row-budget.tsの実測予算を通じてそのまま詳細確認へ回る。件数不明・不正は1。
+ */
+export function cronDiscoverPages(pending: number | null, slot: number): 1 | 2 {
+  if (pending === null || !Number.isSafeInteger(pending) || pending < 0 || !Number.isSafeInteger(slot) || slot < 0) return 1;
+  if (pending <= BACKLOG_LOW) return 2;
+  if (pending <= BACKLOG_MID) return slot % 2 === 0 ? 2 : 1;
+  if (pending <= BACKLOG_HIGH) return slot % 4 === 0 ? 2 : 1;
+  return 1;
+}
 /** 最後に新規補充を始めたCron 5分枠の番号（重複Cronの永続抑止）。 */
 export const REFILL_LAST_SLOT_KEY = 'refill:lastSlot';
 /** このJST時刻以降のCronは手動分の取り置きを解いて余りを使う（22時台・23時台）。 */
@@ -340,7 +360,7 @@ export class CloudRefill {
     version: string,
     filter: Filter,
     genreId?: number | null,
-    opts: { readonly reserveNormal?: number; readonly cron?: boolean; readonly dbOnly?: boolean; readonly maxDiscover?: number } = {},
+    opts: { readonly reserveNormal?: number; readonly cron?: boolean; readonly dbOnly?: boolean; readonly maxDiscover?: number; readonly cronSlot?: number } = {},
   ): Promise<RefillReply> {
     if (!isValidRefillVersion(version) || !isRefillFilter(filter)) return Promise.resolve({ status: 400, error: 'invalid_request' });
     if (genreId != null && !isRefillGenreFor(genreId, filter)) return Promise.resolve({ status: 400, error: 'invalid_genre' });
@@ -352,7 +372,7 @@ export class CloudRefill {
     const existing = cron ? undefined : this.inflight.get(version);
     if (existing !== undefined) return existing;
     const p = this.chain
-      .then(() => this.run(version, filter, genre, reserve, cron, opts.dbOnly === true && cron, opts.maxDiscover))
+      .then(() => this.run(version, filter, genre, reserve, cron, opts.dbOnly === true && cron, opts.maxDiscover, opts.cronSlot))
       .catch((): RefillReply => ({ status: 503, error: 'refill_unavailable', retryAfterSec: 60 }));
     this.chain = p;
     // 取り置き付き（Cron）の処理には手動要求を合流させない（手動が取り置き分の429を受けないため）。
@@ -443,6 +463,7 @@ export class CloudRefill {
     if (!Number.isFinite(now)) return { kind: 'skip', reason: 'clock' };
     // 枠番号付き（毎5分Cron）は同じ5分枠（またはそれ以前）の重複を永続的に抑止し、UTC分35以外は長期DBだけに保存する。
     let dbOnly = false;
+    let cronSlot: number | undefined;
     if (scheduledTimeMs !== undefined) {
       if (!Number.isSafeInteger(scheduledTimeMs) || Math.abs(now - scheduledTimeMs) > DAY_MS) return { kind: 'skip', reason: 'clock' };
       const slot = Math.floor(scheduledTimeMs / CRON_SLOT_MS);
@@ -454,6 +475,7 @@ export class CloudRefill {
       });
       if (dup) return { kind: 'skip', reason: 'duplicate' };
       dbOnly = !isKvPublishSlot(scheduledTimeMs);
+      cronSlot = slot;
     }
     // 書込行の大幅な赤字: この枠は新規補充もしない（上流0・DB書込みなし。枠番号だけ消費）。
     if (opts.allowDiscover === false) return { kind: 'skip', reason: 'row_budget' };
@@ -503,10 +525,24 @@ export class CloudRefill {
       reserveNormal: reserve,
       cron: true,
       dbOnly,
-      maxDiscover: CRON_DISCOVER_PER_SLOT,
+      maxDiscover: this.discoverPages(cronSlot),
+      ...(cronSlot !== undefined ? { cronSlot } : {}),
     });
     if (reply.status === 200 && reply.body !== undefined) this.syncLibrary(reply.body);
     return { kind: 'refill', reply };
+  }
+
+  /** この枠のDiscover上限。枠時刻なし（旧Worker）・長期DBなしは従来の2、件数の取得失敗は1。 */
+  private discoverPages(slot: number | undefined): number {
+    const lib = this.deps.library;
+    if (slot === undefined || lib === undefined) return CRON_DISCOVER_PER_SLOT;
+    let pending: number | null = null;
+    try {
+      pending = lib.pendingCount?.(BACKLOG_COUNT_CAP) ?? null;
+    } catch {
+      pending = null;
+    }
+    return cronDiscoverPages(pending, slot);
   }
 
   private async run(
@@ -517,6 +553,7 @@ export class CloudRefill {
     cron: boolean,
     dbOnly = false,
     maxDiscover?: number,
+    cronSlot?: number,
   ): Promise<RefillReply> {
     const { store } = this.deps;
     const start = this.deps.now();
@@ -665,7 +702,7 @@ export class CloudRefill {
       discover,
       ...(maxDiscover !== undefined ? { maxDiscover } : {}),
       // Cronは重複の少ないmovie/tvを優先し、片方が終端なら残りとアニメへ進む。
-      ...(cron ? { preferPrimary: true } : {}),
+      ...(cron ? { preferPrimary: true, ...(cronSlot !== undefined ? { cronSlot } : {}) } : {}),
     });
 
     // 正規化した全作品を1000件/1MiBの切捨て前に長期DBへ（実取得時刻。既存作品の再発見は時刻だけ進む）。

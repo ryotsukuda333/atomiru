@@ -194,6 +194,12 @@ export interface RefillInput {
    */
   readonly preferPrimary?: boolean;
   /**
+   * 任意（preferPrimary時だけ）。Cron 5分枠の番号。1枠1ページでも偏らないように使う:
+   * - movie/tvのページが同点なら先に取る方を1時間（12枠）ごとに入れ替える（毎時の公開枠が片方に固定されない）。
+   * - 片方が終端で1ページだけの枠は、残りの一般枠とアニメ枠の優先を4枠ごとに入れ替える。
+   */
+  readonly cronSlot?: number;
+  /**
    * 任意。Discoverが全て成功し新規追加があったとき、新規の先頭1作品だけに1回呼ぶ（予約は呼出し側）。
    * 単社ならそのキー、それ以外（省略・失敗・予約不可）はnull。例外もnull扱い。既存作品には呼ばない。
    * 複合照会では単社判定と公式予告を独立に返せる（片方null・不正でも他方は付与）。
@@ -257,6 +263,20 @@ function pickSlot(cursors: Record<SlotName, SlotCursor>, slots: readonly SlotNam
   return best;
 }
 
+/** Cron用: この回で使用の少ない枠→groupsの前の組→次ページが小さい枠→並び順、の順に選ぶ。 */
+function pickBalanced(
+  cursors: Record<SlotName, SlotCursor>,
+  groups: readonly (readonly SlotName[])[],
+  used: ReadonlyMap<SlotName, number>,
+): SlotName | null {
+  const uses = (s: SlotName): number => used.get(s) ?? 0;
+  const live = groups.flatMap((slots, group) =>
+    slots.filter((s) => !cursors[s].done && cursors[s].nextPage <= MAX_SLOT_PAGE).map((slot) => ({ slot, group })),
+  );
+  live.sort((a, b) => uses(a.slot) - uses(b.slot) || a.group - b.group || cursors[a.slot].nextPage - cursors[b.slot].nextPage);
+  return live[0]?.slot ?? null;
+}
+
 export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
   const { base, filter } = input;
   const cursors: Record<SlotName, SlotCursor> = { ...input.cursors };
@@ -290,9 +310,18 @@ export async function refillCatalog(input: RefillInput): Promise<RefillResult> {
   const md = input.maxDiscover;
   const maxDiscover = typeof md === 'number' && Number.isSafeInteger(md) ? Math.min(Math.max(md, 1), MAX_DISCOVER_PER_REFILL) : MAX_DISCOVER_PER_REFILL;
   const live = (s: SlotName): boolean => !cursors[s].done && cursors[s].nextPage <= MAX_SLOT_PAGE;
+  const balanced = input.preferPrimary === true && genre === undefined && filter === 'all';
+  const cs = input.cronSlot;
+  const cronSlot = typeof cs === 'number' && Number.isSafeInteger(cs) && cs >= 0 ? cs : 0;
+  const general: readonly SlotName[] = Math.floor(cronSlot / 12) % 2 === 1 ? ['tv', 'movie'] : ['movie', 'tv'];
+  const animes: readonly SlotName[] = ['animeMovie', 'animeTv'];
+  // 1ページだけの枠で一般枠が常に先だとアニメが進まないため、4枠ごとに優先を替える（1/2ページの周期と重ならない）。
+  const animeFirst = maxDiscover === 1 && Math.floor(cronSlot / 4) % 2 === 1;
   while (calls < maxDiscover) {
-    const primaryOnly = input.preferPrimary === true && genre === undefined && filter === 'all' && live('movie') && live('tv');
-    const slot = pickSlot(cursors, primaryOnly ? ['movie', 'tv'] : slots, used);
+    const primaryOnly = balanced && live('movie') && live('tv');
+    const slot = balanced
+      ? pickBalanced(cursors, primaryOnly ? [general] : animeFirst ? [animes, general] : [general, animes], used)
+      : pickSlot(cursors, slots, used);
     if (slot === null) break;
     const cur = cursors[slot];
     const mediaType = SLOT_MEDIA_TYPE[slot];

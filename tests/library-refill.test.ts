@@ -2,7 +2,7 @@
 // 長期DBにだけ作品を増やす。node:sqliteでDO SQLiteを模し、fake adapter・fake KVだけで試験（実通信なし）。
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { CloudRefill, MANUAL_RESERVE_NORMAL, type RefillState } from '../worker/cloud-refill';
+import { CRON_SLOT_MS, CloudRefill, MANUAL_RESERVE_NORMAL, cronDiscoverPages, type RefillState } from '../worker/cloud-refill';
 import { KEYS, NORMAL_DAILY_LIMIT, createMemoryStore, type DayRecord, type RefillSeed } from '../worker/coordinator';
 import { SqliteLibrary, type LibrarySql, type SqlValue } from '../worker/library';
 import { MAX_SLOT_PAGE, type RefillCursors } from '../worker/refill';
@@ -265,6 +265,125 @@ describe('満杯後の毎時Cron（長期DBだけに保存）', () => {
     s.setClock(T0 + 10 * DAY_MS);
     s.db!.lib.syncCatalog(catalog(items), T0 + 10 * DAY_MS);
     expect(s.db!.row('movie:8')!.fetched_at).toBe(new Date(T0).toISOString());
+  });
+});
+
+describe('T112: 未確認件数によるCronの新規取得と詳細確認の自動配分', () => {
+  /** 1時間の先頭の枠（4でも12でも割り切れる）。 */
+  const S0 = Math.ceil((T0 + 3600e3) / CRON_SLOT_MS / 12) * 12;
+  const at = (slot: number) => slot * CRON_SLOT_MS;
+  type Setup = ReturnType<typeof setup>;
+  const setQueue = (s: Setup, n: number) => {
+    s.db!.db.exec('DELETE FROM library_enrich_queue');
+    s.db!.db
+      .prepare('WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1000) INSERT INTO library_enrich_queue (seq, fails) SELECT 100000 + i, 0 FROM c WHERE i <= ?')
+      .run(n);
+  };
+  /** 取り込み済み（以後の同期で件数が変わらない）の満杯カタログ。 */
+  const ready = (cursors: Partial<RefillCursors> = {}) => {
+    const s = setup({ items: FULL });
+    s.db!.lib.syncCatalog(catalog(FULL), T0 + 3600e3);
+    s.store.transaction((tx) =>
+      tx.put(KEYS.refillState, { version: BASE, body: s.kvBody, animationGenreId: 16, expiresAtMs: EXP, cursors: { ...SEED_CURSORS, ...cursors } } satisfies RefillState),
+    );
+    return s;
+  };
+  const runSlot = async (s: Setup, slot: number, pending: number) => {
+    setQueue(s, pending);
+    s.setClock(at(slot) + 1000);
+    const before = s.calls.length;
+    await s.r.scheduled(at(slot));
+    return s.pages().slice(before);
+  };
+
+  it('境界値: 20/21・100/101・500/501、件数不明・不正は1', () => {
+    const plan = (n: number | null) => [0, 1, 2, 3, 4, 5, 6, 7].map((i) => cronDiscoverPages(n, S0 + i));
+    for (const n of [0, 20]) expect(plan(n)).toEqual([2, 2, 2, 2, 2, 2, 2, 2]);
+    for (const n of [21, 100]) expect(plan(n)).toEqual([2, 1, 2, 1, 2, 1, 2, 1]);
+    for (const n of [101, 500]) expect(plan(n)).toEqual([2, 1, 1, 1, 2, 1, 1, 1]);
+    for (const n of [501, 9999, null, NaN, -1, 1.5]) expect(plan(n)).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
+    expect(cronDiscoverPages(0, NaN)).toBe(1);
+  });
+
+  it('pendingCount: 上限で打ち切り、不正なcapは例外', () => {
+    const s = ready();
+    for (const [n, want] of [[0, 0], [500, 500], [501, 501], [900, 501]] as const) {
+      setQueue(s, n);
+      expect(s.db!.lib.pendingCount(501)).toBe(want);
+    }
+    expect(() => s.db!.lib.pendingCount(0)).toThrow();
+  });
+
+  it('実キューの件数と枠番号でDiscover回数が決まる（予約も同数）', async () => {
+    const cases = [[20, [2, 2, 2, 2]], [21, [2, 1, 2, 1]], [100, [2, 1, 2, 1]], [101, [2, 1, 1, 1]], [500, [2, 1, 1, 1]], [501, [1, 1, 1, 1]]] as const;
+    for (const [n, want] of cases) {
+      const s = ready();
+      const got: number[] = [];
+      for (let i = 0; i < 4; i++) got.push((await runSlot(s, S0 + i, n)).length);
+      expect(got, `pending=${n}`).toEqual(want);
+      expect(s.day(D1)!.normal).toBe(s.calls.length);
+    }
+  });
+
+  it('件数の取得に失敗・未対応なら1ページで続ける', async () => {
+    const boom = () => {
+      throw new Error('sql');
+    };
+    for (const broken of [boom, undefined, () => NaN]) {
+      const s = ready();
+      Object.defineProperty(s.db!.lib, 'pendingCount', { value: broken });
+      expect(await runSlot(s, S0, 0)).toHaveLength(1);
+    }
+  });
+
+  it('手動取得は従来の最大3回のままで、件数を数えない', async () => {
+    const s = setup({ items: FULL.slice(0, 900) });
+    let counted = 0;
+    Object.defineProperty(s.db!.lib, 'pendingCount', { value: () => ++counted });
+    expect((await s.r.handle(BASE, 'all')).status).toBe(200);
+    expect(s.pages()).toEqual(['movie:4', 'tv:4', 'animemovie:3']);
+    expect(counted).toBe(0);
+  });
+
+  it('公平性: 1ページの枠が続いても映画とTVを交互に進め、遅れている方を優先する', async () => {
+    const s = ready();
+    for (let i = 0; i < 6; i++) await runSlot(s, S0 + i, 501);
+    const movies = s.calls.filter((c) => c.mediaType === 'movie').length;
+    expect([movies, s.calls.length - movies]).toEqual([3, 3]);
+    expect(new Set(s.pages()).size).toBe(6);
+
+    const lag = ready({ movie: { nextPage: 9, done: false }, tv: { nextPage: 7, done: false } });
+    expect(await runSlot(lag, S0, 501)).toEqual(['tv:7']);
+    expect(await runSlot(lag, S0 + 1, 501)).toEqual(['tv:8']);
+    expect((await runSlot(lag, S0 + 4, 20)).sort()).toEqual(['movie:9', 'tv:9']); // 2ページなら両方
+  });
+
+  it('公平性: 毎時の公開枠（UTC分35）が映画かTVの片方に固定されない', async () => {
+    const s = ready();
+    const media: string[] = [];
+    for (let i = 0; i < 48; i++) {
+      const got = await runSlot(s, S0 + i, 501);
+      if (i % 12 === 7) media.push(got[0]!.split(':')[0]!);
+    }
+    expect(media.sort()).toEqual(['movie', 'movie', 'tv', 'tv']);
+  });
+
+  it('片方が終端: 1ページの枠でも残りの一般枠とアニメ枠の両方が進む（どの配分でも停滞しない）', async () => {
+    for (const n of [21, 101, 501]) {
+      const s = ready({ movie: { nextPage: 9, done: true }, tv: { nextPage: 200, done: false } });
+      for (let i = 0; i < 16; i++) await runSlot(s, S0 + i, n);
+      const count = (p: string) => s.pages().filter((x) => x.startsWith(p)).length;
+      expect(count('movie:')).toBe(0);
+      expect(count('tv:')).toBeGreaterThanOrEqual(8);
+      expect(count('animemovie:')).toBeGreaterThanOrEqual(4);
+      expect(count('animetv:')).toBeGreaterThanOrEqual(4);
+      expect(new Set(s.pages()).size).toBe(s.calls.length);
+    }
+    const two = ready({ tv: { nextPage: 9, done: true } });
+    expect(await runSlot(two, S0, 20)).toEqual(['movie:4', 'animemovie:3']);
+    const none = ready({ movie: { nextPage: 9, done: true }, tv: { nextPage: 9, done: true } });
+    expect(await runSlot(none, S0, 501)).toEqual(['animemovie:3']);
+    expect(await runSlot(none, S0 + 1, 501)).toEqual(['animetv:3']);
   });
 });
 
