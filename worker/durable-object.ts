@@ -5,7 +5,9 @@
 import {
   CRON_ENRICH_PATH,
   CRON_REFILL_PATH,
+  CRON_SLOT_MS,
   CloudRefill,
+  type EnrichOptions,
   SCHEDULED_TIME_HEADER,
   REFILL_PATH,
   isValidRefillVersion,
@@ -16,6 +18,7 @@ import {
 import { Coordinator, type AlarmPlan, type CoordinatorStore, type StoreTx, type UpstreamGate } from './coordinator';
 import { LIBRARY_BEFORE_HEADER, LIBRARY_PATH, LIBRARY_START_HEADER, SqliteLibrary, parseLibraryHeaders, type SqlValue } from './library';
 import { readCatalog } from './read-catalog';
+import { runMeteredCron } from './row-budget';
 import { isRefillFilter, parseRefillGenre } from './refill';
 import { createTmdbAdapter } from './tmdb-adapter';
 import type { CatalogKvMetadata } from './types';
@@ -47,34 +50,61 @@ export function readGate(env: Pick<Env, 'TMDB_API_TOKEN' | 'ENABLE_UPSTREAM' | '
 
 const TABLE = 'coordinator_state';
 
+/**
+ * DO SQLiteの実際の書込行（cursor.rowsWritten）の累計。SqliteCoordinatorStoreとSqliteLibraryの全execで
+ * 結果を読み切った直後に同期加算する（行数はインデックス更新も含めSQLite側の実測）。
+ * rowsWrittenが数値で無い環境では以後null（保守的な既定件数へ戻る）。
+ */
+export class RowMeter {
+  private total = 0;
+  private ok = true;
+
+  /** execして結果を読み切り、書込行を加算する。 */
+  exec<T extends Record<string, SqlStorageValue>>(sql: SqlStorage, query: string, ...bindings: unknown[]): T[] {
+    const cursor = sql.exec<T>(query, ...bindings);
+    const rows = cursor.toArray();
+    const n = (cursor as { rowsWritten?: unknown }).rowsWritten;
+    if (typeof n === 'number' && Number.isFinite(n) && n >= 0) this.total += n;
+    else this.ok = false;
+    return rows;
+  }
+
+  read(): number | null {
+    return this.ok ? this.total : null;
+  }
+}
+
 /** SQLite storage port。全操作はtransactionSyncの同期closure内で行う。 */
 export class SqliteCoordinatorStore implements CoordinatorStore {
-  constructor(private readonly storage: DurableObjectStorage) {
-    storage.sql.exec(`CREATE TABLE IF NOT EXISTS ${TABLE} (k TEXT PRIMARY KEY, v TEXT NOT NULL)`);
+  constructor(
+    private readonly storage: DurableObjectStorage,
+    private readonly meter: RowMeter = new RowMeter(),
+  ) {
+    meter.exec(storage.sql, `CREATE TABLE IF NOT EXISTS ${TABLE} (k TEXT PRIMARY KEY, v TEXT NOT NULL)`);
   }
 
   transaction<T>(fn: (tx: StoreTx) => T): T {
     const sql = this.storage.sql;
+    const meter = this.meter;
     const tx: StoreTx = {
       get(key) {
-        const rows = sql.exec<{ v: string }>(`SELECT v FROM ${TABLE} WHERE k = ?`, key).toArray();
-        const row = rows[0];
+        const row = meter.exec<{ v: string }>(sql, `SELECT v FROM ${TABLE} WHERE k = ?`, key)[0];
         return row === undefined ? undefined : JSON.parse(row.v);
       },
       put(key, value) {
-        sql.exec(
+        meter.exec(
+          sql,
           `INSERT INTO ${TABLE} (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
           key,
           JSON.stringify(value),
         );
       },
       delete(key) {
-        sql.exec(`DELETE FROM ${TABLE} WHERE k = ?`, key);
+        meter.exec(sql, `DELETE FROM ${TABLE} WHERE k = ?`, key);
       },
       keys(prefix) {
-        return sql
-          .exec<{ k: string }>(`SELECT k FROM ${TABLE} WHERE substr(k, 1, ?) = ? ORDER BY k`, prefix.length, prefix)
-          .toArray()
+        return meter
+          .exec<{ k: string }>(sql, `SELECT k FROM ${TABLE} WHERE substr(k, 1, ?) = ? ORDER BY k`, prefix.length, prefix)
           .map((r) => r.k);
       },
     };
@@ -88,17 +118,25 @@ export class CatalogCoordinatorObject implements DurableObject {
   private readonly refill: CloudRefill;
   /** 長期作品DB（別テーブル。既存テーブル・KVとは独立）。 */
   private readonly library: SqliteLibrary;
+  /** このDOインスタンスの実書込行の累計（Cron枠の予算計測用。再起動で0から数え直すが台帳はDO永続）。 */
+  private readonly meter = new RowMeter();
 
   constructor(
     private readonly ctx: DurableObjectState,
     env: Env,
   ) {
     const gate = readGate(env);
-    const store = new SqliteCoordinatorStore(ctx.storage);
+    const meter = this.meter;
+    const store = new SqliteCoordinatorStore(ctx.storage, meter);
     this.store = store;
     const sql = ctx.storage.sql;
     this.library = new SqliteLibrary(
-      { exec: (query: string, ...bindings: SqlValue[]) => sql.exec<Record<string, SqlStorageValue>>(query, ...bindings) },
+      {
+        exec: (query: string, ...bindings: SqlValue[]) => {
+          const rows = meter.exec<Record<string, SqlStorageValue>>(sql, query, ...bindings);
+          return { toArray: () => rows };
+        },
+      },
       (fn) => ctx.storage.transactionSync(fn),
     );
     const createAdapter = () => {
@@ -182,26 +220,27 @@ export class CatalogCoordinatorObject implements DurableObject {
     }
     if (url.pathname === CRON_REFILL_PATH) {
       // Cron専用（毎5分）。上流無効なら何もしない。検証ジョブは作らない（allowVerify:false固定）。
-      // 枠時刻付きなら同じ直列チェーンで新規補充（最大2）→既存の予告付与（最大4）を毎回両方行う。
+      // 枠時刻付きなら同じ直列チェーンで新規補充（最大2）→既存の予告付与（書込行の実測予算で0〜40）を毎回両方行う。
       // 枠時刻なし（旧Worker）は補充だけ。
+      const startedAt = Date.now();
       const raw = request.headers.get(SCHEDULED_TIME_HEADER);
       if (raw !== null && !/^\d{1,16}$/.test(raw)) return new Response(null, { status: 400 });
       const st = raw === null ? undefined : Number(raw);
       if (st !== undefined && !Number.isSafeInteger(st)) return new Response(null, { status: 400 });
-      const out = await this.refill.scheduled(st);
-      if (out.kind === 'register') await this.apply(this.coordinator.register({ allowVerify: false }));
-      else if (out.kind === 'refill') await this.ensureExpiryAlarm();
-      const detail = out.kind === 'skip' ? out.reason : out.kind === 'refill' ? out.reply.status : null;
-      console.log(JSON.stringify({ event: 'cron_refill', kind: out.kind, detail }));
-      if (st !== undefined) await this.runEnrich(st);
+      if (st === undefined) {
+        await this.runRefill(undefined, true);
+        return new Response(null, { status: 204 });
+      }
+      await this.runMetered(st, startedAt, (allowDiscover) => this.runRefill(st, allowDiscover));
       return new Response(null, { status: 204 });
     }
     if (url.pathname === CRON_ENRICH_PATH) {
       // 旧Worker互換（予告/単社付与のみ）。上流無効・重複枠・予算なしは上流0。
+      const startedAt = Date.now();
       const raw = request.headers.get(SCHEDULED_TIME_HEADER);
       const st = raw !== null && /^\d{1,16}$/.test(raw) ? Number(raw) : NaN;
       if (!Number.isSafeInteger(st)) return new Response(null, { status: 400 });
-      await this.runEnrich(st);
+      await this.runMetered(st, startedAt, async () => {});
       return new Response(null, { status: 204 });
     }
     if (url.pathname === REFILL_PATH) {
@@ -221,9 +260,38 @@ export class CatalogCoordinatorObject implements DurableObject {
     return new Response(null, { status: 404 });
   }
 
+  /** 新規補充1枠（allowDiscover=falseは書込行の大幅な赤字で上流・DB書込みなし）。 */
+  private async runRefill(st: number | undefined, allowDiscover: boolean): Promise<void> {
+    const out = await this.refill.scheduled(st, { allowDiscover });
+    if (out.kind === 'register') await this.apply(this.coordinator.register({ allowVerify: false }));
+    else if (out.kind === 'refill') await this.ensureExpiryAlarm();
+    const detail = out.kind === 'skip' ? out.reason : out.kind === 'refill' ? out.reply.status : null;
+    console.log(JSON.stringify({ event: 'cron_refill', kind: out.kind, detail }));
+  }
+
+  /**
+   * Cron 1枠を書込行の実測予算で行う（row-budget.ts）。開始から補充終了までの実測と繰越から
+   * 予告付与の件数（0〜40）を決め、最後に枠全体の実書込を引いて台帳をDO永続に精算する。
+   */
+  private async runMetered(st: number, startedAt: number, refill: (allowDiscover: boolean) => Promise<void>): Promise<void> {
+    try {
+      const res = await runMeteredCron({
+        store: this.store,
+        slot: Math.floor(st / CRON_SLOT_MS),
+        now: () => Date.now(),
+        rowsWritten: () => this.meter.read(),
+        refill,
+        enrich: (limit) => this.runEnrich(st, limit === undefined ? { startedAtMs: startedAt } : { limit, startedAtMs: startedAt }),
+      });
+      console.log(JSON.stringify({ event: 'cron_rows', ...res }));
+    } catch {
+      console.log(JSON.stringify({ event: 'cron_rows', mode: 'error' }));
+    }
+  }
+
   /** 予告/単社付与1枠（重複枠は永続抑止・補充と同じ直列チェーン）。集計だけログに出す（作品情報は出さない）。 */
-  private async runEnrich(st: number): Promise<void> {
-    const out = await this.refill.enrich(st);
+  private async runEnrich(st: number, opts: EnrichOptions): Promise<void> {
+    const out = await this.refill.enrich(st, opts);
     if (out.kind === 'enriched') await this.ensureExpiryAlarm();
     console.log(
       JSON.stringify(

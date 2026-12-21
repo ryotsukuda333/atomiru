@@ -104,7 +104,7 @@ describe('buildTmdbUrl: 固定JP条件', () => {
     expect(buildTmdbUrl({ kind: 'watchProviders', mediaType: 'movie', id: 7 }).toString()).toBe('https://api.themoviedb.org/3/movie/7/watch/providers');
     const pt = buildTmdbUrl({ kind: 'providersAndTrailer', mediaType: 'tv', id: 9 });
     expect(pt.pathname).toBe('/3/tv/9');
-    expect(Object.fromEntries(pt.searchParams)).toEqual({ language: 'ja-JP', append_to_response: 'watch/providers,videos' });
+    expect(Object.fromEntries(pt.searchParams)).toEqual({ language: 'ja-JP', append_to_response: 'watch/providers,videos', include_video_language: 'ja,en' });
     expect(() => buildTmdbUrl({ kind: 'providersAndTrailer', mediaType: 'tv', id: 0 })).toThrow(TmdbRequestError);
     expect(() => buildTmdbUrl({ kind: 'providersAndTrailer', mediaType: 'x' as never, id: 1 })).toThrow(TmdbRequestError);
     const s = buildTmdbUrl({ kind: 'negativeSearch', mediaType: 'movie', query: 'x/../../evil?a=1#' });
@@ -521,6 +521,7 @@ describe('Cron複合照会: watch/providers+videos', () => {
       mediaType: 'movie', id: 7,
       watchProviders: { mediaType: 'movie', id: 7, jpFlatrateProviderIds: [8], jpFlatrateProviders: [{ id: 8, name: 'Netflix' }] },
       youtubeTrailerId: 'enTrailer01',
+      trailerChecked: true,
       details: {
         mediaType: 'movie', id: 7, title: 'x', originalTitle: null, overview: null, posterPath: null, date: null,
         genreIds: [], originCountries: null, adult: false, voteAverage: null, voteCount: null,
@@ -596,8 +597,31 @@ describe('Cron複合照会: watch/providers+videos', () => {
     for (const videos of [undefined, null, [], { results: null }, { results: {} }, { id: 8, results: [vid({})] }, { results: Array(501).fill(vid({})) }]) {
       const r = await run(body({ videos }));
       expect(r.ok && r.value.youtubeTrailerId).toBeNull();
+      expect(r.ok && r.value.trailerChecked).toBe(false); // 予告なしの確認ではなく未確認
       expect(r.ok && soleJpServiceFromWatchProviders(r.value.watchProviders, [8])).toBe('netflix');
     }
+    const empty = await run(body({ videos: { results: [] } }));
+    expect(empty.ok && empty.value.trailerChecked).toBe(true);
+  });
+
+  it('動画の優先: 日本語Trailer→日本語Teaser→英語Trailer→英語Teaser→その他Trailer（他言語Teaserは不可）', async () => {
+    const pick = async (results: unknown[]) => {
+      const r = await run(body({ videos: { id: 7, results } }));
+      return r.ok ? r.value.youtubeTrailerId : 'ERR';
+    };
+    const jaT = vid({ iso_639_1: 'ja', key: 'jaTrailer01' });
+    const jaS = vid({ iso_639_1: 'ja', type: 'Teaser', key: 'jaTeaser001' });
+    const enT = vid({ key: 'enTrailer01' });
+    const enS = vid({ type: 'Teaser', key: 'enTeaser001' });
+    const frT = vid({ iso_639_1: 'fr', key: 'frTrailer01' });
+    const frS = vid({ iso_639_1: 'fr', type: 'Teaser', key: 'frTeaser001' });
+    expect(await pick([frT, enS, enT, jaS, jaT])).toBe('jaTrailer01');
+    expect(await pick([frT, enS, enT, jaS])).toBe('jaTeaser001');
+    expect(await pick([frT, enS, enT])).toBe('enTrailer01');
+    expect(await pick([frT, enS])).toBe('enTeaser001');
+    expect(await pick([frS, frT])).toBe('frTrailer01');
+    expect(await pick([frS])).toBeNull();
+    expect(await pick([vid({ iso_639_1: 'ja', type: 'Teaser', official: false })])).toBeNull();
   });
 
   it('公式YouTube予告のみ・厳密11文字キー・日本語優先・URL不可', async () => {
@@ -611,7 +635,7 @@ describe('Cron複合照会: watch/providers+videos', () => {
     const rejected = [
       vid({ site: 'Vimeo' }),
       vid({ site: 'youtube' }),
-      vid({ type: 'Teaser' }),
+      vid({ type: 'Teaser', iso_639_1: 'fr' }),
       vid({ type: 'Clip' }),
       vid({ official: false }),
       vid({ official: 'true' }),

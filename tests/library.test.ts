@@ -9,6 +9,7 @@ import {
   LIBRARY_RETENTION_MS,
   LIBRARY_RKEY_SPAN,
   LIBRARY_START_HEADER,
+  LIBRARY_STATS_SLACK_MS,
   LIBRARY_CONT_PAGE_LIMIT,
   SqliteLibrary,
   libraryBucketStart,
@@ -18,7 +19,7 @@ import {
   type LibrarySql,
   type SqlValue,
 } from '../worker/library';
-import { CloudRefill } from '../worker/cloud-refill';
+import { CloudRefill, ENRICH_DAILY_LIMIT, ENRICH_DEADLINE_MS, ENRICH_MAX_PER_RUN } from '../worker/cloud-refill';
 import { KEYS, createMemoryStore, type RefillSeed } from '../worker/coordinator';
 import type { TmdbAdapter, TmdbRequest } from '../worker/tmdb-adapter';
 import type { Catalog, Work } from '../src/domain/types';
@@ -80,7 +81,7 @@ function setupDb() {
   };
   const lib = new SqliteLibrary(sql, transact);
   const seqOf = (key: string) => (db.prepare('SELECT seq FROM library_works WHERE wkey = ?').get(key) as { seq: number }).seq;
-  return { db, lib, writes, seqOf };
+  return { db, lib, writes, seqOf, sql, transact };
 }
 
 describe('SqliteLibrary', () => {
@@ -367,15 +368,16 @@ describe('ランダム巡回（rkey）', () => {
       );
       r.db.exec('CREATE TABLE library_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
       r.db.exec("INSERT INTO library_meta (k, v) VALUES ('schema', '2')");
-      const ins = r.db.prepare('INSERT INTO library_works (wkey, fetched_ms, fetched_at, work, checked_ms) VALUES (?, ?, ?, ?, ?)');
-      for (let i = 1; i <= 150; i++) ins.run(`movie:${i}`, T0, at, JSON.stringify(work(i)), T0);
+      const ins = r.db.prepare('INSERT INTO library_works (wkey, fetched_ms, fetched_at, work, trailer, checked_ms) VALUES (?, ?, ?, ?, ?, ?)');
+      for (let i = 1; i <= 150; i++) ins.run(`movie:${i}`, T0, at, JSON.stringify(work(i)), i <= 100 ? TRAILER : null, T0);
       return r;
     })();
     const { keys } = tour(lib, 2 ** 51);
     expect(new Set(keys).size).toBe(150);
     expect((db.prepare('SELECT COUNT(DISTINCT rkey) AS n FROM library_works WHERE rkey IS NOT NULL').get() as { n: number }).n).toBe(150);
-    // 第2段階で確認済みの行は再キューしない。
-    expect((db.prepare('SELECT COUNT(*) AS n FROM library_enrich_queue').get() as { n: number }).n).toBe(0);
+    // 第2段階で確認済みの行は再キューしない。ただし予告なしの行だけは1度だけ再確認する。
+    expect((db.prepare('SELECT COUNT(*) AS n FROM library_enrich_queue WHERE recheck = 1').get() as { n: number }).n).toBe(50);
+    expect((db.prepare('SELECT COUNT(*) AS n FROM library_enrich_queue').get() as { n: number }).n).toBe(50);
     expect(lib.readPage(null, NOWR).total).toBe(150); // 連番順（?before=）も維持
   });
 
@@ -516,17 +518,65 @@ describe('CloudRefillと長期DB', () => {
   const SLOT = 5 * 60 * 1000;
   const ids = (calls: TmdbRequest[]) => calls.map((c) => (c.kind === 'providersAndTrailer' ? c.id : -1));
 
-  it('短期分を優先し、全件済み（余り枠）でDBだけの未確認を新しい順に照会。同じ取得で重複照会しない・時刻は延長しない', async () => {
+  // ---- T111: 書込行予算で決まる1枠の件数（0〜40） ----
+  it('件数0（行予算なし）: 上流0・長期DB書込みなし・集計もしない。枠は消費する', async () => {
+    const { lib, db } = setupDb();
+    const { r, calls, store } = setup(lib);
+    lib.upsert([101].map((id) => ({ work: work(id), sourceFetchedAt: new Date(ST).toISOString() })), ST);
+    const q0 = db.prepare('SELECT COUNT(*) AS n FROM library_enrich_queue').get();
+    expect(await r.enrich(ST, { limit: 0 })).toEqual({ kind: 'skip', reason: 'row_budget' });
+    expect(calls).toHaveLength(0);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM library_enrich_queue').get()).toEqual(q0);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM library_meta WHERE k = 'stats'").get()).toEqual({ n: 0 });
+    expect(store.dump()['enrich:progress']).toBeUndefined();
+    // 同じ枠の再実行は重複（予算が付いても照会しない）
+    expect(await r.enrich(ST, { limit: 40 })).toEqual({ kind: 'skip', reason: 'duplicate' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('件数40: 短期6件＋長期DB34件（古い順の枠と新着の両方）、重複なし。上限超の指定は40に丸める', async () => {
+    const { lib } = setupDb();
+    const { r, calls, store } = setup(lib);
+    lib.upsert(Array.from({ length: 100 }, (_, i) => ({ work: work(1001 + i), sourceFetchedAt: new Date(ST).toISOString() })), ST);
+    await r.enrich(ST, { limit: 1000 });
+    const a = ids(calls);
+    expect(a).toHaveLength(ENRICH_MAX_PER_RUN);
+    expect(new Set(a).size).toBe(a.length);
+    expect(a.slice(0, 6)).toEqual([1, 2, 3, 4, 5, 6]);
+    const db1 = a.slice(6);
+    expect(db1).toContain(1001); // 最古
+    expect(db1).toContain(1100); // 最新
+    expect(store.dump()['enrich:day:2026-12-17']).toBe(ENRICH_MAX_PER_RUN);
+    await r.enrich(ST + SLOT, { limit: 40 });
+    const b = ids(calls).slice(40);
+    expect(b).toHaveLength(40);
+    expect(b.filter((id) => a.includes(id))).toEqual([]); // 照会済みは繰り返さない
+    await r.enrich(ST + 2 * SLOT, { limit: 40 });
+    expect(new Set(ids(calls)).size).toBe(106); // 3枠で全件（重複なし）
+  });
+
+  it('Cron開始からENRICH_DEADLINE_MSを超えたら残りは中止し、次枠で続ける（予約前なので日次に数えない）', async () => {
+    const { lib } = setupDb();
+    const { r, calls, store } = setup(lib);
+    const out = await r.enrich(ST, { limit: 4, startedAtMs: ST + 1000 - ENRICH_DEADLINE_MS });
+    expect(out).toMatchObject({ kind: 'enriched', stopped: 'deadline' });
+    expect(ids(calls)).toEqual([1]);
+    expect(store.dump()['enrich:day:2026-12-17']).toBe(1);
+    await r.enrich(ST + SLOT, { limit: 4 });
+    expect(ids(calls).slice(1)).toEqual([2, 3, 4, 5]);
+  });
+
+  it('短期分を優先しつつ長期DBにも毎回最低1枠（古い順を優先）。同じ取得で重複照会しない・時刻は延長しない', async () => {
     const { lib, db } = setupDb();
     const { r, calls } = setup(lib);
     // 短期版の外（満杯後にDBだけへ追加された作品）
     lib.upsert([101, 102, 103].map((id) => ({ work: work(id), sourceFetchedAt: new Date(ST).toISOString() })), ST);
     await r.enrich(ST);
-    expect(ids(calls)).toEqual([1, 2, 3, 4]);
+    expect(ids(calls)).toEqual([1, 2, 3, 101]);
     await r.enrich(ST + SLOT);
-    expect(ids(calls).slice(4)).toEqual([5, 6, 103, 102]);
+    expect(ids(calls).slice(4)).toEqual([4, 5, 6, 102]);
     await r.enrich(ST + 2 * SLOT);
-    expect(ids(calls).slice(8)).toEqual([101]);
+    expect(ids(calls).slice(8)).toEqual([103]);
     // 未確認なし: 上流0（キューは空）
     expect(await r.enrich(ST + 3 * SLOT)).toEqual({ kind: 'skip', reason: 'all_checked' });
     expect(calls).toHaveLength(9);
@@ -550,9 +600,9 @@ describe('CloudRefillと長期DB', () => {
       id < 100 ? undefined : mode === '429' ? { ok: false, error: { kind: 'rate_limited', retryAt: ST + DAY } } : { ok: false, error: { kind: 'http', status: 500 } },
     );
     lib.upsert([work(101)].map((w) => ({ work: w, sourceFetchedAt: new Date(ST).toISOString() })), ST);
-    await r.enrich(ST);
-    const out = await r.enrich(ST + SLOT);
+    const out = await r.enrich(ST); // 短期3件+長期の最低枠1件（101で429）
     expect(out).toMatchObject({ kind: 'enriched', stopped: 'rate_limited' });
+    expect(ids(calls)).toEqual([1, 2, 3, 101]);
     expect(store.dump()[KEYS.notBefore]).toBe(ST + DAY);
     store.transaction((tx) => tx.delete(KEYS.notBefore));
     mode = 'fail';
@@ -633,13 +683,15 @@ describe('CloudRefillと長期DB', () => {
     const rk = db.prepare(rkQ).all();
     expect(rk).toHaveLength(4);
     await r.enrich(ST);
-    expect(ids(calls)).toEqual([301, 302, 1, 2]);
+    // 期限前更新2件→短期1件→長期DBの最低1枠（古い順。期限前更新と重なる301/302は除く）
+    expect(ids(calls)).toEqual([301, 302, 1, 303]);
     expect(day(store, 'enrich:refresh:')).toBe(2);
     expect(day(store, 'enrich:day:')).toBe(4);
     await r.enrich(ST + SLOT);
-    expect(ids(calls).slice(4)).toEqual([303, 3, 4, 5]); // 304（120日未満）は呼ばない
+    // 304（120日未満）は期限前更新では呼ばず、未確認キュー（新規DB）の最低1枠で照会
+    expect(ids(calls).slice(4)).toEqual([303, 2, 3, 304]);
     await r.enrich(ST + 2 * SLOT);
-    expect(ids(calls).slice(8)).toEqual([6, 304]); // 304は従来の未確認キュー（新規DB）側で照会
+    expect(ids(calls).slice(8)).toEqual([4, 5, 6]); // 重複照会しない
     const now = ST + 3 * SLOT;
     const page = lib.readPage(null, now);
     const get = (id: number) => page.items.find((e) => e.work.key === `movie:${id}`)!;
@@ -665,16 +717,17 @@ describe('CloudRefillと長期DB', () => {
     lib.upsert([301, 302, 303].map((id) => ({ work: work(id), sourceFetchedAt: at(ST - 125 * DAY + id) })), ST);
     store.transaction((tx) => tx.put('enrich:refresh:2026-12-17', 499));
     await r.enrich(ST);
-    expect(ids(calls)).toEqual([301, 1, 2, 3]); // 残り1回だけ、余り3件は短期
+    expect(ids(calls)).toEqual([301, 1, 2, 302]); // 残り1回だけ、余り3件は短期2件＋長期DBの最低1枠（古い順）
     expect(day(store, 'enrich:refresh:')).toBe(500);
     await r.enrich(ST + SLOT);
-    expect(ids(calls).slice(4)).toEqual([4, 5, 6, 303]); // 500到達: 期限前更新0、余りは短期→新規DB
-    // 全体1000の残り1: 期限前更新1件だけで終わる
+    expect(ids(calls).slice(4)).toEqual([3, 4, 5, 303]); // 500到達: 期限前更新0、余りは短期→新規DB
+    // 全体（ENRICH_DAILY_LIMIT=11520）の残り1: 期限前更新1件だけで終わる
+    expect(ENRICH_DAILY_LIMIT).toBe(11520);
     const b = setup(lib, true, (id) => (id >= 300 ? ok(id) : undefined));
-    b.store.transaction((tx) => tx.put('enrich:day:2026-12-17', 999));
+    b.store.transaction((tx) => tx.put('enrich:day:2026-12-17', ENRICH_DAILY_LIMIT - 1));
     await b.r.enrich(ST + 2 * SLOT);
     expect(ids(b.calls)).toEqual([302]);
-    expect(b.store.dump()['enrich:day:2026-12-17']).toBe(1000);
+    expect(b.store.dump()['enrich:day:2026-12-17']).toBe(ENRICH_DAILY_LIMIT);
     expect(await b.r.enrich(ST + 3 * SLOT)).toEqual({ kind: 'skip', reason: 'budget' });
   });
 
@@ -733,6 +786,101 @@ describe('CloudRefillと長期DB', () => {
     lib.upsert([{ work: work(403, { youtubeTrailerId: TRAILER }), sourceFetchedAt: at(ST - 125 * DAY) }], ST - 125 * DAY);
     lib.applyEnrich(seqOf('movie:403'), { youtubeTrailerId: null }, ST);
     expect(lib.readPage(null, ST + 1000).items.find((e) => e.work.key === 'movie:403')!.work.youtubeTrailerId).toBeUndefined();
+  });
+
+  // ---- T109: 集計と動画品質 ----
+  const sumOk = (s: { total: number; checked: number; pending: number; failed: number; trailers: number; withoutTrailer: number }) =>
+    s.checked + s.pending + s.failed === s.total && s.trailers + s.withoutTrailer === s.checked;
+
+  it('集計: Cron時だけ（初回すぐ・1時間未満は再集計しない）。初回ページだけにstats、GETでは集計・書込みしない', () => {
+    const { lib, seqOf, db } = setupDb();
+    lib.upsert([1, 2, 3, 4, 5, 6].map((id) => ({ work: work(id), sourceFetchedAt: at(ST) })), ST);
+    lib.applyEnrich(seqOf('movie:1'), { youtubeTrailerId: TRAILER }, ST); // 確認済み・予告あり
+    lib.applyEnrich(seqOf('movie:2'), { youtubeTrailerId: null }, ST); // 確認済み・予告なし
+    lib.applyEnrich(seqOf('movie:3'), null, ST);
+    lib.applyEnrich(seqOf('movie:3'), null, ST); // 失敗打ち切り
+    lib.applyEnrich(seqOf('movie:4'), { youtubeTrailerId: null, soleJpService: 'netflix', trailerChecked: false }, ST); // videos無効1回: 未確認のまま
+    lib.applyEnrich(seqOf('movie:5'), { youtubeTrailerId: null, trailerChecked: false }, ST);
+    lib.applyEnrich(seqOf('movie:5'), { youtubeTrailerId: null, trailerChecked: false }, ST); // videos無効2回: 失敗（予告なしにしない）
+    // 6は未確認キュー内
+    const before = lib.readPage(null, ST);
+    expect(before.stats).toBeNull();
+    expect(db.prepare("SELECT COUNT(*) AS n FROM library_meta WHERE k = 'stats'").get()).toEqual({ n: 0 });
+    expect(lib.refreshStats(ST)).toBe(true);
+    const s = lib.readPage(null, ST + 1000).stats!;
+    expect(s).toEqual({ asOf: at(ST), total: 6, checked: 2, pending: 2, failed: 2, trailers: 1, withoutTrailer: 1 });
+    expect(sumOk(s)).toBe(true);
+    expect(JSON.stringify(s)).not.toMatch(/movie|作品|abcdefghijk/); // 作品データを含まない
+    expect('stats' in lib.readPage(Number.MAX_SAFE_INTEGER, ST)).toBe(false);
+    expect(lib.readPage(null, ST + 1000).items.find((e) => e.work.key === 'movie:4')!.work.soleJpService).toBe('netflix');
+    // 1時間未満は再集計しない
+    lib.applyEnrich(seqOf('movie:6'), { youtubeTrailerId: TRAILER }, ST + 1000);
+    // Cronの揺れ分（LIBRARY_STATS_SLACK_MS）だけ早めてよいが、それより前は再集計しない
+    expect(lib.refreshStats(ST + 30 * MIN)).toBe(false);
+    expect(lib.refreshStats(ST + 60 * MIN - LIBRARY_STATS_SLACK_MS - 1)).toBe(false);
+    expect(lib.readPage(null, ST + 59 * MIN).stats!.pending).toBe(2);
+    expect(lib.refreshStats(ST + 60 * MIN)).toBe(true);
+    expect(lib.readPage(null, ST + 60 * MIN).stats).toMatchObject({ checked: 3, pending: 1, failed: 2, trailers: 2 });
+  });
+
+  it('集計: 毎5分のenrichで初回すぐ・以後1時間ごと。短期由来の失敗打ち切りは成功にしない', async () => {
+    const { lib } = setupDb();
+    const { r } = setup(lib, true, (id) => (id === 2 ? { ok: false, error: { kind: 'server', status: 500 } } : undefined));
+    await r.enrich(ST);
+    const s1 = lib.readPage(null, ST + 1000).stats!;
+    expect(s1).toMatchObject({ total: 6, checked: 3, pending: 3, failed: 0 }); // 同期・照会後に集計
+    await r.enrich(ST + SLOT);
+    expect(lib.readPage(null, ST + SLOT).stats!.asOf).toBe(s1.asOf); // 1時間未満は再集計しない
+    // 短期の6件は2回の枠で照会済み（2は失敗2回で打ち切り）
+    expect(lib.refreshStats(ST + 2 * 3600e3)).toBe(true);
+    const s2 = lib.readPage(null, ST + 2 * 3600e3).stats!;
+    expect(s2).toMatchObject({ total: 6, failed: 1, pending: 0, checked: 5, trailers: 5, withoutTrailer: 0 });
+    expect(sumOk(s2)).toBe(true);
+  });
+
+  it('短期のdone/打ち切りとDBキュー: 打ち切りは失敗として外し、成功は確認済みとして外す', () => {
+    const { lib, db } = setupDb();
+    lib.upsert([1, 2, 3].map((id) => ({ work: work(id), sourceFetchedAt: at(ST) })), ST);
+    const short = new Set(['movie:1', 'movie:2', 'movie:3']);
+    expect(lib.nextEnrich(4, ST, short, new Set(['movie:1', 'movie:2']), new Set(['movie:2']))).toEqual([]);
+    lib.markChecked(['movie:3'], ST, new Set(['movie:3']));
+    expect(db.prepare('SELECT COUNT(*) AS n FROM library_enrich_queue').get()).toEqual({ n: 0 });
+    lib.refreshStats(ST);
+    expect(lib.readPage(null, ST).stats).toMatchObject({ total: 3, checked: 1, failed: 2, pending: 0 });
+  });
+
+  it('過去の予告なしは移行時に1度だけ再確認（予告列は消さない・短期doneでも長期側で照会・繰返さない）', () => {
+    const { lib, seqOf, sql, transact, db } = setupDb();
+    lib.upsert([1, 2, 3].map((id) => ({ work: work(id), sourceFetchedAt: at(ST) })), ST);
+    lib.applyEnrich(seqOf('movie:1'), { youtubeTrailerId: TRAILER }, ST);
+    lib.applyEnrich(seqOf('movie:2'), { youtubeTrailerId: null }, ST);
+    lib.applyEnrich(seqOf('movie:3'), { youtubeTrailerId: null }, ST);
+    expect(lib.nextEnrich(4, ST, new Set(), new Set())).toEqual([]);
+    // 旧版（v3）のDBを再現: schemaを3に戻し、v3に無かったvstatはNULL（ALTERで足された列の初期値）
+    db.exec("UPDATE library_meta SET v = '3' WHERE k = 'schema'");
+    db.exec('UPDATE library_works SET vstat = NULL');
+    const lib2 = new SqliteLibrary(sql, transact);
+    // 3は短期版にあり旧規則で確認済み（done）でも、長期側で1度照会する
+    const got = lib2.nextEnrich(4, ST + 1000, new Set(['movie:3']), new Set(['movie:3']));
+    expect(got.map((t) => t.work.key)).toEqual(['movie:3', 'movie:2']);
+    expect(lib2.readPage(null, ST + 1000).items.find((e) => e.work.key === 'movie:1')!.work.youtubeTrailerId).toBe(TRAILER);
+    for (const t of got) lib2.applyEnrich(t.seq, { youtubeTrailerId: t.work.id === 2 ? 'jaTrailer01' : null }, ST + 2000);
+    expect(new SqliteLibrary(sql, transact).nextEnrich(4, ST + 3000, new Set(), new Set())).toEqual([]);
+    lib2.refreshStats(ST + 3000);
+    expect(lib2.readPage(null, ST + 3000).stats).toMatchObject({ total: 3, checked: 3, trailers: 2, withoutTrailer: 1 });
+  });
+
+  it('長期キュー: 先頭が短期版の作品ばかりでも古い未確認へ進む（巡回カーソル）', () => {
+    const { lib } = setupDb();
+    lib.upsert(Array.from({ length: 60 }, (_, i) => ({ work: work(i + 1), sourceFetchedAt: at(ST) })), ST);
+    const short = new Set(Array.from({ length: 50 }, (_, i) => `movie:${i + 11}`)); // 新しい50件は短期側（未確認）
+    const a = lib.nextEnrich(2, ST, short, new Set());
+    expect(a.map((t) => t.work.id)).toEqual([10, 9]);
+    const b = lib.nextEnrich(2, ST, short, new Set()); // 未反映でも続きから
+    expect(b.map((t) => t.work.id)).toEqual([8, 7]);
+    for (const t of [...a, ...b]) lib.applyEnrich(t.seq, { youtubeTrailerId: null }, ST);
+    expect(lib.nextEnrich(10, ST, short, new Set()).map((t) => t.work.id)).toEqual([6, 5, 4, 3, 2, 1]);
+    expect(lib.nextEnrich(2, ST, short, new Set()).map((t) => t.work.id)).toEqual([6, 5]); // 末尾で折り返す
   });
 });
 

@@ -188,6 +188,7 @@ export function buildTmdbUrl(req: TmdbRequest): URL {
       url.pathname = `/3/${req.mediaType}/${req.id}`;
       q.set('language', 'ja-JP');
       q.set('append_to_response', 'watch/providers,videos');
+      q.set('include_video_language', 'ja,en');
       break;
     case 'negativeSearch': {
       assertMediaType(req.mediaType);
@@ -568,7 +569,8 @@ function parseJpFlatrate(mediaType: MediaType, id: number, v: Obj): WatchProvide
 const MAX_VIDEOS = 500;
 
 /**
- * videos部から公式YouTube予告のキーを1つ選ぶ（日本語優先、次に応答順の先頭）。
+ * videos部から公式YouTube予告のキーを1つ選ぶ。優先: 日本語Trailer→日本語Teaser→英語Trailer→英語Teaser→
+ * その他言語のTrailer（従来のフォールバック）。同順位は応答順の先頭。
  * 部の形が不正・サブid不一致はundefined（部ごと無効）。該当なしはnull。個々の不正項目は候補にしない。
  */
 function pickOfficialYoutubeTrailer(id: number, v: unknown): string | null | undefined {
@@ -576,15 +578,24 @@ function pickOfficialYoutubeTrailer(id: number, v: unknown): string | null | und
   if (v['id'] !== undefined && v['id'] !== id) return undefined;
   const results = v['results'];
   if (!Array.isArray(results) || results.length > MAX_VIDEOS) return undefined;
-  let fallback: string | null = null;
+  let best: string | null = null;
+  let bestRank = Infinity;
   for (const r of results as unknown[]) {
-    if (!isObj(r) || r['site'] !== 'YouTube' || r['type'] !== 'Trailer' || r['official'] !== true) continue;
+    if (!isObj(r) || r['site'] !== 'YouTube' || r['official'] !== true) continue;
+    const type = r['type'];
+    if (type !== 'Trailer' && type !== 'Teaser') continue;
     const key = r['key'];
     if (!isYoutubeTrailerId(key)) continue;
-    if (r['iso_639_1'] === 'ja') return key;
-    fallback ??= key;
+    const lang = r['iso_639_1'];
+    const isTrailer = type === 'Trailer';
+    const rank = lang === 'ja' ? (isTrailer ? 0 : 1) : lang === 'en' ? (isTrailer ? 2 : 3) : isTrailer ? 4 : Infinity;
+    if (rank < bestRank) {
+      best = key;
+      bestRank = rank;
+      if (rank === 0) break;
+    }
   }
-  return fallback;
+  return best;
 }
 
 function parseProvidersAndTrailer(mediaType: MediaType, id: number, v: unknown): ProvidersAndTrailer | null {
@@ -593,7 +604,14 @@ function parseProvidersAndTrailer(mediaType: MediaType, id: number, v: unknown):
   let watchProviders: WatchProvidersJp | null = null;
   if (isObj(wpRaw) && (wpRaw['id'] === undefined || wpRaw['id'] === id)) watchProviders = parseJpFlatrate(mediaType, id, wpRaw);
   const trailer = pickOfficialYoutubeTrailer(id, v['videos']);
-  return { mediaType, id, watchProviders, youtubeTrailerId: trailer ?? null, details: parseDetailsItem(mediaType, id, v) };
+  return {
+    mediaType,
+    id,
+    watchProviders,
+    youtubeTrailerId: trailer ?? null,
+    trailerChecked: trailer !== undefined,
+    details: parseDetailsItem(mediaType, id, v),
+  };
 }
 
 /**

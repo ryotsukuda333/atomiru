@@ -205,6 +205,8 @@ export interface RefillInput {
 export interface SoleLookup {
   readonly soleJpService?: SoleJpService | null;
   readonly youtubeTrailerId?: string | null;
+  /** videos部が有効だったか（false=予告の有無は未確認。単社は使える）。省略はtrue扱い。 */
+  readonly trailerChecked?: boolean;
   /** 同じ複合応答の作品詳細（長期DBの期限前更新だけが使う）。 */
   readonly details?: DiscoverItem | null;
 }

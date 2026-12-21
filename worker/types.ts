@@ -165,6 +165,8 @@ export interface ProvidersAndTrailer {
   readonly watchProviders: WatchProvidersJp | null;
   /** 公式YouTube予告の動画キー（日本語優先）。該当なし・videos部不正はnull。 */
   readonly youtubeTrailerId: string | null;
+  /** videos部が有効だったか（false=欠落・不正で予告の有無は未確認）。省略はtrue扱い。 */
+  readonly trailerChecked?: boolean;
   /**
    * 同じ応答本体（トップidと種類別の題名キーを照合済み）の作品詳細をDiscover項目と同じ形で。
    * genres[].idはgenreIdsへ変換。欠落・不正はnull（長期DBの期限前更新だけが使う）。

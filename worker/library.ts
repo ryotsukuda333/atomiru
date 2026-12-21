@@ -47,7 +47,7 @@ export const LIBRARY_SOLE_TTL_MS = 72 * 60 * 60 * 1000;
 export const LIBRARY_QUEUE_SCAN = 50;
 /** 照会失敗（429以外）をこの回数で確認済み扱い。 */
 export const LIBRARY_ENRICH_MAX_FAILURES = 2;
-const SCHEMA_VERSION = '3';
+const SCHEMA_VERSION = '4';
 /** 元取得からの保持期間。 */
 export const LIBRARY_RETENTION_MS = 150 * 24 * 60 * 60 * 1000;
 /** 期限前の自動再取得を始める経過時間（元取得から120日以上150日未満が対象）。 */
@@ -84,6 +84,8 @@ export interface LibraryEntry {
 export interface LibraryPage {
   /** 初回（beforeなし）だけ。最新の有効な短期版のitems:[]（期限切れ・無しはnull）。 */
   readonly context?: Catalog | null;
+  /** 初回（beforeなし）だけ。Cronで保存した最新の集計（未集計はnull）。 */
+  readonly stats?: LibraryStats | null;
   readonly total: number;
   readonly items: LibraryEntry[];
   readonly nextBefore: number | null;
@@ -104,14 +106,34 @@ export interface LibraryPort {
   /** 期限切れ行の掃除（最大LIBRARY_PURGE_BATCH行）。消した行数。 */
   purge(now: number): number;
   /**
-   * 未確認キューの先頭（新しいseq順）から最大limit件。短期版にある作品は除外し、
+   * 未確認キューから最大limit件。うち最大oldest件は古いseq順（永続カーソル・末尾で折り返し）、残りは
+   * 新しいseq順（先頭が短期版の作品ばかりなら巡回カーソルの続き）。短期版にある作品は除外し、
    * そのうち短期側で確認済み（shortDone）のものは照会せずに確認済みにする。全表走査はしない。
+   * 返した作品はキューに残す（照会結果の反映で外す。予算不足で照会しなければ次回へ）。
    */
-  nextEnrich(limit: number, now: number, shortKeys: ReadonlySet<string>, shortDone: ReadonlySet<string>): LibraryEnrichTarget[];
-  /** 照会結果を予告/単社の列だけに反映（元取得時刻・期限は変えない）。null=失敗（429以外）。 */
-  applyEnrich(seq: number, result: { readonly youtubeTrailerId?: string | null; readonly soleJpService?: string | null } | null, now: number): void;
-  /** 短期側で確認した作品をキューから外す。 */
-  markChecked(keys: readonly string[], now: number): void;
+  nextEnrich(
+    limit: number,
+    now: number,
+    shortKeys: ReadonlySet<string>,
+    shortDone: ReadonlySet<string>,
+    /** shortDoneのうち失敗上限で打ち切った作品（成功扱いにしない）。 */
+    shortGaveUp?: ReadonlySet<string>,
+    /** 古い順に確保する件数（limitの内数。既定0）。 */
+    oldest?: number,
+  ): LibraryEnrichTarget[];
+  /**
+   * 照会結果を予告/単社の列だけに反映（元取得時刻・期限は変えない）。null=失敗（429以外）。
+   * trailerChecked=false（videos部の欠落・不正）は単社だけ反映し、予告は失敗として数える。
+   */
+  applyEnrich(
+    seq: number,
+    result: { readonly youtubeTrailerId?: string | null; readonly soleJpService?: string | null; readonly trailerChecked?: boolean } | null,
+    now: number,
+  ): void;
+  /** 短期側で確認した作品をキューから外す（failedに含むkeyは失敗打ち切りとして記録）。 */
+  markChecked(keys: readonly string[], now: number, failed?: ReadonlySet<string>): void;
+  /** 任意。Cron用: 前回から1時間以上（初回はすぐ）なら集計してメタへ保存。集計したらtrue。 */
+  refreshStats?(now: number): boolean;
   /**
    * 任意。元取得から120日以上150日未満の作品を古い順に最大limit件（fetched_ms索引の範囲だけ。
    * 試行上限に達した先頭の行は永続カーソルで飛ばす）。
@@ -125,8 +147,34 @@ export interface LibraryPort {
    * 任意。期限前更新の成功。作品本体・予告・単社を新しい値に置き換え（無い値は消す）、元取得時刻を
    * fetchedMsへ進める。seq・rkeyは変えない。行が既に同じか新しい取得なら何もしない。
    */
-  applyRefresh?(seq: number, work: Work, extras: { readonly youtubeTrailerId: string | null; readonly soleJpService: string | null }, fetchedMs: number, now: number): boolean;
+  applyRefresh?(
+    seq: number,
+    work: Work,
+    extras: { readonly youtubeTrailerId: string | null; readonly soleJpService: string | null; readonly trailerChecked?: boolean },
+    fetchedMs: number,
+    now: number,
+  ): boolean;
 }
+
+/** 長期DBの集計（作品データ・秘密は含まない）。checked+pending+failed=total、trailers+withoutTrailer=checked。 */
+export interface LibraryStats {
+  readonly asOf: string;
+  readonly total: number;
+  readonly checked: number;
+  readonly pending: number;
+  readonly failed: number;
+  readonly trailers: number;
+  readonly withoutTrailer: number;
+}
+
+/** 集計の最短間隔。 */
+export const LIBRARY_STATS_INTERVAL_MS = 60 * 60 * 1000;
+/** 集計間隔の余裕（Cron 5分枠の半分。起動時刻の揺れで毎時の集計が次の枠へずれない）。 */
+export const LIBRARY_STATS_SLACK_MS = 150 * 1000;
+/** vstat列: 照会成功（予告の有無を確認済み）。NULLは旧データ（checked_msがあれば旧確認済み）。 */
+const VSTAT_OK = 1;
+/** vstat列: 失敗上限で打ち切り。 */
+const VSTAT_FAILED = 2;
 
 export interface LibraryEnrichTarget {
   readonly seq: number;
@@ -138,6 +186,13 @@ function baseWork(w: Work): Work {
   if (w.soleJpService === undefined && w.youtubeTrailerId === undefined) return w;
   const { soleJpService: _s, youtubeTrailerId: _t, ...rest } = w;
   return rest;
+}
+
+/** IN句用にn件ずつ分ける（バインド上限100未満を保つ）。 */
+function chunks<T>(xs: readonly T[], n: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < xs.length; i += n) out.push(xs.slice(i, i + n));
+  return out;
 }
 
 function str(v: unknown): string | null {
@@ -221,18 +276,29 @@ export class SqliteLibrary implements LibraryPort {
         'wkey TEXT NOT NULL UNIQUE, ' +
         'fetched_ms INTEGER NOT NULL, ' +
         'fetched_at TEXT NOT NULL, ' +
-        'work TEXT NOT NULL, trailer TEXT, sole TEXT, sole_ms INTEGER, checked_ms INTEGER, rkey INTEGER)',
+        'work TEXT NOT NULL, trailer TEXT, sole TEXT, sole_ms INTEGER, checked_ms INTEGER, rkey INTEGER, vstat INTEGER)',
     );
     s.exec(`CREATE INDEX IF NOT EXISTS ${LIBRARY_TABLE}_fetched ON ${LIBRARY_TABLE} (fetched_ms)`);
     s.exec(`CREATE TABLE IF NOT EXISTS ${LIBRARY_META_TABLE} (k TEXT PRIMARY KEY, v TEXT NOT NULL)`);
-    s.exec(`CREATE TABLE IF NOT EXISTS ${LIBRARY_QUEUE_TABLE} (seq INTEGER PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0)`);
+    s.exec(
+      `CREATE TABLE IF NOT EXISTS ${LIBRARY_QUEUE_TABLE} (seq INTEGER PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, recheck INTEGER NOT NULL DEFAULT 0)`,
+    );
     s.exec(`CREATE TABLE IF NOT EXISTS ${LIBRARY_REFRESH_FAIL_TABLE} (seq INTEGER PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0)`);
     const schema = this.getMeta('schema');
     if (schema !== SCHEMA_VERSION) {
       // 旧段階の表へ列を追加（既にあればエラーを無視）。
-      for (const col of ['trailer TEXT', 'sole TEXT', 'sole_ms INTEGER', 'checked_ms INTEGER', 'rkey INTEGER']) {
+      const cols: [string, string][] = [
+        [LIBRARY_TABLE, 'trailer TEXT'],
+        [LIBRARY_TABLE, 'sole TEXT'],
+        [LIBRARY_TABLE, 'sole_ms INTEGER'],
+        [LIBRARY_TABLE, 'checked_ms INTEGER'],
+        [LIBRARY_TABLE, 'rkey INTEGER'],
+        [LIBRARY_TABLE, 'vstat INTEGER'],
+        [LIBRARY_QUEUE_TABLE, 'recheck INTEGER NOT NULL DEFAULT 0'],
+      ];
+      for (const [table, col] of cols) {
         try {
-          s.exec(`ALTER TABLE ${LIBRARY_TABLE} ADD COLUMN ${col}`);
+          s.exec(`ALTER TABLE ${table} ADD COLUMN ${col}`);
         } catch {
           // 既存列
         }
@@ -241,10 +307,16 @@ export class SqliteLibrary implements LibraryPort {
     s.exec(`CREATE UNIQUE INDEX IF NOT EXISTS ${LIBRARY_TABLE}_rkey ON ${LIBRARY_TABLE} (rkey)`);
     if (schema !== SCHEMA_VERSION) {
       this.transact(() => {
-        // 第2段階より前の既存行は1度だけ未確認キューへ（'2'からの移行では済んでいる）。
-        if (schema !== '2') {
+        // 第2段階より前の既存行は1度だけ未確認キューへ（'2'以降からの移行では済んでいる）。
+        if (schema !== '2' && schema !== '3') {
           s.exec(`INSERT OR IGNORE INTO ${LIBRARY_QUEUE_TABLE} (seq, fails) SELECT seq, 0 FROM ${LIBRARY_TABLE} WHERE checked_ms IS NULL`);
         }
+        // 旧規則で確認済み（checked_msあり）かつ予告なしの行だけを新しい動画の優先順で1度だけ再確認
+        // （予告列は消さない。未確認でキューにある行は書き換えない。以後の移行では繰り返さない）。
+        s.exec(
+          `INSERT OR IGNORE INTO ${LIBRARY_QUEUE_TABLE} (seq, fails, recheck) SELECT seq, 0, 1 FROM ${LIBRARY_TABLE} ` +
+            `WHERE checked_ms IS NOT NULL AND vstat IS NULL AND trailer IS NULL AND work NOT LIKE '%"youtubeTrailerId"%'`,
+        );
         // rkeyの無い既存行へ1度だけ振る（以後不変）。
         for (const r of s.exec(`SELECT seq FROM ${LIBRARY_TABLE} WHERE rkey IS NULL`).toArray()) {
           const seq = int(r['seq']);
@@ -401,18 +473,15 @@ export class SqliteLibrary implements LibraryPort {
         inserted++;
         continue;
       }
-      let changed = false;
+      // 変更する列だけを集め、最後に1作品1回のUPDATEにまとめる（書込行を抑える）。
+      const set: string[] = [];
+      const vals: SqlValue[] = [];
       // 実取得が新しい場合だけ時刻を進める（再発見は実取得の新しい値を使う）。同じ取得なら内容差分だけ（期限は延ばさない）。
       if (e.ms > cur.ms || (e.ms === cur.ms && e.json !== cur.json)) {
-        this.sql.exec(
-          `UPDATE ${LIBRARY_TABLE} SET fetched_ms = ?, fetched_at = ?, work = ? WHERE seq = ? AND fetched_ms <= ?`,
-          e.ms,
-          e.at,
-          e.json,
-          cur.seq,
-          e.ms,
-        );
-        changed = true;
+        if (e.ms !== cur.ms) set.push('fetched_ms = ?', 'fetched_at = ?');
+        if (e.ms !== cur.ms) vals.push(e.ms, e.at);
+        set.push('work = ?');
+        vals.push(e.json);
         // 新しい取得で、確認が無い/古い（単社が出せない）ものだけ再確認キューへ。同じ取得では再照会しない。
         if (e.ms > cur.ms && (cur.checked === null || !(now - cur.checked < LIBRARY_SOLE_TTL_MS))) {
           this.sql.exec(`INSERT OR IGNORE INTO ${LIBRARY_QUEUE_TABLE} (seq, fails) VALUES (?, 0)`, cur.seq);
@@ -429,15 +498,17 @@ export class SqliteLibrary implements LibraryPort {
             ? null
             : cur.trailer;
       if (trailer !== cur.trailerCol) {
-        this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET trailer = ? WHERE seq = ?`, trailer, cur.seq);
-        changed = true;
+        set.push('trailer = ?');
+        vals.push(trailer);
       }
       if (e.sole !== null && (cur.soleMs === null || e.ms >= cur.soleMs) && (e.sole !== cur.sole || e.ms !== cur.soleMs)) {
-        this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET sole = ?, sole_ms = ? WHERE seq = ?`, e.sole, e.ms, cur.seq);
-        changed = true;
+        set.push('sole = ?', 'sole_ms = ?');
+        vals.push(e.sole, e.ms);
       }
-      if (changed) updated++;
-      else skipped++;
+      if (set.length > 0) {
+        this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET ${set.join(', ')} WHERE seq = ? AND fetched_ms <= ?`, ...vals, cur.seq, Math.max(e.ms, cur.ms));
+        updated++;
+      } else skipped++;
     }
     if (inserted > 0) this.setMeta('count', String(countBefore + inserted));
     return { inserted, updated, skipped };
@@ -465,34 +536,62 @@ export class SqliteLibrary implements LibraryPort {
     });
   }
 
-  nextEnrich(limit: number, now: number, shortKeys: ReadonlySet<string>, shortDone: ReadonlySet<string>): LibraryEnrichTarget[] {
+  nextEnrich(
+    limit: number,
+    now: number,
+    shortKeys: ReadonlySet<string>,
+    shortDone: ReadonlySet<string>,
+    shortGaveUp: ReadonlySet<string> = new Set(),
+    oldest = 0,
+  ): LibraryEnrichTarget[] {
     if (!(limit > 0) || !Number.isFinite(now)) return [];
     this.init();
     const cutoff = now - LIBRARY_RETENTION_MS;
+    const oldCap = Number.isFinite(oldest) ? Math.min(limit, Math.max(0, Math.floor(oldest))) : 0;
     return this.transact(() => {
-      // キュー（主キー）の先頭だけを見る。空なら即終了（作品表は走査しない）。
-      const rows = this.sql
-        .exec(
-          `SELECT q.seq AS seq, w.wkey AS wkey, w.work AS work, w.fetched_ms AS fetched_ms FROM ${LIBRARY_QUEUE_TABLE} q ` +
-            `JOIN ${LIBRARY_TABLE} w ON w.seq = q.seq ORDER BY q.seq DESC LIMIT ?`,
-          LIBRARY_QUEUE_SCAN,
-        )
-        .toArray();
+      // キュー（主キー）の範囲だけを読む。空なら即終了（作品表は走査しない）。
+      const cols =
+        `SELECT q.seq AS seq, q.recheck AS recheck, w.wkey AS wkey, w.work AS work, w.fetched_ms AS fetched_ms FROM ${LIBRARY_QUEUE_TABLE} q ` +
+        `JOIN ${LIBRARY_TABLE} w ON w.seq = q.seq `;
+      const desc = `${cols}WHERE q.seq < ? ORDER BY q.seq DESC LIMIT ?`;
+      const asc = `${cols}WHERE q.seq > ? ORDER BY q.seq ASC LIMIT ?`;
       const out: LibraryEnrichTarget[] = [];
+      /** 古い順の走査で枠を超えて見つけた候補（新しい順の走査で当たれば使い、最後に足りなければ埋める）。 */
+      const spare = new Map<number, LibraryEnrichTarget>();
+      /** 新しい順の走査で1行を見る（古い順で見つけ済みの候補も拾う）。 */
+      const visitNew = (r: Record<string, unknown>): LibraryEnrichTarget | null => {
+        const seq = int(r['seq']);
+        const s = seq === null ? undefined : spare.get(seq);
+        if (s !== undefined) {
+          spare.delete(s.seq);
+          return s;
+        }
+        return visit(r);
+      };
       const drop: number[] = [];
       const doneSeqs: number[] = [];
-      for (const r of rows) {
+      const failSeqs: number[] = [];
+      const seen = new Set<number>();
+      /** 照会対象ならその作品。短期側・期限切れ・壊れた行は記録してnull。 */
+      const visit = (r: Record<string, unknown>): LibraryEnrichTarget | null => {
         const seq = int(r['seq']);
         const key = str(r['wkey']);
         const ms = int(r['fetched_ms']);
-        if (seq === null || key === null || ms === null) continue;
-        if (shortKeys.has(key)) {
-          if (shortDone.has(key)) doneSeqs.push(seq); // 短期側で同じ系列に確認済み: 照会しない
-          continue; // 短期側で確認する
+        if (seq === null || key === null || ms === null || seen.has(seq)) return null;
+        seen.add(seq);
+        // 再確認（旧い予告なし）は、短期側の確認が旧規則で済んでいても長期側で1度照会する。
+        const recheckHere = int(r['recheck']) === 1 && shortDone.has(key) && !shortGaveUp.has(key);
+        if (shortKeys.has(key) && !recheckHere) {
+          if (shortDone.has(key)) {
+            // 短期側で同じ系列に確認済み: 照会しない（失敗打ち切りは成功にしない）。
+            if (shortGaveUp.has(key)) failSeqs.push(seq);
+            else doneSeqs.push(seq);
+          }
+          return null; // 短期側で確認する
         }
         if (!(ms > cutoff)) {
           drop.push(seq); // 保持期限切れ（掃除待ち）は照会しない
-          continue;
+          return null;
         }
         let w: Work | null = null;
         try {
@@ -501,15 +600,111 @@ export class SqliteLibrary implements LibraryPort {
           w = null;
         }
         if (w === null) {
-          drop.push(seq);
-          continue;
+          failSeqs.push(seq); // 壊れた行は照会せず失敗として数える
+          return null;
         }
-        if (out.length < limit) out.push({ seq, work: w });
+        return { seq, work: w };
+      };
+      /** メタのカーソル（正の安全な整数のみ）。 */
+      const readCursor = (k: string): number | null => {
+        const c = Number(this.getMeta(k));
+        return Number.isSafeInteger(c) && c > 0 ? c : null;
+      };
+      /** 変化したときだけカーソルを書く（毎5分の書込行を抑える）。nullは削除（先頭へ折り返し）。 */
+      const writeCursor = (k: string, prev: number | null, next: number | null): void => {
+        if (prev === next) return;
+        if (next === null) this.sql.exec(`DELETE FROM ${LIBRARY_META_TABLE} WHERE k = ?`, k);
+        else this.setMeta(k, String(next));
+      };
+
+      // 1) 古い順の枠（毎回確保。旧い未確認を後回しにしない）。カーソルは最初に返した行の手前に置き、
+      //    照会しなかった（予算不足など）作品は次回もここから返す。短期側の行だけの区間は飛ばす。
+      if (oldCap > 0) {
+        const prev = readCursor('enrich_old_cursor');
+        let from = prev ?? 0;
+        let next: number | null = prev;
+        for (let pass = 0; pass < 2; pass++) {
+          const rows = this.sql.exec(asc, from, LIBRARY_QUEUE_SCAN).toArray();
+          let first: number | null = null;
+          let last: number | null = null;
+          for (const r of rows) {
+            last = int(r['seq']) ?? last;
+            const t = visit(r);
+            if (t === null) continue;
+            if (out.length < oldCap) {
+              out.push(t);
+              first ??= t.seq;
+            } else spare.set(t.seq, t);
+          }
+          if (first !== null) {
+            next = first - 1 > 0 ? first - 1 : null;
+            break;
+          }
+          if (rows.length < LIBRARY_QUEUE_SCAN || last === null) {
+            // 末尾まで見た: 先頭へ折り返し、途中から始めていたら先頭から1回だけ読み直す。
+            next = null;
+            if (from === 0) break;
+            from = 0;
+            continue;
+          }
+          next = last;
+          break;
+        }
+        writeCursor('enrich_old_cursor', prev, next);
       }
-      const del = [...drop, ...doneSeqs];
-      if (del.length > 0) this.sql.exec(`DELETE FROM ${LIBRARY_QUEUE_TABLE} WHERE seq IN (${del.map(() => '?').join(', ')})`, ...del);
-      if (doneSeqs.length > 0) {
-        this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET checked_ms = ? WHERE seq IN (${doneSeqs.map(() => '?').join(', ')})`, now, ...doneSeqs);
+
+      // 2) 残りは新しい順。先頭が短期側の作品ばかりでも進むよう、枠が余ればキュー上の巡回カーソルの続きも読む。
+      if (out.length < limit) {
+        const rows = this.sql.exec(desc, Number.MAX_SAFE_INTEGER, LIBRARY_QUEUE_SCAN).toArray();
+        for (const r of rows) {
+          // 枠が埋まった後も先頭の行は見て、短期側で確認済み・期限切れの行をキューから外す。
+          if (out.length >= limit) visit(r);
+          else {
+            const t = visitNew(r);
+            if (t !== null) out.push(t);
+          }
+        }
+        if (out.length < limit && rows.length >= LIBRARY_QUEUE_SCAN) {
+          const prev = readCursor('enrich_cursor');
+          const cursor = prev ?? int(rows[rows.length - 1]!['seq']) ?? Number.MAX_SAFE_INTEGER;
+          const more = this.sql.exec(desc, cursor, LIBRARY_QUEUE_SCAN).toArray();
+          let last: number | null = null;
+          let ended = more.length < LIBRARY_QUEUE_SCAN;
+          for (let i = 0; i < more.length; i++) {
+            const r = more[i]!;
+            last = int(r['seq']) ?? last;
+            const t = visitNew(r);
+            if (t !== null) out.push(t);
+            if (out.length >= limit) {
+              ended = ended && i === more.length - 1;
+              break;
+            }
+          }
+          // 末尾まで読み切ったら先頭側へ折り返す。それ以外は最後に見た行の次から（返した作品はキューに残り、
+          // 古い順の枠か次の一巡で照会される）。
+          writeCursor('enrich_cursor', prev, last === null || ended ? null : last);
+        }
+      }
+      // 3) 新しい順で足りなければ、古い順の走査で見つけた残りで埋める。
+      for (const t of spare.values()) {
+        if (out.length >= limit) break;
+        out.push(t);
+      }
+
+      // SQLのバインド数上限（100）を超えないよう分割する。
+      const del = [...drop, ...doneSeqs, ...failSeqs];
+      for (const part of chunks(del, LOOKUP_BATCH)) {
+        this.sql.exec(`DELETE FROM ${LIBRARY_QUEUE_TABLE} WHERE seq IN (${part.map(() => '?').join(', ')})`, ...part);
+      }
+      for (const [seqs, st] of [[doneSeqs, VSTAT_OK], [failSeqs, VSTAT_FAILED]] as const) {
+        for (const part of chunks(seqs, LOOKUP_BATCH)) {
+          this.sql.exec(
+            `UPDATE ${LIBRARY_TABLE} SET checked_ms = ?, vstat = ? WHERE seq IN (${part.map(() => '?').join(', ')})`,
+            now,
+            st,
+            ...part,
+          );
+        }
       }
       return out;
     });
@@ -517,35 +712,54 @@ export class SqliteLibrary implements LibraryPort {
 
   applyEnrich(
     seq: number,
-    result: { readonly youtubeTrailerId?: string | null; readonly soleJpService?: string | null } | null,
+    result: { readonly youtubeTrailerId?: string | null; readonly soleJpService?: string | null; readonly trailerChecked?: boolean } | null,
     now: number,
   ): void {
     this.init();
+    // 書込行を抑えるため作品表は1作品1回のUPDATEにまとめる（キューは別に1行）。
     this.transact(() => {
-      if (result === null) {
+      if (result === null || result.trailerChecked === false) {
         const row = this.sql.exec(`SELECT fails FROM ${LIBRARY_QUEUE_TABLE} WHERE seq = ?`, seq).toArray()[0];
         if (row === undefined) return;
+        // videos部だけ不正: 単社は反映し、予告は未確認のまま失敗に数える（予告列は保つ）。
+        const s = result !== null && isSoleJpService(result.soleJpService) ? result.soleJpService : null;
         const n = (int(row['fails']) ?? 0) + 1;
         if (n < LIBRARY_ENRICH_MAX_FAILURES) {
+          if (s !== null) this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET sole = ?, sole_ms = ? WHERE seq = ?`, s, now, seq);
           this.sql.exec(`UPDATE ${LIBRARY_QUEUE_TABLE} SET fails = ? WHERE seq = ?`, n, seq);
           return;
         }
-      } else {
-        // 予告・単社の列だけ（元取得時刻・期限は変えない）。得られなかった値は保存値を保つ。
-        const t = isYoutubeTrailerId(result.youtubeTrailerId) ? result.youtubeTrailerId : null;
-        const s = isSoleJpService(result.soleJpService) ? result.soleJpService : null;
-        if (t !== null) this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET trailer = ? WHERE seq = ?`, t, seq);
-        // 予告なしの確認で、前回確認（無ければ元取得）から120日以上の古い予告は持ち越さない。
-        else {
-          this.sql.exec(
-            `UPDATE ${LIBRARY_TABLE} SET trailer = NULL WHERE seq = ? AND trailer IS NOT NULL AND COALESCE(checked_ms, fetched_ms) <= ?`,
-            seq,
-            now - LIBRARY_REFRESH_AFTER_MS,
-          );
-        }
-        if (s !== null) this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET sole = ?, sole_ms = ? WHERE seq = ?`, s, now, seq);
+        this.sql.exec(
+          `UPDATE ${LIBRARY_TABLE} SET sole = COALESCE(?, sole), sole_ms = CASE WHEN ? IS NULL THEN sole_ms ELSE ? END, ` +
+            'checked_ms = ?, vstat = ? WHERE seq = ?',
+          s,
+          s,
+          now,
+          now,
+          VSTAT_FAILED,
+          seq,
+        );
+        this.sql.exec(`DELETE FROM ${LIBRARY_QUEUE_TABLE} WHERE seq = ?`, seq);
+        return;
       }
-      this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET checked_ms = ? WHERE seq = ?`, now, seq);
+      // 予告・単社の列だけ（元取得時刻・期限は変えない）。得られなかった値は保存値を保つ。
+      // 予告なしの確認で、前回確認（無ければ元取得）から120日以上の古い予告は持ち越さない（式は更新前の値を使う）。
+      const t = isYoutubeTrailerId(result.youtubeTrailerId) ? result.youtubeTrailerId : null;
+      const s = isSoleJpService(result.soleJpService) ? result.soleJpService : null;
+      this.sql.exec(
+        `UPDATE ${LIBRARY_TABLE} SET ` +
+          'trailer = CASE WHEN ? IS NOT NULL THEN ? WHEN trailer IS NOT NULL AND COALESCE(checked_ms, fetched_ms) <= ? THEN NULL ELSE trailer END, ' +
+          'sole = COALESCE(?, sole), sole_ms = CASE WHEN ? IS NULL THEN sole_ms ELSE ? END, checked_ms = ?, vstat = ? WHERE seq = ?',
+        t,
+        t,
+        now - LIBRARY_REFRESH_AFTER_MS,
+        s,
+        s,
+        now,
+        now,
+        VSTAT_OK,
+        seq,
+      );
       this.sql.exec(`DELETE FROM ${LIBRARY_QUEUE_TABLE} WHERE seq = ?`, seq);
     });
   }
@@ -641,10 +855,11 @@ export class SqliteLibrary implements LibraryPort {
   applyRefresh(
     seq: number,
     work: Work,
-    extras: { readonly youtubeTrailerId: string | null; readonly soleJpService: string | null },
+    extras: { readonly youtubeTrailerId: string | null; readonly soleJpService: string | null; readonly trailerChecked?: boolean },
     fetchedMs: number,
     now: number,
   ): boolean {
+    const videosOk = extras.trailerChecked !== false;
     if (!Number.isSafeInteger(fetchedMs) || !Number.isFinite(now) || fetchedMs > now + MAX_FUTURE_SKEW_MS) return false;
     const w = validateLibraryWork(baseWork(work));
     if (w === null) return false;
@@ -656,36 +871,101 @@ export class SqliteLibrary implements LibraryPort {
       const ms = int(row?.['fetched_ms']);
       if (row === undefined || str(row['wkey']) !== w.key || ms === null || !(fetchedMs > ms)) return false;
       // 本体・予告・単社を新しい値へ置換（古い予告・単社は持ち越さない）。seq・rkeyは不変。
+      // videos部が欠落・不正なら予告列と確認状態は変えない。
       this.sql.exec(
-        `UPDATE ${LIBRARY_TABLE} SET fetched_ms = ?, fetched_at = ?, work = ?, trailer = ?, sole = ?, sole_ms = ?, checked_ms = ? WHERE seq = ?`,
+        `UPDATE ${LIBRARY_TABLE} SET fetched_ms = ?, fetched_at = ?, work = ?, trailer = CASE WHEN ? THEN ? ELSE trailer END, ` +
+          'sole = ?, sole_ms = ?, checked_ms = ?, vstat = CASE WHEN ? THEN ? ELSE vstat END WHERE seq = ?',
         fetchedMs,
         new Date(fetchedMs).toISOString(),
         JSON.stringify(w),
+        videosOk ? 1 : 0,
         trailer,
         sole,
         sole === null ? null : fetchedMs,
         now,
+        videosOk ? 1 : 0,
+        VSTAT_OK,
         seq,
       );
       this.sql.exec(`DELETE FROM ${LIBRARY_REFRESH_FAIL_TABLE} WHERE seq = ?`, seq);
-      this.sql.exec(`DELETE FROM ${LIBRARY_QUEUE_TABLE} WHERE seq = ?`, seq);
+      if (videosOk) this.sql.exec(`DELETE FROM ${LIBRARY_QUEUE_TABLE} WHERE seq = ?`, seq);
       return true;
     });
   }
 
-  markChecked(keys: readonly string[], now: number): void {
+  markChecked(keys: readonly string[], now: number, failed: ReadonlySet<string> = new Set()): void {
     if (keys.length === 0) return;
     this.init();
     this.transact(() => {
-      for (let i = 0; i < keys.length; i += LOOKUP_BATCH) {
-        const part = keys.slice(i, i + LOOKUP_BATCH);
-        const ph = part.map(() => '?').join(', ');
-        this.sql.exec(
-          `DELETE FROM ${LIBRARY_QUEUE_TABLE} WHERE seq IN (SELECT seq FROM ${LIBRARY_TABLE} WHERE wkey IN (${ph}))`,
-          ...part,
-        );
-        this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET checked_ms = ? WHERE wkey IN (${ph})`, now, ...part);
+      for (const [list, st] of [[keys.filter((k) => !failed.has(k)), VSTAT_OK], [keys.filter((k) => failed.has(k)), VSTAT_FAILED]] as const) {
+        for (let i = 0; i < list.length; i += LOOKUP_BATCH) {
+          const part = list.slice(i, i + LOOKUP_BATCH);
+          const ph = part.map(() => '?').join(', ');
+          this.sql.exec(
+            `DELETE FROM ${LIBRARY_QUEUE_TABLE} WHERE seq IN (SELECT seq FROM ${LIBRARY_TABLE} WHERE wkey IN (${ph}))`,
+            ...part,
+          );
+          this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET checked_ms = ?, vstat = ? WHERE wkey IN (${ph})`, now, st, ...part);
+        }
       }
+    });
+  }
+
+  /** 保存済みの集計（形が不正ならnull）。 */
+  private readStats(): LibraryStats | null {
+    const v = this.getMeta('stats');
+    if (v === null) return null;
+    try {
+      const o = JSON.parse(v) as Record<string, unknown>;
+      const n = (k: string): number | null => (Number.isSafeInteger(o[k]) && (o[k] as number) >= 0 ? (o[k] as number) : null);
+      const asOf = typeof o['asOf'] === 'string' && parseIsoDateTime(o['asOf']) !== null ? o['asOf'] : null;
+      const [total, checked, pending, failed, trailers, withoutTrailer] = ['total', 'checked', 'pending', 'failed', 'trailers', 'withoutTrailer'].map(n);
+      if (asOf === null || total == null || checked == null || pending == null || failed == null || trailers == null || withoutTrailer == null) return null;
+      return { asOf, total, checked, pending, failed, trailers, withoutTrailer };
+    } catch {
+      return null;
+    }
+  }
+
+  refreshStats(now: number): boolean {
+    if (!Number.isFinite(now)) return false;
+    this.init();
+    return this.transact(() => {
+      const prev = this.readStats();
+      const prevMs = prev === null ? null : parseIsoDateTime(prev.asOf);
+      // 毎5分Cronの起動時刻の揺れで毎時の集計が1枠ずつ後ろへずれないよう、間隔に半枠の余裕を持たせる。
+      if (prevMs !== null && prevMs <= now && now - prevMs < LIBRARY_STATS_INTERVAL_MS - LIBRARY_STATS_SLACK_MS) return false;
+      // 有効分（保持期限内）だけを1回の集約で数える。確認済み・予告なしは有効な動画欄への照会結果で定義する:
+      // 確認済み=キュー外で照会成功（vstat=1）、または旧確認済みで予告あり（予告の取得自体が有効な動画欄の結果）。
+      // 失敗=キュー外で打ち切り。未確認=それ以外（キュー内・確認記録なし・旧規則の予告なし）。
+      const hasTrailer = `(w.trailer IS NOT NULL OR w.work LIKE '%"youtubeTrailerId"%')`;
+      const checked = `(q.seq IS NULL AND (w.vstat = ${VSTAT_OK} OR (w.vstat IS NULL AND w.checked_ms IS NOT NULL AND ${hasTrailer})))`;
+      const row = this.sql
+        .exec(
+          'SELECT COUNT(*) AS total, ' +
+            `COALESCE(SUM(CASE WHEN ${checked} THEN 1 ELSE 0 END), 0) AS checked, ` +
+            `COALESCE(SUM(CASE WHEN q.seq IS NULL AND w.vstat = ${VSTAT_FAILED} THEN 1 ELSE 0 END), 0) AS failed, ` +
+            `COALESCE(SUM(CASE WHEN ${checked} AND ${hasTrailer} THEN 1 ELSE 0 END), 0) AS trailers ` +
+            `FROM ${LIBRARY_TABLE} w LEFT JOIN ${LIBRARY_QUEUE_TABLE} q ON q.seq = w.seq WHERE w.fetched_ms > ?`,
+          now - LIBRARY_RETENTION_MS,
+        )
+        .toArray()[0];
+      const total = int(row?.['total']) ?? 0;
+      const checkedN = Math.min(total, int(row?.['checked']) ?? 0);
+      const failed = Math.min(total - checkedN, int(row?.['failed']) ?? 0);
+      const pending = total - checkedN - failed;
+      const trailers = Math.min(checkedN, int(row?.['trailers']) ?? 0);
+      const stats: LibraryStats = {
+        asOf: new Date(now).toISOString(),
+        total,
+        checked: checkedN,
+        pending,
+        failed,
+        trailers,
+        withoutTrailer: checkedN - trailers,
+      };
+      this.setMeta('stats', JSON.stringify(stats));
+      return true;
     });
   }
 
@@ -721,7 +1001,8 @@ export class SqliteLibrary implements LibraryPort {
         ? counted
         : Number(this.sql.exec(`SELECT COUNT(*) AS n FROM ${LIBRARY_TABLE}`).toArray()[0]?.['n'] ?? 0);
       const total = Math.max(0, base - expired);
-      const head = before === null ? { context: this.readContext(now) } : {};
+      // 初回は保存済みの集計をそのまま付ける（読取りでは集計・書込みしない）。
+      const head = before === null ? { context: this.readContext(now), stats: this.readStats() } : {};
       const cols = 'seq, fetched_ms, fetched_at, work, trailer, sole, sole_ms, rkey';
       // 初回・連番順は100件、ランダム巡回の続きは500件（各区間1回のLIMIT付き範囲検索、折返しは1回だけ）。
       const limit = start !== null && before !== null ? LIBRARY_CONT_PAGE_LIMIT : LIBRARY_PAGE_LIMIT;

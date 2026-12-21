@@ -6,7 +6,8 @@
 // NORMAL_DAILY_LIMIT（600/JST日）。カタログの期限当日は初回ジョブ用に未使用NORMAL_JOB_LIMIT（18）だけ残す。
 // 直列化・同一version要求の合流はこのクラスのインスタンス（=単一DO）内で行う。
 // 5分ごとのCronはDiscover最大2回だけ。旧Cronの新規先頭1作品の複合照会（単社+予告）は廃止し、
-// 照会ロジック（createSoleLookup）は毎5分の予告付与（enrich、独立1000/JST日枠。旧DayRecord.soleも合算）で使う。
+// 照会ロジック（createSoleLookup）は毎5分の予告付与（enrich、独立11520/JST日枠。旧DayRecord.soleも合算）で使う。
+// 1枠の付与件数はDO SQLiteの書込行の実測予算（row-budget.ts）で0〜ENRICH_MAX_PER_RUN件。計測なしは既定のENRICH_PER_RUN件。
 import { toJstDate } from '../src/domain/time';
 import type { Catalog, Filter, Work } from '../src/domain/types';
 import { MAX_CATALOG_BYTES, MAX_ITEMS, isSoleJpService, isYoutubeTrailerId, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
@@ -69,10 +70,23 @@ export const MAX_REFILL_VERSION_CHARS = 64;
 export const CRON_ENRICH_PATH = '/internal/cron-enrich';
 /** 予告付与ルートへ渡すcontroller.scheduledTime（ms）。 */
 export const SCHEDULED_TIME_HEADER = 'X-Scheduled-Time';
-/** 1回の予告付与Cronで照会する最大作品数。 */
+/** 件数の指定が無い（書込行を計測できない注入・旧経路）ときの1回の照会数（保守的な既定）。 */
 export const ENRICH_PER_RUN = 4;
-/** 予告付与の全ユーザー合計の送信予約上限（JST日・失敗込み・旧day.soleを含む）。通常600・検証80とは独立。 */
-export const ENRICH_DAILY_LIMIT = 1000;
+/** 1回の予告付与Cronで照会する最大作品数（新規Discover2+40でFreeのsubrequest50未満）。 */
+export const ENRICH_MAX_PER_RUN = 40;
+/** 予告付与の全ユーザー合計の送信予約上限（JST日・失敗込み・旧day.soleを含む。288枠×40）。通常600・検証80とは独立。 */
+export const ENRICH_DAILY_LIMIT = 288 * ENRICH_MAX_PER_RUN;
+/** Cron開始からこの時間を超えたら残りの照会を中止する。 */
+export const ENRICH_DEADLINE_MS = 240_000;
+/** 短期版の未確認が多くても長期DBへ毎回回す最低枠（残り枠のこの割合、最低1件）。 */
+export const ENRICH_LONG_SHARE_DIVISOR = 8;
+
+export interface EnrichOptions {
+  /** この枠の照会件数（0〜ENRICH_MAX_PER_RUN）。省略は既定ENRICH_PER_RUN。 */
+  readonly limit?: number;
+  /** Cronの開始時刻（ENRICH_DEADLINE_MSの起点。省略は付与の開始時刻）。 */
+  readonly startedAtMs?: number;
+}
 /** 同じ作品の照会失敗（429以外）をこの回数まで数え、達したら確認済み扱いで後続へ進む。 */
 export const ENRICH_MAX_FAILURES = 2;
 /** Cron 5分枠の長さ。 */
@@ -83,7 +97,7 @@ export const HOURLY_REFILL_UTC_MINUTE = 35;
 export const ENRICH_PROGRESS_KEY = 'enrich:progress';
 /** 予告付与の日次送信予約数（JST日ごと）。 */
 export const ENRICH_DAY_PREFIX = 'enrich:day:';
-/** 1回の付与Cronのうち長期DBの期限前更新（120日以上150日未満）に使う最大件数（ENRICH_PER_RUNの内数）。 */
+/** 1回の付与Cronのうち長期DBの期限前更新（120日以上150日未満）に使う最大件数（1枠の照会件数の内数）。 */
 export const REFRESH_PER_RUN = 2;
 /** 期限前更新の送信予約上限（JST日・失敗込み。ENRICH_DAILY_LIMITの内数）。 */
 export const REFRESH_DAILY_LIMIT = 500;
@@ -102,6 +116,8 @@ export interface EnrichProgress {
   done: string[];
   /** 429以外の失敗回数（上限未満のもの）。 */
   failed: Record<string, number>;
+  /** doneのうち失敗上限で打ち切った作品key（旧データには無い）。 */
+  gaveUp?: string[];
 }
 
 export function enrichDayKey(date: string): string {
@@ -420,7 +436,7 @@ export class CloudRefill {
    * 最新版（DO状態かKV）に対して handle(latest, 'all') を1回実行する。KVの未作成/期限切れが確認でき、
    * 期限内のseedも無いときだけregister指示を返す（検証は作らない。DO側でallowVerify:false）。
    */
-  async scheduled(scheduledTimeMs?: number): Promise<ScheduledOutcome> {
+  async scheduled(scheduledTimeMs?: number, opts: { readonly allowDiscover?: boolean } = {}): Promise<ScheduledOutcome> {
     const { store } = this.deps;
     if (!this.deps.gate.enabled) return { kind: 'skip', reason: 'upstream_disabled' };
     const now = this.deps.now();
@@ -439,6 +455,8 @@ export class CloudRefill {
       if (dup) return { kind: 'skip', reason: 'duplicate' };
       dbOnly = !isKvPublishSlot(scheduledTimeMs);
     }
+    // 書込行の大幅な赤字: この枠は新規補充もしない（上流0・DB書込みなし。枠番号だけ消費）。
+    if (opts.allowDiscover === false) return { kind: 'skip', reason: 'row_budget' };
     store.transaction((tx) => purgeExpiredRefill(tx, now));
     const blocked = store.transaction((tx): string | null => {
       if (jobRunning(tx)) return 'busy';
@@ -707,25 +725,42 @@ export class CloudRefill {
 
   /**
    * 毎5分Cron 1回分の予告/単社付与。補充（run）と同じ直列チェーンで実行し巻き戻しを防ぐ。
-   * 最新版（DO状態かKV）の全作品を先頭から、同じ系列で未確認のものだけ最大ENRICH_PER_RUN件、
-   * 既存の複合照会（providersAndTrailer）1回ずつで公式予告と単社判定を独立に付与する。
-   * 予約は enrich:day:{JST日}（旧day.soleも合算してENRICH_DAILY_LIMIT）と共有lastSendAt/notBeforeだけを使い、
-   * 通常枠・検証枠は動かさない。変更があれば1回だけr番号を進めて保存し、KVへ反映（期限・時刻は維持）。
+   * 1枠の件数はopts.limit（DOが書込行の実測予算から0〜ENRICH_MAX_PER_RUNで決める。省略はENRICH_PER_RUN）。
+   * 期限前更新（最大REFRESH_PER_RUN）→短期版の未確認（先頭から）→長期DBの未確認（古い順の枠を毎回確保）の順。
+   * 短期版の未確認が多くても長期DBへ毎回少しずつ回す。既存の複合照会（providersAndTrailer）1回ずつで
+   * 公式予告と単社判定を独立に付与する。予約は enrich:day:{JST日}（旧day.soleも合算してENRICH_DAILY_LIMIT）と
+   * 共有lastSendAt/notBeforeだけを使い、通常枠・検証枠は動かさない。Cron開始からENRICH_DEADLINE_MSを超えたら残りは中止。
+   * 変更があれば最後に1回だけr番号を進めて保存し、KVへ反映（期限・時刻は維持）。
    */
-  enrich(scheduledTimeMs: number): Promise<EnrichOutcome> {
+  enrich(scheduledTimeMs: number, opts: EnrichOptions = {}): Promise<EnrichOutcome> {
     const p = this.chain
-      .then(() => this.runEnrich(scheduledTimeMs))
-      .catch((): EnrichOutcome => ({ kind: 'skip', reason: 'error' }));
+      .then(() => this.runEnrich(scheduledTimeMs, opts))
+      .catch((): EnrichOutcome => ({ kind: 'skip', reason: 'error' }))
+      .then((out) => {
+        // Cron後に長期DBを集計（初回すぐ・以後は最短1時間ごと。外部GETでは集計しない）。
+        if (out.kind !== 'skip' || (out.reason !== 'upstream_disabled' && out.reason !== 'clock' && out.reason !== 'row_budget')) {
+          try {
+            this.deps.library?.refreshStats?.(this.deps.now());
+          } catch {
+            // 長期DBの障害は付与処理に影響させない。
+          }
+        }
+        return out;
+      });
     this.chain = p;
     return p;
   }
 
-  private async runEnrich(scheduledTimeMs: number): Promise<EnrichOutcome> {
+  private async runEnrich(scheduledTimeMs: number, opts: EnrichOptions): Promise<EnrichOutcome> {
     const { store } = this.deps;
     const skip = (reason: string): EnrichOutcome => ({ kind: 'skip', reason });
     if (!this.deps.gate.enabled) return skip('upstream_disabled');
     const now = this.deps.now();
     if (!Number.isFinite(now) || !Number.isSafeInteger(scheduledTimeMs) || Math.abs(now - scheduledTimeMs) > DAY_MS) return skip('clock');
+    const lim = opts.limit;
+    const perRun =
+      lim === undefined ? ENRICH_PER_RUN : Number.isFinite(lim) ? Math.min(ENRICH_MAX_PER_RUN, Math.max(0, Math.floor(lim))) : 0;
+    const startedAt = typeof opts.startedAtMs === 'number' && Number.isFinite(opts.startedAtMs) ? Math.min(opts.startedAtMs, now) : now;
     const slot = Math.floor(scheduledTimeMs / CRON_SLOT_MS);
     // 同じ5分枠（またはそれ以前）の重複Cronは永続的に抑止する。枠番号は処理前に確定する。
     const dup = store.transaction((tx): boolean => {
@@ -736,6 +771,8 @@ export class CloudRefill {
       return false;
     });
     if (dup) return skip('duplicate');
+    // 書込行の予算が無い枠: 上流0・長期DBへの書込みなし（未確認のキュー・進捗はそのまま次枠へ）。
+    if (perRun === 0) return skip('row_budget');
     const blocked = store.transaction((tx): string | null => {
       if (jobRunning(tx)) return 'busy';
       if (now < num(tx, KEYS.notBefore)) return 'rate_limited';
@@ -765,9 +802,16 @@ export class CloudRefill {
     const stored = store.transaction((tx) => tx.get(ENRICH_PROGRESS_KEY) as EnrichProgress | undefined);
     const progress: EnrichProgress =
       stored !== undefined && stored.base === series && Array.isArray(stored.done) && stored.failed !== null && typeof stored.failed === 'object'
-        ? { base: series, expiresAtMs: latest.expiresAtMs, done: [...stored.done], failed: { ...stored.failed } }
-        : { base: series, expiresAtMs: latest.expiresAtMs, done: [], failed: {} };
+        ? {
+            base: series,
+            expiresAtMs: latest.expiresAtMs,
+            done: [...stored.done],
+            failed: { ...stored.failed },
+            gaveUp: Array.isArray(stored.gaveUp) ? [...stored.gaveUp] : [],
+          }
+        : { base: series, expiresAtMs: latest.expiresAtMs, done: [], failed: {}, gaveUp: [] };
     const doneSet = new Set(progress.done);
+    const gaveUpSet = new Set(progress.gaveUp);
     const lib = this.deps.library;
     const shortKeys = new Set(base.items.map((w) => w.key));
     // 長期DBの期限前更新（120日以上150日未満・古い順）を1回最大REFRESH_PER_RUN件・日REFRESH_DAILY_LIMIT回まで先に。
@@ -775,31 +819,42 @@ export class CloudRefill {
     if (lib?.nextRefresh !== undefined) {
       const room = store.transaction((tx) => {
         const date = toJstDate(now);
-        return Math.min(REFRESH_PER_RUN, REFRESH_DAILY_LIMIT - num(tx, enrichRefreshDayKey(date)), ENRICH_DAILY_LIMIT - enrichUsed(tx, date));
+        return Math.min(
+          REFRESH_PER_RUN,
+          perRun,
+          REFRESH_DAILY_LIMIT - num(tx, enrichRefreshDayKey(date)),
+          ENRICH_DAILY_LIMIT - enrichUsed(tx, date),
+        );
       });
       if (room > 0) {
         try {
-          refreshTargets = lib.nextRefresh(room, now).filter((t) => !shortKeys.has(t.work.key)).slice(0, REFRESH_PER_RUN);
+          refreshTargets = lib.nextRefresh(room, now).filter((t) => !shortKeys.has(t.work.key)).slice(0, room);
         } catch {
           refreshTargets = [];
         }
       }
     }
-    // 余りは従来どおり短期分を優先し、さらに余った枠だけ長期DBの未確認キュー（短期版にある作品は除外）。
-    const targets = base.items.filter((w) => !doneSet.has(w.key)).slice(0, ENRICH_PER_RUN - refreshTargets.length);
+    // 残りは短期分を優先しつつ、長期DBの未確認キュー（短期版にある作品は除外）にも毎回最低枠を回す。
+    // 長期側は古い順の枠を毎回確保し（旧未確認を後回しにしない）、残りを新しい順に。長期側が足りなければ短期へ戻す。
+    const rest = perRun - refreshTargets.length;
+    const shortPending = base.items.filter((w) => !doneSet.has(w.key));
+    const longMin = lib !== undefined && rest > 0 ? Math.max(1, Math.floor(rest / ENRICH_LONG_SHARE_DIVISOR)) : 0;
+    let targets = shortPending.slice(0, Math.max(0, rest - longMin));
     let dbTargets: LibraryEnrichTarget[] = [];
-    const used = refreshTargets.length + targets.length;
-    if (lib !== undefined && used < ENRICH_PER_RUN) {
+    const dbLimit = rest - targets.length;
+    if (lib !== undefined && dbLimit > 0) {
       const refreshSeqs = new Set(refreshTargets.map((t) => t.seq));
       try {
         dbTargets = lib
-          .nextEnrich(ENRICH_PER_RUN - targets.length, now, shortKeys, doneSet)
+          // 期限前更新と重なる分（古い作品）は除くので、その件数だけ多めに読む（古い順の枠も同様）。
+          .nextEnrich(dbLimit + refreshSeqs.size, now, shortKeys, doneSet, gaveUpSet, Math.ceil(dbLimit / 2) + refreshSeqs.size)
           .filter((t) => !refreshSeqs.has(t.seq))
-          .slice(0, ENRICH_PER_RUN - used);
+          .slice(0, dbLimit);
       } catch {
         dbTargets = [];
       }
     }
+    if (targets.length + dbTargets.length < rest) targets = shortPending.slice(0, Math.max(0, rest - dbTargets.length));
     if (refreshTargets.length === 0 && targets.length === 0 && dbTargets.length === 0) return skip('all_checked'); // 全件確認済み: 上流0
 
     let adapter: TmdbAdapter | null = null;
@@ -849,6 +904,11 @@ export class CloudRefill {
       ...dbTargets.map((t) => ({ work: t.work, seq: t.seq, refresh: false })),
     ];
     for (const { work: w, seq, refresh } of runTargets) {
+      // 待機・応答が長引いたら残りは中止（未確認のまま次枠へ。予約前なので日次にも数えない）。
+      if (this.deps.now() - startedAt > ENRICH_DEADLINE_MS) {
+        stopped = 'deadline';
+        break;
+      }
       io.reserveOut = undefined;
       io.refreshSeq = refresh ? seq : null;
       let r: SoleLookup | null;
@@ -888,6 +948,7 @@ export class CloudRefill {
               {
                 youtubeTrailerId: isYoutubeTrailerId(r.youtubeTrailerId) ? r.youtubeTrailerId : null,
                 soleJpService: isSoleJpService(r.soleJpService) ? r.soleJpService : null,
+                trailerChecked: r.trailerChecked !== false,
               },
               io.sentAt,
               this.deps.now(),
@@ -907,12 +968,16 @@ export class CloudRefill {
         }
         continue;
       }
-      if (r === null) {
-        // 失敗（429以外）。上限回数で確認済み扱いにし、後続が永久に止まらないようにする。
+      if (r === null || r.trailerChecked === false) {
+        // 失敗（429以外・videos部の欠落/不正）。上限回数で打ち切り、後続が永久に止まらないようにする。
+        // videos部だけ不正なら単社は使う（予告は未確認のまま）。
+        if (r !== null) found.set(w.key, r);
         const n = (progress.failed[w.key] ?? 0) + 1;
         if (n >= ENRICH_MAX_FAILURES) {
           delete progress.failed[w.key];
           progress.done.push(w.key);
+          progress.gaveUp!.push(w.key);
+          gaveUpSet.add(w.key);
           newlyDone.push(w.key);
         } else progress.failed[w.key] = n;
         continue;
@@ -967,7 +1032,7 @@ export class CloudRefill {
     // 短期側で確認した作品は長期DBの未確認キューから外す（同じ取得で二重に照会しない）。
     if (saved && lib !== undefined && newlyDone.length > 0) {
       try {
-        lib.markChecked(newlyDone, this.deps.now());
+        lib.markChecked(newlyDone, this.deps.now(), gaveUpSet);
       } catch {
         // 長期DBの障害は付与処理に影響させない。
       }
@@ -989,7 +1054,7 @@ export class CloudRefill {
       // 日跨ぎは予約時点のJST日で数える。
       const date = toJstDate(now);
       if (enrichUsed(tx, date) + 1 > ENRICH_DAILY_LIMIT) return { ok: false, reason: 'budget' };
-      // 期限前更新は全体1000の内数として、さらに専用500/JST日の範囲だけ。
+      // 期限前更新は全体ENRICH_DAILY_LIMITの内数として、さらに専用500/JST日の範囲だけ。
       if (refresh) {
         const rk = enrichRefreshDayKey(date);
         if (num(tx, rk) + 1 > REFRESH_DAILY_LIMIT) return { ok: false, reason: 'budget' };
@@ -1027,7 +1092,7 @@ export class CloudRefill {
         if (v.id !== w.id || v.mediaType !== w.mediaType) return null;
         const wp = v.watchProviders;
         const sole = wp !== null && wp.id === w.id && wp.mediaType === w.mediaType ? soleJpServiceFromWatchProviders(wp, providerIds) : null;
-        return { soleJpService: sole, youtubeTrailerId: v.youtubeTrailerId, details: v.details ?? null };
+        return { soleJpService: sole, youtubeTrailerId: v.youtubeTrailerId, trailerChecked: v.trailerChecked !== false, details: v.details ?? null };
       }
       if (out.error.kind === 'rate_limited') io.backoff(out.error.retryAt);
       return null;
