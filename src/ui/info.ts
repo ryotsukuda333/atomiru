@@ -29,6 +29,7 @@ const LINKS = {
   netflix: 'https://www.netflix.com/jp/',
   youtubeTerms: 'https://www.youtube.com/t/terms',
   googlePrivacy: 'https://policies.google.com/privacy',
+  googlePartnerSites: 'https://policies.google.com/technologies/partner-sites',
 } as const;
 
 /** YouTube予告編の帰属。動画・プレーヤーの権利はYouTubeと各権利者にある。 */
@@ -49,6 +50,14 @@ export interface Notice {
  * 表示は掲載日の新しい順、同じ日付は配列の順。事実だけを書く。
  */
 export const NOTICES: readonly Notice[] = [
+  {
+    date: '2026-12-21',
+    title: 'アクセス解析（許可制）を追加しました',
+    body: [
+      '利用者数の推移を知るため、Google Analyticsを追加しました。許可した場合だけGoogleのCookieを保存し、ページの表示や滞在時間などをGoogleへ送ります。作品名や「あとで観る」「スキップ」の記録は送りません。',
+      '許可しなくても、すべての機能を同じように使えます。選択は右上のメニューの「設定」でいつでも変更できます。これに伴い、プライバシーポリシーを更新しました。',
+    ],
+  },
   {
     date: '2026-12-20',
     title: '予告編の自動再生を追加しました',
@@ -181,12 +190,16 @@ function list(...items: string[]): HTMLElement {
 /** 規約・ポリシーの制定日（公開日）。 */
 export const POLICY_EFFECTIVE_DATE = '2026-12-20';
 
-function effectiveDate(): HTMLElement {
+/** プライバシーポリシーの最終改定日。 */
+export const PRIVACY_REVISED_DATE = '2026-12-21';
+
+function effectiveDate(revised?: string): HTMLElement {
   return h(
     'p',
     { class: 'policy-date' },
     '制定日: ',
     h('time', { datetime: POLICY_EFFECTIVE_DATE }, formatNoticeDate(POLICY_EFFECTIVE_DATE)),
+    ...(revised ? [' / 改定日: ', h('time', { datetime: revised }, formatNoticeDate(revised))] : []),
   );
 }
 
@@ -353,7 +366,7 @@ function renderTerms(): HTMLElement[] {
 
 function renderPrivacy(): HTMLElement[] {
   return [
-    effectiveDate(),
+    effectiveDate(PRIVACY_REVISED_DATE),
     section(
       '1. 端末に保存する情報',
       h('p', {}, '次の情報は、この端末のブラウザー内（IndexedDB）だけに保存し、本サービスのサーバーへは送りません。'),
@@ -391,6 +404,30 @@ function renderPrivacy(): HTMLElement[] {
       h('p', {}, '予告編がある作品では、YouTubeの埋め込みプレーヤーをプライバシー強化モード（youtube-nocookie.com）で読み込み、表示から3秒後に音声なしで再生します。このとき端末からYouTube（Google）へ直接通信し、動画ID、本サービスのサイトのオリジン（https://から始まるサイトのアドレス）、IPアドレス、ブラウザーの種類などが送られます。プライバシー強化モードでも、再生や操作に応じてYouTubeが端末に情報を保存したり、広告を表示したりする可能性があります。送られた情報はGoogleのプライバシーポリシーに従って扱われます。'),
       h('p', {}, '記録・履歴・端末内の設定は送りません。メニューの「設定」にある「YouTube予告編の自動再生」を「オフ」にすると、自動再生のための通信はしません。「Wi-Fi接続時のみ」は、ブラウザーが接続をWi-Fiと判定できた時だけ再生し、判定できない時は再生しません。データセーバーがオンの時は自動再生しません。'),
       youtubeLinks(),
+    ),
+    h(
+      'section',
+      { class: 'info-section', 'data-fid': 'privacy-analytics' },
+      h('h3', {}, '3-3. アクセス解析（Google Analytics）'),
+      h('p', {}, '本サービスの利用者数の推移を知るためだけに、Google LLCの「Google Analytics 4」を使います。公開サイトのトップページで許可した場合だけ読み込みます。許可する前や許可しない場合、選択を端末に保存できない場合は、Google Analyticsの読み込みも通信もしません。許可しなくても、すべての機能を使えます。'),
+      h('p', {}, '許可した場合、ページを開いたときの表示1回と、Google Analyticsが標準で自動計測する滞在時間などを、端末からGoogleへ直接送ります。送る情報は次のとおりです。'),
+      list(
+        'ページを表示したことと、その日時',
+        '初めての訪問かどうか、訪問の開始、ページを画面に表示していた時間（滞在時間）',
+        '固定のページURL（https://atomiru.pages.dev/）と固定のページ名（アトミル）',
+        'Cookieに保存した、ブラウザーを区別するためのランダムな番号と、訪問の回数・開始日時',
+        'ブラウザー・OS・端末の種類、画面の大きさ、言語',
+        '通信に伴うIPアドレス（Googleがおおよその地域の推定に使います）',
+      ),
+      h('p', {}, '作品名や記録、絞り込み、スワイプやボタンなどの操作の内容、実際のURLのクエリ、氏名やアカウントなどのIDは、Google Analyticsへ渡しません。参照元のページは空の値を指定し、参照元として扱わない設定にしています。広告向けの機能（Googleシグナル、広告のパーソナライズ、広告用のCookie）は使いません。'),
+      h('p', {}, '許可すると、Google AnalyticsのCookie（「_ga」と、「_ga_」で始まるもの）をこの端末に最長2年間保存します。許可するかどうかの選択はブラウザーのローカルストレージに保存し、バックアップには含めません。'),
+      h('p', {}, '選択は、メニューの「設定」にある「アクセス解析（Google Analytics）」でいつでも変更できます。「許可しない」に変更すると、すぐに送信を止めて上記のCookieを消し、読み込み済みの場合はページを再読み込みします。送信済みの情報はGoogleのポリシーに従って扱われます。'),
+      h(
+        'p',
+        { class: 'info-links' },
+        externalLink(LINKS.googlePrivacy, 'Googleプライバシーポリシー'),
+        externalLink(LINKS.googlePartnerSites, 'Googleによるサイト・アプリの情報の利用'),
+      ),
     ),
     section(
       '4. 本ポリシーの変更',

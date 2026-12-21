@@ -1,5 +1,6 @@
 // メニューdialog（項目一覧）と、その中で切り替える設定画面（作品数・表示設定）とデータ管理画面（書き出し・復元・見直し・消去）。
 // 常設タブにはしない。戻る・閉じる・Escape・focus復帰・確認・処理中ロックを持つ。
+import { analyticsAvailable, readAnalyticsConsent, setAnalyticsConsent } from '../analytics';
 import {
   applyRestore,
   checkBackupFileSize,
@@ -153,6 +154,30 @@ function trailerModePref(ctx: SettingsContext): HTMLElement | null {
     select,
     h('p', { class: 'note', id: 'trailer-mode-note' },
       '予告編がある作品は、表示から3秒後に音声なしで再生し、そのときYouTubeへ通信します。「Wi-Fi接続時のみ」は、接続の種類をブラウザーで判定できない時は再生しません。データセーバーがオンの時も自動再生しません。'),
+  );
+}
+
+/** Google Analyticsの許可（計測対象の本番トップだけに出す）。取り消しは即時に反映する。 */
+function analyticsPref(): HTMLElement | null {
+  if (!analyticsAvailable()) return null;
+  const current = (): string => (readAnalyticsConsent() === 'granted' ? 'granted' : 'denied');
+  const select = h('select', { id: 'analytics-consent', class: 'settings-select', 'aria-describedby': 'analytics-note' },
+    h('option', { value: 'denied' }, '許可しない'),
+    h('option', { value: 'granted' }, '許可する'),
+  );
+  select.value = current();
+  const result = h('p', { class: 'note', role: 'status' });
+  select.addEventListener('change', () => {
+    const saved = setAnalyticsConsent(select.value === 'granted' ? 'granted' : 'denied');
+    select.value = current();
+    result.textContent = saved ? '変更しました。' : 'この端末に選択を保存できませんでした。このページではGoogle Analyticsを使いません。';
+  });
+  return h('div', { class: 'settings-pref settings-pref-select' },
+    h('label', { for: 'analytics-consent', class: 'settings-select-label' }, 'アクセス解析（Google Analytics）'),
+    select,
+    h('p', { class: 'note', id: 'analytics-note' },
+      '利用者数の推移を知るためだけに使います。許可した場合だけGoogleのCookieを保存し、閲覧情報をGoogleへ送ります。「許可しない」に戻すとすぐに停止してCookieを消し、読み込み済みの場合はページを再読み込みします。詳しくは「プライバシーポリシー」をご覧ください。'),
+    result,
   );
 }
 
@@ -379,6 +404,7 @@ export function openSettings(ctx: SettingsContext): void {
     posterZoomPref(ctx),
     trailerModePref(ctx),
     h('p', { class: 'note prefs-saved' }, '表示の設定はこの端末のブラウザーに保存します。'),
+    analyticsPref(),
   );
   const backBtn = h('button', { type: 'button', class: 'btn data-back', 'data-dlock': true }, '← メニューに戻る');
   const dataTitle = h('h3', { id: 'data-title', tabindex: -1 }, 'データ管理');

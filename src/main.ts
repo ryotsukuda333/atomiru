@@ -1,4 +1,5 @@
 import './styles.css';
+import { initAnalytics } from './analytics';
 import { resolveCatalogMode } from './catalog-client/mode';
 import { startApp } from './ui/app';
 
@@ -13,5 +14,7 @@ const localNotes = mode === 'shared' && import.meta.env['VITE_LOCAL_NOTES'] === 
 
 const root = document.querySelector<HTMLElement>('#app');
 if (root) {
+  // 利用者数の計測（本番のトップだけ・許可制）。本体の起動は待たせない。
+  initAnalytics(import.meta.env.PROD && mode === 'shared');
   void startApp(root, { mode, localNotes });
 }

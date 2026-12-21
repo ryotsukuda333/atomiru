@@ -1,4 +1,4 @@
-// 本番公開向け: お知らせ2件・問い合わせ先・規約/ポリシー、スワイプ色がタグへ被らない回帰テスト。
+// 本番公開向け: お知らせ3件・問い合わせ先・規約/ポリシー、スワイプ色がタグへ被らない回帰テスト。
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -24,9 +24,10 @@ function zIndex(body: string): number {
 }
 
 describe('お知らせ（本番公開）', () => {
-  it('お知らせは2026-12-20のリリースとYouTube予告編設定の2件だけ（予告編が先）', () => {
+  it('お知らせは2026-12-21のアクセス解析と、2026-12-20の予告編設定・リリースの3件だけ（予告編がリリースより先）', () => {
     const block = infoSource.match(/export const NOTICES: readonly Notice\[\] = \[([\s\S]*?)\n\];/)![1]!;
-    expect(block.match(/\bdate:/g)).toHaveLength(2);
+    expect(block.match(/\bdate:/g)).toHaveLength(3);
+    expect(block).toMatch(/date: '2026-12-21',\n\s*title: 'アクセス解析（許可制）を追加しました'/);
     expect(block.match(/date: '2026-12-20'/g)).toHaveLength(2);
     expect(block).toContain("title: 'アトミルをリリースしました'");
     expect(block).toContain("title: '予告編の自動再生を追加しました'");
