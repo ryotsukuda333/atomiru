@@ -2447,6 +2447,15 @@ dialog.info {
   overflow-wrap: anywhere;
 }
 
+/* 「アトミルとは」: 使い方の短い説明を先頭に置き、段落の間を少し空ける。 */
+dialog.info[data-page='about'] .info-body p + p {
+  margin-top: 8px;
+}
+
+.about-lead {
+  color: var(--ink);
+}
+
 dialog.info section {
   margin-top: 12px;
   padding-top: 10px;
@@ -2777,7 +2786,7 @@ dialog.draw::backdrop {
   padding: 0;
 }
 
-/* 画面に重ねず通常の流れで1画面分を占める（起動できない時も下の「アトミルとは」へ進める）。 */
+/* 画面に重ねず通常の流れで1画面分を占める（説明が長い時は下へスクロールして読める）。 */
 .boot {
   flex: 1 0 auto;
   display: flex;
@@ -2826,22 +2835,23 @@ dialog.draw::backdrop {
   }
 }
 
-/* 本体（1画面分）の下に置くサイトの説明。普段は1行に畳む。 */
-.about {
+/* 起動画面（#app内。起動後は置き換わる）の「アトミルとは」。JavaScript無効でもそのまま読める。 */
+.boot-about {
   max-width: 480px;
-  margin: 0 auto;
-  padding: 0 16px env(safe-area-inset-bottom, 0px);
   font-size: 0.8125rem;
+  line-height: 1.6;
   color: var(--ink-2);
+  text-align: left;
 }
 
-.about summary {
-  padding: 11px 0;
-  cursor: pointer;
+.boot-about h2 {
+  margin-bottom: 6px;
+  font-size: 0.875rem;
+  color: var(--ink);
 }
 
-.about p {
-  margin-bottom: 10px;
+.boot-about p {
+  margin-bottom: 8px;
 }
 
 .draw-back-label {

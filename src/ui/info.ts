@@ -1,4 +1,4 @@
-// 案内dialog（お知らせ一覧・配信情報とクレジット・利用規約・プライバシーポリシー）。
+// 案内dialog（アトミルとは・お知らせ一覧・配信情報とクレジット・利用規約・プライバシーポリシー）。
 // 記録DBを使わないので、DBが使えない時もヘッダーの「お知らせ」から開ける。
 // 各ページはdialog内で切り替え、戻る（ページ履歴→メニュー）・閉じる・Escape・focus復帰を持つ。
 import type { FreshnessStatus } from '../domain/index';
@@ -8,16 +8,36 @@ import { h } from './dom';
 import { formatJst } from './format';
 import { TMDB_NOTICE } from './share';
 
-export type InfoPage = 'notices' | 'credits' | 'terms' | 'privacy';
+export type InfoPage = 'about' | 'notices' | 'credits' | 'terms' | 'privacy';
 
 export const INFO_PAGE_TITLES: Record<InfoPage, string> = {
+  about: 'アトミルとは',
   notices: 'お知らせ',
   credits: '配信情報・クレジット',
   terms: '利用規約',
   privacy: 'プライバシーポリシー',
 };
 
-const PAGE_ORDER: readonly InfoPage[] = ['notices', 'credits', 'terms', 'privacy'];
+const PAGE_ORDER: readonly InfoPage[] = ['about', 'notices', 'credits', 'terms', 'privacy'];
+
+// ---------- アトミルとは ----------
+// 初期HTML（index.html の #app 内。JavaScript無効でも読める）と同じ文。文言の一致は tests/seo.test.ts で確認する。
+
+/** サイトの見出し（初期HTMLのh1・起動画面・ヘッダーのh1で共通）。 */
+export const ABOUT_TITLE = 'アトミル｜映画・ドラマ・アニメを画像で探す';
+/** 使い方の短い説明（初期HTML・起動画面・ヘッダー直下の読み上げ用で共通）。 */
+export const ABOUT_LEAD = '気になる作品は右へ、スキップは左へ。スワイプで今夜の1本を探せます。';
+/** 「アトミルとは」の本文。 */
+export const ABOUT_PARAGRAPHS: readonly string[] = [
+  'アトミルは、日本のNetflix・Prime Video・U-NEXT・Hulu・ABEMAのいずれかで配信情報が見つかった映画・ドラマ・アニメを、画像で1作ずつ探せる非公式サービスです。',
+  '気になる作品は右へスワイプすると「あとで観る」に入り、左へスワイプするとスキップして次の作品へ進みます。',
+  'ログインは不要です。「あとで観る」とスキップの記録は、この端末のブラウザー内だけに保存します。',
+  '配信状況は変わることがあります。観る前に各配信サービスで確認してください。',
+];
+
+function renderAbout(): HTMLElement[] {
+  return [h('p', { class: 'about-lead' }, ABOUT_LEAD), ...ABOUT_PARAGRAPHS.map((p) => h('p', {}, p))];
+}
 
 export const COPYRIGHT = '© 2026 アトミル（第三者の作品名・あらすじ・画像等の権利は各権利者に帰属します）';
 // 共有ページ（Worker）とも同じ文言を使うため、純粋モジュールshare.tsに置いて再公開する。
@@ -99,19 +119,42 @@ function formatNoticeDate(date: string): string {
 export interface SourceInfo {
   /** none=有効な候補一覧なし、demo=架空デモ、real=配信情報。 */
   readonly kind: 'none' | 'demo' | 'real';
+  /** 予備の一覧（短期版）の配信情報の取得日時。長期DB利用時は表示に使わない。 */
   readonly fetchedAt: string | null;
+  /** 予備の一覧（短期版）を作成した日時。 */
+  readonly preparedAt?: string | null;
+  /** 予備の一覧（短期版）の鮮度。長期DB利用時は端末時計の確認（unverified）にだけ使う。 */
   readonly freshness: FreshnessStatus | null;
   /** 直近の最新版の確認に失敗した（保存済みの候補を表示中）。 */
   readonly checkFailed: boolean;
   /** 長期作品DB（過去の候補を含む）から読んだ候補を表示中。 */
   readonly library?: boolean;
+  /** 長期DB: この端末でページの読込に最後に成功した端末時刻（全作品の更新日時ではない）。 */
+  readonly libraryLoadedAt?: string | null;
+  /** 長期DB: 続きのページの読込に失敗している。 */
+  readonly libraryFailed?: boolean;
 }
 
-function ageText(fetchedAt: string, nowMs: number): string | null {
-  const t = Date.parse(fetchedAt);
-  if (!Number.isFinite(t) || nowMs < t) return null;
-  const hours = Math.floor((nowMs - t) / 3_600_000);
-  return hours < 1 ? '取得から1時間以内' : `取得から約${hours.toLocaleString('ja-JP')}時間`;
+/** 「現在の候補一覧」の1行。fidは試験・focus用。 */
+export interface SourceStatusLine {
+  readonly text: string;
+  readonly kind: 'time' | 'age' | 'note' | 'plain';
+  readonly warn: boolean;
+  readonly fid?: string;
+}
+
+/** 端末時計がこれ以上記録時刻より前なら、時計のずれとして経過時間を出さない（鮮度判定と同じ5分）。 */
+const CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+function hoursText(fromMs: number, nowMs: number, prefix: string): string {
+  const hours = Math.floor(Math.max(0, nowMs - fromMs) / 3_600_000);
+  return hours < 1 ? `${prefix}から1時間以内` : `${prefix}から約${hours.toLocaleString('ja-JP')}時間`;
+}
+
+function parseTime(v: string | null | undefined): number | null {
+  if (!v) return null;
+  const t = Date.parse(v);
+  return Number.isFinite(t) ? t : null;
 }
 
 function freshnessText(s: FreshnessStatus | null): { text: string; warn: boolean } | null {
@@ -121,7 +164,7 @@ function freshnessText(s: FreshnessStatus | null): { text: string; warn: boolean
     case 'waiting':
       return { text: '取得から24時間以上経過しています。配信状況は各配信サービスで確認してください', warn: true };
     case 'stale':
-      return { text: '情報の更新が遅れています。配信状況は各配信サービスで確認してください', warn: true };
+      return { text: '予備の一覧の更新が遅れています。配信状況は各配信サービスで確認してください', warn: true };
     case 'expired':
       return { text: '有効期限が切れたため、この情報では候補を表示していません', warn: true };
     case 'unverified':
@@ -129,6 +172,60 @@ function freshnessText(s: FreshnessStatus | null): { text: string; warn: boolean
     default:
       return null;
   }
+}
+
+export const LIBRARY_SOURCE_NOTE =
+  '候補の配信情報は作品ごとに取得日が異なります。上の日時はこの端末で候補を読み込んだ日時で、各作品の配信情報を更新した日時ではありません。候補には過去の取得時に配信されていた作品も含み、現在も配信されているとは限りません。視聴前に各配信サービスで確認してください。';
+
+/**
+ * 案内「配信情報・クレジット」の「現在の候補一覧」の行（DOMに依存しない純粋関数）。
+ * - 長期DB: この端末で候補を読み込んだ日時（LibraryFeedのページ読込成功時刻）と、その経過。予備の一覧の日時・鮮度は使わない。
+ * - 短期のみ: 「予備の一覧」の作成日時・配信情報の取得日時・取得からの経過と鮮度。
+ */
+export function sourceStatusLines(src: SourceInfo, nowMs: number): SourceStatusLine[] {
+  const out: SourceStatusLine[] = [];
+  if (src.kind === 'demo' && src.fetchedAt) {
+    out.push(
+      { text: '作品情報: 架空デモ（端末内で生成・通信なし）', kind: 'plain', warn: false },
+      { text: `生成日時 ${formatJst(src.fetchedAt)}`, kind: 'plain', warn: false },
+      { text: '現在は架空デモデータだけを表示しています。作品名・あらすじ・画像は実在の作品や配信情報ではありません。', kind: 'note', warn: false },
+    );
+  } else if (src.kind === 'real' && src.library) {
+    const loaded = parseTime(src.libraryLoadedAt);
+    if (loaded !== null && src.libraryLoadedAt) {
+      out.push({ text: `この端末で候補を読み込んだ日時 ${formatJst(src.libraryLoadedAt)}`, kind: 'time', warn: false });
+      // 端末時計が読込時刻（または予備の一覧の取得時刻）より大きく前なら経過を出さず、時計の確認を促す。
+      if (nowMs < loaded - CLOCK_SKEW_MS || src.freshness === 'unverified') {
+        out.push({ text: '端末の時刻がずれているため、読み込みからの経過時間を確認できません', kind: 'age', warn: true });
+      } else {
+        out.push({ text: hoursText(loaded, nowMs, '読み込み'), kind: 'age', warn: false });
+      }
+    }
+    out.push({ text: LIBRARY_SOURCE_NOTE, kind: 'note', warn: false, fid: 'library-note' });
+    if (src.libraryFailed) {
+      out.push({ text: '続きの候補を読み込めませんでした。読み込み済みの候補を表示しています。', kind: 'plain', warn: true });
+    }
+  } else if (src.kind === 'real' && src.fetchedAt) {
+    if (src.preparedAt) out.push({ text: `予備の一覧の作成日時 ${formatJst(src.preparedAt)}`, kind: 'plain', warn: false, fid: 'fallback-prepared' });
+    out.push({ text: `予備の一覧の配信情報の取得日時 ${formatJst(src.fetchedAt)}`, kind: 'time', warn: false });
+    const t = parseTime(src.fetchedAt);
+    // 端末時計が取得時刻より前（unverified）なら経過時間は出さない。
+    const age = t !== null && src.freshness !== 'unverified' && nowMs >= t ? hoursText(t, nowMs, '取得') : null;
+    const f = freshnessText(src.freshness);
+    if (age || f) out.push({ text: [age, f?.text].filter(Boolean).join(' · '), kind: 'age', warn: f?.warn === true });
+    out.push({
+      text: '現在は長期の候補データベースではなく、予備の一覧から候補を表示しています。配信状況は各配信サービスで確認してください。',
+      kind: 'note',
+      warn: false,
+      fid: 'fallback-note',
+    });
+  } else {
+    out.push({ text: '現在、表示できる有効な候補一覧はありません。', kind: 'plain', warn: false });
+  }
+  if (src.checkFailed) {
+    out.push({ text: '最新の候補を確認できませんでした。保存済みの候補を表示しています。', kind: 'plain', warn: true });
+  }
+  return out;
 }
 
 // ---------- dialog ----------
@@ -226,35 +323,11 @@ function renderNotices(): HTMLElement[] {
 
 function renderCredits(src: SourceInfo, nowMs: number): HTMLElement[] {
   const status = h('div', { class: 'source-status', 'data-fid': 'source-status' });
-  if (src.kind === 'demo' && src.fetchedAt) {
-    status.append(
-      h('p', {}, '作品情報: 架空デモ（端末内で生成・通信なし）'),
-      h('p', {}, `生成日時 ${formatJst(src.fetchedAt)}`),
-      h('p', { class: 'note' }, '現在は架空デモデータだけを表示しています。作品名・あらすじ・画像は実在の作品や配信情報ではありません。'),
-    );
-  } else if (src.kind === 'real' && src.fetchedAt) {
-    status.append(h('p', { class: 'source-time' }, `一覧の取得日時 ${formatJst(src.fetchedAt)}`));
-    const age = ageText(src.fetchedAt, nowMs);
-    const f = freshnessText(src.freshness);
-    if (age || f) {
-      status.append(
-        h('p', { class: f?.warn ? 'warn source-freshness' : 'source-freshness' }, [age, f?.text].filter(Boolean).join(' · ')),
-      );
-    }
-  } else {
-    status.append(h('p', {}, '現在、表示できる有効な候補一覧はありません。'));
-  }
-  if (src.kind === 'real' && src.library) {
-    status.append(
-      h(
-        'p',
-        { class: 'note', 'data-fid': 'library-note' },
-        '候補には、過去の取得時に配信されていた作品も含みます。過去の候補は現在も配信されているとは限りません。視聴前に各配信サービスで確認してください。',
-      ),
-    );
-  }
-  if (src.checkFailed) {
-    status.append(h('p', { class: 'warn' }, '最新の候補を確認できませんでした。保存済みの候補を表示しています。'));
+  for (const line of sourceStatusLines(src, nowMs)) {
+    const cls = [line.warn ? 'warn' : '', line.kind === 'time' ? 'source-time' : line.kind === 'age' ? 'source-freshness' : line.kind === 'note' ? 'note' : '']
+      .filter(Boolean)
+      .join(' ');
+    status.append(h('p', { ...(cls ? { class: cls } : {}), ...(line.fid ? { 'data-fid': line.fid } : {}) }, line.text));
   }
   return [
     section('現在の候補一覧', status),
@@ -478,7 +551,15 @@ export function openInfo(ctx: InfoContext, first: InfoPage): HTMLDialogElement {
     backBtn.hidden = !canBack;
     backBtn.textContent = stack.length > 1 ? `← ${INFO_PAGE_TITLES[stack[stack.length - 2]!]}に戻る` : '← メニューに戻る';
     const content =
-      page === 'notices' ? renderNotices() : page === 'credits' ? renderCredits(ctx.getSource(), now()) : page === 'terms' ? renderTerms() : renderPrivacy();
+      page === 'about'
+        ? renderAbout()
+        : page === 'notices'
+          ? renderNotices()
+          : page === 'credits'
+            ? renderCredits(ctx.getSource(), now())
+            : page === 'terms'
+              ? renderTerms()
+              : renderPrivacy();
     body.replaceChildren(...content);
     pageNav.replaceChildren(
       h('h3', { class: 'visually-hidden' }, 'その他の案内'),

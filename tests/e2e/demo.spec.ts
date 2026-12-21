@@ -540,7 +540,7 @@ test.describe('架空デモ: 判断と棚', () => {
     await decide(page, 'skip');
     const before = await readDecisions(page);
     const logo = page.getByRole('banner').getByRole('button', { name: 'アトミル', exact: true });
-    await expect(page.getByRole('banner').getByRole('heading', { level: 1 })).toHaveAccessibleName('アトミル');
+    await expect(page.getByRole('banner').getByRole('heading', { level: 1 })).toHaveAccessibleName(/^アトミル\s*｜映画・ドラマ・アニメを画像で探す$/);
 
     // 棚・種類=映画 → クリックで探すTOP（すべて）。
     await shelfTab(page).click();
@@ -2047,15 +2047,15 @@ test.describe('架空デモ: スマホ縦向きの探す画面', () => {
         const card = document.querySelector('article.ticket')!.getBoundingClientRect();
         const dockEl = document.querySelector('.dock')!.getBoundingClientRect();
         return {
-          // 本体は1画面に収まり、その下に続くのは畳んだ「アトミルとは」の1行だけ。
-          scroll: document.querySelector('#app')!.getBoundingClientRect().bottom + window.scrollY - window.innerHeight,
-          about: document.documentElement.scrollHeight - document.querySelector('#app')!.getBoundingClientRect().bottom - window.scrollY,
+          // 文書全体が1画面に収まる（#appの下に「アトミルとは」等を置かない）。
+          scroll: document.documentElement.scrollHeight - window.innerHeight,
+          appBottom: document.querySelector('#app')!.getBoundingClientRect().bottom + window.scrollY - window.innerHeight,
           card: { left: card.left, right: card.right, bottom: card.bottom, height: card.height },
           dock: { top: dockEl.top, bottom: dockEl.bottom, height: dockEl.height },
         };
       });
-      expect(m.scroll, '本体の縦スクロール').toBeLessThanOrEqual(1);
-      expect(m.about, '「アトミルとは」の高さ').toBeLessThanOrEqual(48);
+      expect(m.scroll, '縦スクロール').toBeLessThanOrEqual(1);
+      expect(m.appBottom, '本体の縦スクロール').toBeLessThanOrEqual(1);
       expect(m.dock.height, '下部帯の高さ').toBeLessThanOrEqual(52);
       expect(Math.abs(m.dock.bottom - vp.height)).toBeLessThanOrEqual(1);
       expect(m.card.bottom, 'カードは下部帯より上').toBeLessThanOrEqual(m.dock.top);
@@ -2211,8 +2211,85 @@ test.describe('架空デモ: スマホ縦向きの探す画面', () => {
     const dockBox = (await dock(page).boundingBox())!;
     expect(card.y + card.height).toBeLessThanOrEqual(actionBox.y);
     expect(actionBox.y + actionBox.height).toBeLessThanOrEqual(dockBox.y);
-    expect(
-      await page.evaluate(() => document.querySelector('#app')!.getBoundingClientRect().bottom + window.scrollY - window.innerHeight),
-    ).toBeLessThanOrEqual(1);
+    expect(await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight)).toBeLessThanOrEqual(1);
+  });
+});
+
+test.describe('架空デモ: アトミルとは・ロゴで探すTOP（T117）', () => {
+  const infoDialog = (p: Page): Locator => p.getByRole('dialog', { name: 'アトミルとは' });
+
+  test('「アトミルとは」はページ下部に無く、メニューから案内dialogで開く（戻る/閉じる/Escape/focus復帰）', async ({ page }) => {
+    await openApp(page);
+    // 最下部の説明・上部アイコンの追加は無い（ヘッダー右はお知らせ＋メニューの2つだけ）。
+    await expect(page.locator('footer.about, body > footer, details')).toHaveCount(0);
+    await expect(page.locator('.header-actions button')).toHaveCount(2);
+    // 起動後もサイトの見出しと使い方の短い説明はDOMに残る（見た目の場所は取らない）。
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('｜映画・ドラマ・アニメを画像で探す');
+    await expect(page.getByRole('button', { name: 'アトミル', exact: true })).toBeVisible();
+    await expect(page.locator('[data-fid="site-lead"]')).toHaveText('気になる作品は右へ、スキップは左へ。スワイプで今夜の1本を探せます。');
+    await expectVisuallyHidden(page.locator('[data-fid="site-lead"]'));
+    await expectVisuallyHidden(page.locator('[data-fid="site-title"]'));
+
+    // メニュー→アトミルとは→「← メニューに戻る」でメニューへ、開いたボタンへfocus。
+    let menu = await openSettings(page);
+    const link = menu.getByRole('button', { name: 'アトミルとは', exact: true });
+    await link.click();
+    let about = infoDialog(page);
+    await expect(about).toBeVisible();
+    await expect(page.locator('#info-title')).toBeFocused();
+    for (const w of ['右へスワイプ', '左へスワイプ', 'ログインは不要', 'この端末のブラウザー内だけに保存', '各配信サービスで確認してください']) {
+      await expect(about).toContainText(w);
+    }
+    await about.getByRole('button', { name: '← メニューに戻る' }).click();
+    await expect(about).toHaveCount(0);
+    await expect(menu).toBeVisible();
+    await expect(link).toBeFocused();
+
+    // Escapeでもメニューへ戻る。
+    await link.click();
+    about = infoDialog(page);
+    await expect(about).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(about).toHaveCount(0);
+    await expect(link).toBeFocused();
+
+    // 「閉じる」はメニューごと閉じ、メニューボタンへfocus。
+    await link.click();
+    about = infoDialog(page);
+    await about.getByRole('button', { name: '閉じる', exact: true }).click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(settingsButton(page)).toBeFocused();
+    menu = settingsDialog(page);
+    await expect(menu).toHaveCount(0);
+  });
+
+  test('ロゴで探すTOPへ戻っても「探すのトップに戻りました」等の移動通知を出さず、絞り込みは解除する', async ({ page }) => {
+    await openApp(page);
+    await settleFirstHint(page);
+    await setFilter(page, '映画');
+    await shelfTab(page).click();
+    await idle(page);
+    await page.getByRole('button', { name: 'アトミル', exact: true }).click();
+    await idle(page);
+    await expect(page.locator('section.discover')).toHaveCount(1);
+    await expect(filterRadio(page, 'すべて')).toBeChecked();
+    await expect(statusLine(page)).not.toContainText('探すのトップ');
+    await expect(statusLine(page)).toHaveText('');
+  });
+});
+
+test.describe('JavaScript無効', () => {
+  test.use({ javaScriptEnabled: false });
+
+  test('#app内の見出し・使い方・「アトミルとは」が読め、「読み込み中」は出ない', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('アトミル｜映画・ドラマ・アニメを画像で探す');
+    await expect(page.locator('#app .boot-lead')).toBeVisible();
+    const about = page.locator('#app section.boot-about');
+    await expect(about.getByRole('heading', { name: 'アトミルとは' })).toBeVisible();
+    await expect(about.locator('p')).toHaveCount(4);
+    await expect(about).toContainText('ログインは不要です。');
+    await expect(page.getByText('読み込み中')).toBeHidden();
+    await expect(page.getByText('JavaScriptを有効にしてください。')).toBeVisible();
   });
 });

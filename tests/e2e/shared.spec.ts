@@ -580,8 +580,14 @@ test('shared: ヘッダーはアトミル＋お知らせ＋メニューの1行�
   const credits = infoDialog(page, '配信情報・クレジット');
   await expect(credits).toBeVisible();
   await expect(infoTitle(page)).toBeFocused();
-  await expect(credits.locator('.source-time')).toHaveText(`一覧の取得日時 ${fetchedLabel}`);
+  // 長期DBは使えない（/api/libraryを用意していない）ため予備の一覧。作成日時と配信情報の取得日時・経過を区別して出す。
+  await expect(credits.locator('[data-fid="fallback-prepared"]')).toHaveText(
+    `予備の一覧の作成日時 ${JST_MINUTE.format(Date.parse(catalog.publishPreparedAt))} JST`,
+  );
+  await expect(credits.locator('.source-time')).toHaveText(`予備の一覧の配信情報の取得日時 ${fetchedLabel}`);
   await expect(credits.locator('.source-freshness')).toHaveText('取得から1時間以内 · 取得から24時間以内です');
+  await expect(credits.locator('[data-fid="fallback-note"]')).toContainText('予備の一覧から候補を表示しています');
+  await expect(credits).not.toContainText('この端末で候補を読み込んだ日時');
   await expect(credits).toContainText('配信情報JustWatch（TMDB経由）');
   await expect(credits).toContainText('作品情報・作品画像・評価TMDB');
   const notice = credits.getByText('This product uses the TMDB API but is not endorsed or certified by TMDB.', { exact: true });

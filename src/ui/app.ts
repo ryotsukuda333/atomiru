@@ -78,7 +78,7 @@ import {
 } from './genres';
 import { loadLocalNotes, type LocalNotes } from './local-notes';
 import { loadNetflixIds, netflixLink, serviceSearchLinks, type NetflixIds } from './netflix';
-import { contactLink, openInfo, type InfoPage, type SourceInfo } from './info';
+import { ABOUT_LEAD, ABOUT_PARAGRAPHS, ABOUT_TITLE, contactLink, openInfo, type InfoPage, type SourceInfo } from './info';
 import { runtimePublicUrl, shareIntentUrl } from './share';
 
 // 共有に添える公開URL。ビルド時のVITE_PUBLIC_SITE_URLだけを使い、現在のURL（location）は使わない。
@@ -277,7 +277,11 @@ export class App {
               { type: 'button', class: 'logo-button', 'data-fid': 'home', title: '探すのトップへ', onclick: () => this.goHome() },
               h('img', { src: '/brand/atomiru.svg', alt: 'アトミル', width: 140, height: 34, decoding: 'async' }),
             ),
+            // 起動後もサイトの見出しをDOMに残す（ボタンの名前は「アトミル」のまま。見た目の高さは変えない）。
+            h('span', { class: 'visually-hidden', 'data-fid': 'site-title' }, ABOUT_TITLE.replace(/^アトミル/, '')),
           ),
+          // 使い方の短い説明も起動後に残す（上部の見た目・カード寸法は変えない。詳しくはメニューの「アトミルとは」）。
+          h('p', { class: 'visually-hidden', 'data-fid': 'site-lead' }, ABOUT_LEAD),
           // 架空デモのビルドだけ開発用の表示を残す。通常（共通）モードは名称だけ。
           this.mode === 'demo' ? h('p', { class: 'dev-notice' }, '開発用・架空データ') : null,
         ),
@@ -1315,6 +1319,8 @@ export class App {
    */
   private goHome(): void {
     if (this.busy) return;
+    // 取消の対象が消えるので、その判断の結果文（取消用に静かに出していたもの）だけを消す。エラー文は残す。
+    if (this.undo && this.notice === this.undo.label) this.notice = '';
     this.undo = null;
     if (this.detailKey) this.closeDetail(false);
     const screenChanged = this.screen !== 'discover';
@@ -1328,7 +1334,7 @@ export class App {
       this.render();
       if (genreChanged || screenChanged) this.scheduleRefill();
     }
-    this.announce('探すのトップに戻りました');
+    // 移動そのものは通知しない（画面とカードが変わるだけ）。絞り込みの保存失敗などの実エラーはchangeFilterが通知する。
     window.scrollTo(0, 0);
   }
 
@@ -1570,9 +1576,16 @@ export class App {
             { class: 'boot' },
             h('span', { class: 'boot-logo', 'aria-hidden': 'true' }),
             // h1はヘッダーのロゴだけにする（初期HTMLのh1は起動時に置き換わる）。文と見た目は初期HTMLと同じ。
-            h('p', { class: 'boot-title' }, 'アトミル｜映画・ドラマ・アニメを画像で探す'),
-            h('p', { class: 'boot-lead' }, '気になる作品は右へ、スキップは左へ。スワイプで今夜の1本を探せます。'),
+            h('p', { class: 'boot-title' }, ABOUT_TITLE),
+            h('p', { class: 'boot-lead' }, ABOUT_LEAD),
             h('div', { class: 'boot-status', 'data-nosnippet': '' }, h('p', { class: 'boot-text', role: 'status' }, '読み込み中')),
+            // 初期HTMLの「アトミルとは」と同じ本文（起動後はメニューの「アトミルとは」で読める）。
+            h(
+              'section',
+              { class: 'boot-about', 'aria-labelledby': 'boot-about-title' },
+              h('h2', { id: 'boot-about-title' }, 'アトミルとは'),
+              ...ABOUT_PARAGRAPHS.map((p) => h('p', {}, p)),
+            ),
           )
         : this.screen === 'discover'
           ? this.renderDiscover()
@@ -1873,12 +1886,17 @@ export class App {
   /** 案内の「配信情報・クレジット」に渡す現在の候補一覧の情報。 */
   private sourceInfo(): SourceInfo {
     const cat = this.dbProblem ? null : (this.snap?.catalog ?? null);
+    const lib = this.library;
     return {
       kind: !cat ? 'none' : this.isDemo ? 'demo' : 'real',
+      // 長期DB表示中のcatalogの日時は予備の短期一覧（context）のもの。案内では長期DB時に使わず、読込成功時刻を出す。
       fetchedAt: cat?.sourceFetchedAt ?? null,
+      preparedAt: cat?.publishPreparedAt ?? null,
       freshness: cat ? (this.snap?.freshness?.status ?? null) : null,
       checkFailed: this.mode === 'shared' && this.sharedFailed,
-      library: this.library !== null,
+      library: lib !== null,
+      libraryLoadedAt: lib?.loadedAt ?? null,
+      libraryFailed: lib?.failed ?? false,
     };
   }
 

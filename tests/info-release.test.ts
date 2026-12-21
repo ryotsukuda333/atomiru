@@ -100,6 +100,18 @@ describe('ナビゲーション: ロゴで探すTOP・メニュー・データ�
     expect(fn).not.toMatch(/storage\.(clear|reset|put|delete|apply|save|skip)/i);
   });
 
+  it('goHome は移動の通知（「探すのトップに戻りました」）を出さない。実エラーの通知は絞り込み側に残す', () => {
+    const fn = appSource.match(/private goHome\(\): void \{[\s\S]*?\n  \}\n/)![0];
+    expect(appSource).not.toContain('探すのトップに戻りました');
+    expect(fn).not.toMatch(/this\.announce\(/);
+    // 消すのは取消対象の判断結果文だけ（エラー文は残す）。
+    expect(fn).toContain('if (this.undo && this.notice === this.undo.label) this.notice = \'\';');
+    const filter = appSource.match(/private async changeFilter\(filter: Filter\)[\s\S]*?\n  \}\n/)![0];
+    expect(filter).toContain("this.announce('絞り込みを端末に保存できませんでした（この画面では適用中）')");
+    // 読み上げ領域自体は維持。
+    expect(appSource).toContain("h('p', { class: 'live', 'aria-live': 'polite', role: 'status' })");
+  });
+
   it('右上はハンバーガー（3本線）の「メニュー」。歯車・「設定」ラベルは残さない', () => {
     expect(iconsSource).toContain("menu: [['path', { d: 'M4 6h16M4 12h16M4 18h16' }]]");
     expect(iconsSource).not.toMatch(/gear/);
@@ -126,6 +138,29 @@ describe('ナビゲーション: ロゴで探すTOP・メニュー・データ�
     expect(settingsSource).toMatch(/'data-dlock': true, 'data-menu-item'/);
     expect(appSource).toContain("this.openSettings('data') }, 'スキップを見直す')");
     expect(infoSource).toContain("'← メニューに戻る'");
+  });
+});
+
+describe('「アトミルとは」はメニューから既存の案内dialogで開く（T117）', () => {
+  it('メニューの案内項目の先頭に「アトミルとは」。上部のアイコンは増やさない', () => {
+    expect(settingsSource).toContain("const INFO_PAGES: readonly InfoPage[] = ['about', 'notices', 'credits', 'terms', 'privacy'];");
+    expect(infoSource).toContain("about: 'アトミルとは',");
+    const header = appSource.slice(appSource.indexOf("'header',"), appSource.indexOf('this.view,'));
+    expect(header).toContain("h('div', { class: 'header-actions' }, this.noticesButton, this.settingsButton)");
+    expect(header.match(/'header-button'/g) ?? []).toHaveLength(0);
+    expect(appSource.match(/class: 'header-button'/g)).toHaveLength(2);
+  });
+
+  it('既存の案内dialog（戻る・閉じる・Escape・focus復帰）で本文を表示する', () => {
+    expect(infoSource).toMatch(/page === 'about'\s*\?\s*renderAbout\(\)/);
+    expect(infoSource).toContain("const PAGE_ORDER: readonly InfoPage[] = ['about', 'notices', 'credits', 'terms', 'privacy'];");
+    const fn = infoSource.match(/function renderAbout\(\)[\s\S]*?\n\}/)![0];
+    expect(fn).toContain('ABOUT_LEAD');
+    expect(fn).toContain('ABOUT_PARAGRAPHS.map');
+    // 戻る（メニューへ）・閉じる・Escape・focus復帰は全ページ共通の処理。
+    expect(infoSource).toContain("'← メニューに戻る'");
+    expect(infoSource).toMatch(/addEventListener\('cancel'/);
+    expect(infoSource).toMatch(/addEventListener\('close', \(\) => \{\s*dialog\.remove\(\);\s*if \(closeAll && ctx\.onCloseAll\) ctx\.onCloseAll\(\);\s*else ctx\.opener\.focus\(\);/);
   });
 });
 

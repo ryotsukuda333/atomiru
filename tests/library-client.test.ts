@@ -251,6 +251,38 @@ describe('LibraryFeed', () => {
     expect(calls.every((u) => u.startsWith(P))).toBe(true);
   });
 
+  it('loadedAtはページ読込に成功した端末時刻だけを保持する（失敗・context・作品の取得日時では変えない）', async () => {
+    let clock = NOW;
+    let fail = false;
+    const fetch: FetchPort = async (url) => {
+      // contextは26時間前の短期一覧、作品は10日前の取得。
+      const old = {
+        version: '2026-12-19',
+        jobDateJst: '2026-12-19',
+        sourceFetchedAt: iso(NOW - 26 * HOUR_MS),
+        publishPreparedAt: iso(NOW - 26 * HOUR_MS),
+        freshUntil: iso(NOW - 2 * HOUR_MS),
+        expiresAt: iso(NOW + 46 * HOUR_MS),
+      };
+      if (url === P) return json({ context: context(old), total: 9999, items: [entry(1, iso(NOW - 240 * HOUR_MS))], nextBefore: 90 });
+      if (fail) return new Response('x', { status: 503 });
+      return json({ total: 9999, items: [entry(2, iso(NOW - 240 * HOUR_MS))], nextBefore: 80 });
+    };
+    const r = await LibraryFeed.start({ fetch, now: () => clock, startKey }, new Set());
+    if (r.kind !== 'ok') throw new Error('fallback');
+    const feed = r.feed;
+    expect(feed.loadedAt).toBe(iso(NOW));
+    expect(feed.loadedAt).not.toBe(feed.context.sourceFetchedAt);
+    clock = NOW + 3 * HOUR_MS;
+    fail = true;
+    expect(await feed.loadMore(new Set())).toBe('error');
+    expect(feed.loadedAt, '失敗では更新しない').toBe(iso(NOW));
+    fail = false;
+    clock = NOW + 4 * HOUR_MS;
+    expect(await feed.loadMore(new Set(), true)).toBe('added');
+    expect(feed.loadedAt).toBe(iso(NOW + 4 * HOUR_MS));
+  });
+
   it('既定の開始点は起動ごとの乱数で32種類（1+k*2^47）のどれか。URLにはstartとbefore以外を付けない', async () => {
     const calls: string[] = [];
     const fetch: FetchPort = async (url) => {
@@ -301,8 +333,15 @@ describe('App: 長期DBの組込み（ソース確認）', () => {
   });
 
   it('過去の候補は現在の配信を保証しない旨を案内・詳細に出す', () => {
-    expect(infoSource).toContain('過去の候補は現在も配信されているとは限りません');
+    expect(infoSource).toContain('過去の取得時に配信されていた作品も含み、現在も配信されているとは限りません');
     expect(appSource).toContain('現在も配信されているとは限りません');
+  });
+
+  it('案内には長期DBのページ読込成功時刻を渡し、予備の短期一覧の日時を長期DBの更新日時として使わない', () => {
+    const fn = appSource.match(/private sourceInfo\(\): SourceInfo \{[\s\S]*?\n  \}\n/)![0];
+    expect(fn).toContain('libraryLoadedAt: lib?.loadedAt ?? null');
+    expect(fn).toContain('libraryFailed: lib?.failed ?? false');
+    expect(fn).not.toMatch(/libraryLoadedAt: [^\n]*sourceFetchedAt/);
   });
 });
 

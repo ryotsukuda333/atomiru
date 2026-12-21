@@ -258,6 +258,11 @@ export class LibraryFeed {
   autoPages = 0;
   failed = false;
   private readonly createdAt: string;
+  /**
+   * この端末でページの読込に最後に成功した時刻（端末時計のISO）。案内の「この端末で候補を読み込んだ日時」に使う。
+   * 各作品の配信情報の取得日時（作品ごとに異なる）や短期版contextの日時ではない。失敗では更新しない。
+   */
+  private loadedAtValue: string;
 
   private constructor(
     private readonly deps: LibraryFeedDeps,
@@ -270,7 +275,13 @@ export class LibraryFeed {
     this.total = first.total;
     this.nextBefore = first.nextBefore;
     this.createdAt = new Date(deps.now()).toISOString();
+    this.loadedAtValue = this.createdAt;
     this.add(first.items, decided);
+  }
+
+  /** 最後にページの読込に成功した端末時刻（初回ページ成功時から始まる）。 */
+  get loadedAt(): string {
+    return this.loadedAtValue;
   }
 
   /** 初回ページをランダムな開始点から読む。contextが無い/不正/期限切れ・作品0件ならfallback。 */
@@ -358,6 +369,7 @@ export class LibraryFeed {
         return 'error';
       }
       this.requested.add(before);
+      this.loadedAtValue = new Date(this.deps.now()).toISOString();
       this.autoPages++;
       this.total = r.page.total;
       this.nextBefore = r.page.nextBefore;

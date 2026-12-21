@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import indexHtml from '../index.html?raw';
 import appSource from '../src/ui/app.ts?raw';
+import { ABOUT_LEAD, ABOUT_PARAGRAPHS, ABOUT_TITLE } from '../src/ui/info';
 import { applySiteHead, DEMO_ROBOTS_META, websiteJsonLd } from '../vite.config';
 import { PublicSiteUrlError } from '../src/ui/share';
 
@@ -86,25 +87,38 @@ describe('ビルド時head（applySiteHead）', () => {
 
 describe('JavaScript実行前の本文', () => {
   const body = indexHtml.slice(indexHtml.indexOf('<body>'));
-  // #app は起動時に中身が置き換わる。説明（footer）はその外に残る。
-  const app = body.slice(body.indexOf('<div id="app"'), body.indexOf('<footer class="about">'));
-  const about = body.match(/<footer class="about">[\s\S]*?<\/footer>/)?.[0] ?? '';
+  // #app は起動時に中身が置き換わる。本文（アトミルとは）もこの中に置き、#appの外には何も置かない。
+  const app = body.slice(body.indexOf('<div id="app"'), body.indexOf('<script type="module"'));
+  const about = app.match(/<section class="boot-about"[\s\S]*?<\/section>/)?.[0] ?? '';
   const styles = read('../src/styles.css');
 
   it('h1は#app内に1つだけで、起動後はヘッダーのロゴのh1だけになる', () => {
     expect(body.match(/<h1\b/g)).toHaveLength(1);
     expect(app).toMatch(/<h1 class="boot-title">アトミル｜[^<]+<\/h1>/);
-    // #app のdivは説明の手前で閉じている。
+    // #app のdivは閉じており、その後ろ（scriptの手前）に本文を置かない。
     expect(app.match(/<div\b/g)).toHaveLength(app.match(/<\/div>/g)!.length);
+    expect(app.trim().endsWith('</div>')).toBe(true);
+    expect(body).not.toMatch(/<footer|<details|class="about"/);
     expect(appSource).toContain('root.replaceChildren(');
     expect(appSource.match(/'h1'/g)).toHaveLength(1);
   });
 
   it('起動中の画面は初期HTMLと同じ文を出す（ちらつき防止）', () => {
-    for (const c of ['boot-title', 'boot-lead']) {
-      const text = app.match(new RegExp(`class="${c}">([^<]+)<`))![1]!;
-      expect(appSource).toContain(`h('p', { class: '${c}' }, '${text}')`);
-    }
+    expect(app.match(/class="boot-title">([^<]+)</)![1]).toBe(ABOUT_TITLE);
+    expect(app.match(/class="boot-lead">([^<]+)</)![1]).toBe(ABOUT_LEAD);
+    expect(appSource).toContain("h('p', { class: 'boot-title' }, ABOUT_TITLE)");
+    expect(appSource).toContain("h('p', { class: 'boot-lead' }, ABOUT_LEAD)");
+    expect(appSource).toMatch(/class: 'boot-about'[\s\S]{0,160}'アトミルとは'\),\s*\.\.\.ABOUT_PARAGRAPHS\.map/);
+  });
+
+  it('JavaScript実行後も、サイトの見出しと使い方の短い説明はヘッダー（起動後も残る領域）のDOMに残る', () => {
+    const header = appSource.slice(appSource.indexOf("'header',"), appSource.indexOf("h('div', { class: 'header-actions' }"));
+    // 見出しはh1の中（ロゴのボタンの外）でh1の名前は「アトミル｜…」。ボタンの名前は「アトミル」のまま。
+    expect(header).toMatch(/alt: 'アトミル'[^)]*\),\s*\),\s*(\/\/[^\n]*\n\s*)?h\('span', \{ class: 'visually-hidden', 'data-fid': 'site-title' \}, ABOUT_TITLE\.replace\(\/\^アトミル\/, ''\)\)/);
+    expect(header).toContain("h('p', { class: 'visually-hidden', 'data-fid': 'site-lead' }, ABOUT_LEAD)");
+    expect(ABOUT_TITLE.startsWith('アトミル｜')).toBe(true);
+    // 起動中（.booting）はヘッダーを隠すだけで、DOMからは除かない。
+    expect(appSource).toContain("this.root.classList.toggle('booting', booting);");
   });
 
   it('「読み込み中」とnoscriptだけを検索の抜粋から外す（data-nosnippetが有効なdivに付ける）', () => {
@@ -115,8 +129,9 @@ describe('JavaScript実行前の本文', () => {
     expect(body.match(/読み込み中/g)).toHaveLength(1);
   });
 
-  it('#appの外の通常のdetailsに、対象・使い方・保存・配信確認の説明がある', () => {
-    expect(about).toMatch(/<details>\s*<summary>アトミルとは<\/summary>/);
+  it('#app内の通常の段落に、対象・使い方・保存・配信確認の説明があり、案内の「アトミルとは」と同じ文', () => {
+    expect(about).toMatch(/<h2 id="boot-about-title">アトミルとは<\/h2>/);
+    expect([...about.matchAll(/<p>([^<]+)<\/p>/g)].map((m) => m[1])).toEqual([...ABOUT_PARAGRAPHS]);
     for (const w of [
       'Netflix・Prime Video・U-NEXT・Hulu・ABEMAのいずれか', '映画・ドラマ・アニメ', '画像', '1作ずつ', '右へスワイプ', '左へスワイプ',
       'あとで観る', 'ログインは不要', 'この端末のブラウザー内だけに保存', '各配信サービスで確認', '非公式',
@@ -124,12 +139,14 @@ describe('JavaScript実行前の本文', () => {
       expect(about).toContain(w);
     }
     expect(body).not.toMatch(/\shidden\b|display:\s*none|visually-hidden/);
-    expect(styles.match(/\n\.about[^{]*\{[^}]*\}/g)!.join('')).not.toMatch(/display: none|clip|opacity|position/);
+    expect(styles.match(/\n\.boot-about[^{]*\{[^}]*\}/g)!.join('')).not.toMatch(/display: none|clip|opacity|position/);
+    expect(styles).not.toMatch(/\n\.about[ {]/);
   });
 
-  it('起動画面は説明を覆わず、JavaScript無効時は「読み込み中」を出さない', () => {
+  it('起動画面は説明を覆わず、JavaScript無効時は「読み込み中」を出さない（説明は隠さない）', () => {
     expect(styles.match(/\n\.boot \{[^}]*\}/)![0]).not.toMatch(/position|inset|z-index/);
     expect(styles).toMatch(/@media \(scripting: none\) \{[\s\S]*?\.boot-text \{\s*display: none;/);
+    expect(styles.match(/@media \(scripting: none\) \{[\s\S]*?\n\}/)![0]).not.toContain('boot-about');
   });
 });
 

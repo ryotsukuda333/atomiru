@@ -90,7 +90,8 @@ export const TRAILER_MODE_LABELS: Record<TrailerMode, string> = {
   off: 'オフ',
 };
 
-const INFO_PAGES: readonly InfoPage[] = ['notices', 'credits', 'terms', 'privacy'];
+/** メニューの案内項目。「アトミルとは」は先頭（上部アイコンは増やさず、メニューからだけ開く）。 */
+const INFO_PAGES: readonly InfoPage[] = ['about', 'notices', 'credits', 'terms', 'privacy'];
 
 const BACKUP_ERRORS: Record<BackupErrorCode, string> = {
   'too-large': 'ファイルが大きすぎます（5MBまで）。読み込みませんでした',
