@@ -507,7 +507,7 @@ test('shared: ヘッダーはアトミル＋お知らせ＋メニューの1行�
   const items = notices.locator('.notice');
   // お知らせは「アクセス解析」「予告編の自動再生」「リリースしました」の3件（新しい順、同日は予告編が先）。
   await expect(items).toHaveCount(3);
-  await expect(items.locator('.notice-title')).toHaveText(['アクセス解析（許可制）を追加しました', '予告編の自動再生を追加しました', 'アトミルをリリースしました']);
+  await expect(items.locator('.notice-title')).toHaveText(['アクセス解析（Google Analytics）を追加しました', '予告編の自動再生を追加しました', 'アトミルをリリースしました']);
   await expect(items.nth(0).locator('time')).toHaveAttribute('datetime', '2026-12-21');
   for (let i = 1; i < 3; i++) {
     await expect(items.nth(i).locator('time')).toHaveAttribute('datetime', '2026-12-20');

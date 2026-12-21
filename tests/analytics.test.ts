@@ -1,4 +1,4 @@
-// Google Analytics（許可制・本番トップだけ・ページ表示1回＋標準の自動計測）の回帰テスト。実際の通信はしない（DOMは最小の代用品）。
+// Google Analytics（日本は初期設定オン・他は許可制・本番トップだけ・ページ表示1回＋標準の自動計測）の回帰テスト。実際の通信はしない（DOMは最小の代用品）。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import analyticsSource from '../src/analytics.ts?raw';
 import infoSource from '../src/ui/info.ts?raw';
@@ -59,6 +59,7 @@ interface Env {
   map: Map<string, string>;
   cookies: string[];
   reload: ReturnType<typeof vi.fn>;
+  fetch: ReturnType<typeof vi.fn>;
 }
 
 interface Options {
@@ -67,7 +68,12 @@ interface Options {
   pathname?: string;
   production?: boolean;
   storage?: 'ok' | 'readonly' | 'throws' | 'none';
+  /** 国の判定APIの代用品。既定は日本以外。 */
+  region?: (url: string, init: RequestInit) => Promise<unknown>;
 }
+
+const reply = (body: unknown, ok = true) => async (): Promise<unknown> => ({ ok, json: async () => body });
+const JP = reply({ jp: true });
 
 async function boot(o: Options = {}): Promise<Env> {
   const map = new Map<string, string>(o.saved ? [[KEY, o.saved]] : []);
@@ -107,10 +113,13 @@ async function boot(o: Options = {}): Promise<Env> {
     href: 'https://atomiru.pages.dev/?q=secret',
     reload,
   });
+  const fetch = vi.fn(o.region ?? reply({ jp: false }));
+  vi.stubGlobal('fetch', fetch);
   vi.resetModules();
   const mod = await import('../src/analytics');
   mod.initAnalytics(o.production ?? true);
-  return { mod, win, body, head, app, map, cookies, reload };
+  await vi.advanceTimersByTimeAsync(0);
+  return { mod, win, body, head, app, map, cookies, reload, fetch };
 }
 
 const banner = (e: Env): FakeElement | undefined => e.body.children.find((c) => c.attrs['data-fid'] === 'analytics-consent');
@@ -131,7 +140,7 @@ afterEach(() => {
 });
 
 describe('許可されるまで読み込まない', () => {
-  it('初回は同意欄だけを出し、スクリプトもgtagも用意しない。ボタンは同じ見た目の2つ', async () => {
+  it('日本以外の初回は同意欄だけを出し、スクリプトもgtagも用意しない。ボタンは同じ見た目の2つ', async () => {
     const e = await boot();
     expectSilent(e);
     const text = banner(e)!.textContent;
@@ -164,6 +173,9 @@ describe('許可されるまで読み込まない', () => {
     ['localhost', { origin: 'http://127.0.0.1:4173' }],
     ['ルート以外', { pathname: '/share/movie/1' }],
   ] as const)('対象外（%s）では許可が保存済みでも何もしない', async (_name, o) => {
+    const fresh = await boot({ region: JP, ...o });
+    expect(fresh.fetch).not.toHaveBeenCalled();
+    expectSilent(fresh);
     const e = await boot({ saved: 'granted', ...o });
     expect(banner(e)).toBeUndefined();
     expect(e.mod.analyticsAvailable()).toBe(false);
@@ -231,7 +243,7 @@ describe('許可後の送信', () => {
     expect(vi.getTimerCount()).toBe(0);
     for (const type of ['click', 'auxclick']) e.win.dispatchEvent(new Event(type));
     expect(e.win[DISABLE]).toBe(false);
-    expect(analyticsSource).not.toMatch(/setTimeout|event_callback|'(aux)?click'/);
+    expect(analyticsSource).not.toMatch(/event_callback|'(aux)?click'/);
   });
 });
 
@@ -247,12 +259,13 @@ describe('撤回', () => {
     }
   });
 
-  it('拒否を書けない時も以前の許可を消してから再読み込みする', async () => {
+  it('拒否を書けない時も以前の許可を消して止める。再読み込みで計測を再開させない', async () => {
     const e = await boot({ saved: 'granted', storage: 'readonly' });
     expect(e.mod.setAnalyticsConsent('denied')).toBe(false);
     expect(e.map.has(KEY)).toBe(false);
     expect(e.win[DISABLE]).toBe(true);
-    expect(e.reload).toHaveBeenCalledTimes(1);
+    expect(e.mod.analyticsState()).toBe('off');
+    expect(e.reload).not.toHaveBeenCalled();
   });
 
   it('別のタブでの撤回・消去でもこのタブを止める', async () => {
@@ -263,7 +276,207 @@ describe('撤回', () => {
   });
 });
 
+const storageEvent = (e: Env, value: string | null, key: string | null = KEY): void => {
+  if (value === null) e.map.delete(KEY);
+  else e.map.set(KEY, value);
+  e.win.dispatchEvent(Object.assign(new Event('storage'), { key }));
+};
+/** 途中から保存できなくなった保存領域。 */
+const breakStorage = (): void => {
+  const setItem = (): never => {
+    throw new Error('quota');
+  };
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem, removeItem: () => {} });
+};
+
+describe('日本の初期設定オン', () => {
+  it('未選択なら同一オリジンで判定し、同意欄なしで1回だけ計測する。選択としては保存せずCookieも消さない', async () => {
+    const e = await boot({ region: JP });
+    expect(e.fetch).toHaveBeenCalledTimes(1);
+    expect(e.fetch.mock.calls[0]![0]).toBe('/api/analytics-region');
+    expect(e.fetch.mock.calls[0]![1]).toMatchObject({ cache: 'no-store', credentials: 'omit' });
+    expect(banner(e)).toBeUndefined();
+    expect(e.head.children).toHaveLength(1);
+    expect(commands(e).filter((c) => c[0] === 'config')).toHaveLength(1);
+    expect(e.mod.analyticsState()).toBe('auto');
+    expect(e.map.size).toBe(0);
+    expect(e.cookies).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('日本以外で開き直すと許可制に戻り、残ったCookieを消す', async () => {
+    const e = await boot();
+    expect(banner(e)).toBeDefined();
+    expect(e.cookies.some((c) => c.startsWith('_ga='))).toBe(true);
+    expect(e.mod.analyticsState()).toBe('off');
+    expectSilent(e);
+  });
+
+  it.each(['granted', 'denied'] as const)('保存済みの%sを優先し、国を判定しない', async (saved) => {
+    const e = await boot({ saved, region: JP });
+    expect(e.fetch).not.toHaveBeenCalled();
+    expect(banner(e)).toBeUndefined();
+    expect(e.mod.analyticsState()).toBe(saved);
+    expect(e.head.children).toHaveLength(saved === 'granted' ? 1 : 0);
+  });
+
+  it.each([
+    ['通信失敗', () => Promise.reject(new TypeError('network'))],
+    ['エラー応答', reply({ jp: true }, false)],
+    ['JSONでない', async () => ({ ok: true, json: () => Promise.reject(new SyntaxError()) })],
+    ['null', reply(null)],
+    ['真偽値以外', reply({ jp: 'true' })],
+  ] as [string, NonNullable<Options['region']>][])('判定できない（%s）時は許可制', async (_name, region) => {
+    const e = await boot({ region });
+    expect(banner(e)).toBeDefined();
+    expectSilent(e);
+  });
+
+  it('応答がなければ時間切れで許可制にする', async () => {
+    const e = await boot({
+      region: (_url, init) => new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(new Error('abort')))),
+    });
+    expect(e.mod.analyticsState()).toBe('pending');
+    expect(banner(e)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(banner(e)).toBeDefined();
+    expectSilent(e);
+  });
+
+  it.each(['readonly', 'throws', 'none'] as const)('選択を保存できない（%s）環境では判定も計測もしない', async (storage) => {
+    const e = await boot({ storage, region: JP });
+    expect(e.fetch).not.toHaveBeenCalled();
+    expectSilent(e);
+  });
+
+  it('設定から停止すると保存・Cookie削除・再読み込みし、再び許可もできる', async () => {
+    const e = await boot({ region: JP });
+    expect(e.mod.setAnalyticsConsent('denied')).toBe(true);
+    expect(e.map.get(KEY)).toBe('denied');
+    expect(e.win[DISABLE]).toBe(true);
+    expect(e.cookies.some((c) => c.startsWith('_ga=') && c.includes('Max-Age=0'))).toBe(true);
+    expect(e.reload).toHaveBeenCalledTimes(1);
+    const next = await boot({ saved: 'denied', region: JP });
+    expectSilent(next);
+    expect(next.mod.setAnalyticsConsent('granted')).toBe(true);
+    expect(next.head.children).toHaveLength(1);
+    expect(next.mod.analyticsState()).toBe('granted');
+  });
+
+  it('計測中に明示的に許可しても二重に読み込まない', async () => {
+    const e = await boot({ region: JP });
+    expect(e.mod.setAnalyticsConsent('granted')).toBe(true);
+    expect(e.head.children).toHaveLength(1);
+    expect(commands(e).filter((c) => c[0] === 'config')).toHaveLength(1);
+    expect(e.mod.analyticsState()).toBe('granted');
+  });
+
+  it.each(['granted', 'denied'] as const)('計測中に保存できなくなったら、%sのどちらを選んでも止める', async (value) => {
+    const e = await boot({ region: JP });
+    breakStorage();
+    expect(e.mod.setAnalyticsConsent(value)).toBe(false);
+    expect(e.win[DISABLE]).toBe(true);
+    expect(e.mod.analyticsState()).toBe('off');
+    expect(e.reload).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['拒否', 'denied', KEY],
+    ['全消去', null, null],
+  ] as const)('計測中の別タブでの%sで止めて設定へ知らせ、許可し直せば再開する', async (_name, value, key) => {
+    const e = await boot({ region: JP });
+    const seen: string[] = [];
+    e.mod.watchAnalytics(() => seen.push(e.mod.analyticsState()));
+    storageEvent(e, value, key);
+    expect(e.win[DISABLE]).toBe(true);
+    expect(seen).toEqual([value ?? 'off']);
+    storageEvent(e, 'granted');
+    expect(e.win[DISABLE]).toBe(false);
+    expect(e.head.children).toHaveLength(1);
+    expect(seen.at(-1)).toBe('granted');
+  });
+});
+
+describe('国の判定中の競合', () => {
+  /** 中断を無視して遅れて「日本」を返す、最も不利な応答。 */
+  async function held(): Promise<{ e: Env; finish: () => Promise<void> }> {
+    let resolve!: (v: unknown) => void;
+    const e = await boot({ region: () => new Promise((r) => (resolve = r)) });
+    expect(e.mod.analyticsState()).toBe('pending');
+    return {
+      e,
+      finish: async () => {
+        resolve({ ok: true, json: async () => ({ jp: true }) });
+        await vi.advanceTimersByTimeAsync(0);
+      },
+    };
+  }
+
+  it('設定で拒否したら、後から日本と分かっても計測しない', async () => {
+    const { e, finish } = await held();
+    expect(e.mod.setAnalyticsConsent('denied')).toBe(true);
+    await finish();
+    expectSilent(e);
+    expect(banner(e)).toBeUndefined();
+    expect(e.mod.analyticsState()).toBe('denied');
+  });
+
+  it('拒否を保存できなくても、このページでは計測しない', async () => {
+    const { e, finish } = await held();
+    breakStorage();
+    expect(e.mod.setAnalyticsConsent('denied')).toBe(false);
+    await finish();
+    expectSilent(e);
+  });
+
+  it('設定で許可したら1回だけ読み込む', async () => {
+    const { e, finish } = await held();
+    e.mod.setAnalyticsConsent('granted');
+    await finish();
+    expect(e.head.children).toHaveLength(1);
+    expect(e.mod.analyticsState()).toBe('granted');
+  });
+
+  it('別タブの拒否を優先する（イベントが届く前でも）', async () => {
+    const a = await held();
+    storageEvent(a.e, 'denied');
+    await a.finish();
+    expectSilent(a.e);
+    const b = await held();
+    b.e.map.set(KEY, 'denied');
+    await b.finish();
+    expectSilent(b.e);
+    expect(banner(b.e)).toBeUndefined();
+  });
+
+  it('設定画面を開いたまま判定が終わると、表示を更新できる', async () => {
+    const { e, finish } = await held();
+    const seen: string[] = [];
+    e.mod.watchAnalytics(() => seen.push(e.mod.analyticsState()));
+    await finish();
+    expect(seen).toEqual(['auto']);
+  });
+});
+
 describe('組み込みと説明', () => {
+  it('利用規約とお知らせにも、送信先・日本の初期設定・送る情報・停止方法を明記する', () => {
+    const terms = infoSource.slice(infoSource.indexOf("'data-fid': 'terms-analytics'"), infoSource.indexOf("'6. 提供の変更"));
+    const notice = infoSource.slice(infoSource.indexOf("date: '2026-12-21'"), infoSource.indexOf("title: '予告編の自動再生"));
+    for (const text of [terms, notice]) {
+      for (const t of ['Google LLC', '利用者数の推移', '初期設定でオン', 'Cookie', 'IPアドレス', '許可したときだけ', '「許可しない」', 'メニューの「設定」']) {
+        expect(text).toContain(t);
+      }
+    }
+    expect(terms).toContain('analyticsLinks()');
+    expect(infoSource).not.toContain('許可制');
+  });
+
+  it('設定は未選択の状態（日本の初期設定・確認中・オフ）を選択済みと区別し、状態の変化に追従する', () => {
+    for (const t of ["auto: 'オン（日本の初期設定）'", "pending: '初期設定を確認中'", "off: 'オフ（許可していません）'", 'watchAnalytics(refresh)']) {
+      expect(settingsSource).toContain(t);
+    }
+  });
+
   it('本番ビルドかつ共通候補モードだけを対象にし、設定画面に変更欄を置く', () => {
     expect(mainSource).toContain("initAnalytics(import.meta.env.PROD && mode === 'shared')");
     const prefs = settingsSource.slice(settingsSource.indexOf('const prefsScreen'), settingsSource.indexOf('const backBtn'));
@@ -273,7 +486,7 @@ describe('組み込みと説明', () => {
   it('プライバシーポリシーに目的・Google・送信項目・Cookie・変更方法・Googleポリシーを明記する', () => {
     const start = infoSource.indexOf("'data-fid': 'privacy-analytics'");
     const sec = infoSource.slice(start, infoSource.indexOf("'4. 本ポリシーの変更'"));
-    for (const t of ['利用者数の推移', 'Google LLC', '固定のページURL', '滞在時間', '初めての訪問', '参照元のページは空の値','IPアドレス', '_ga', '最長2年間', 'バックアップには含めません', 'メニューの「設定」', 'LINKS.googlePrivacy', 'LINKS.googlePartnerSites']) {
+    for (const t of ['利用者数の推移', 'Google LLC', '固定のページURL', '滞在時間', '初めての訪問', '参照元のページは空の値','IPアドレス', '_ga', '最長2年間', 'バックアップには含めません', 'メニューの「設定」', 'analyticsLinks()', '日本からのアクセスと判定した場合は、初期設定でオン', '判定できない場合は、許可したときだけ', 'Cloudflare', '国やIPアドレスを保存せず']) {
       expect(sec).toContain(t);
     }
   });

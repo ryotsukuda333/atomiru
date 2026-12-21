@@ -52,10 +52,11 @@ export interface Notice {
 export const NOTICES: readonly Notice[] = [
   {
     date: '2026-12-21',
-    title: 'アクセス解析（許可制）を追加しました',
+    title: 'アクセス解析（Google Analytics）を追加しました',
     body: [
-      '利用者数の推移を知るため、Google Analyticsを追加しました。許可した場合だけGoogleのCookieを保存し、ページの表示や滞在時間などをGoogleへ送ります。作品名や「あとで観る」「スキップ」の記録は送りません。',
-      '許可しなくても、すべての機能を同じように使えます。選択は右上のメニューの「設定」でいつでも変更できます。これに伴い、プライバシーポリシーを更新しました。',
+      '利用者数の推移を知るため、Google LLCのGoogle Analyticsを追加しました。日本からのアクセスでは初期設定でオンになり、GoogleのCookieを保存して、ページの表示や滞在時間、ブラウザーの種類、IPアドレスなどをGoogleへ送ります。それ以外の地域や、地域を判定できない場合は、許可したときだけ使います。',
+      '作品名、スワイプの操作、「あとで観る」「スキップ」の記録は送りません。広告にも使いません。',
+      '止めたい場合は、右上のメニューの「設定」にある「アクセス解析（Google Analytics）」で「許可しない」を選んでください。すぐに停止してCookieを消します。止めても、すべての機能を同じように使えます。すでに選択した方の設定はそのまま優先します。これに伴い、利用規約とプライバシーポリシーを更新しました。',
     ],
   },
   {
@@ -190,8 +191,8 @@ function list(...items: string[]): HTMLElement {
 /** 規約・ポリシーの制定日（公開日）。 */
 export const POLICY_EFFECTIVE_DATE = '2026-12-20';
 
-/** プライバシーポリシーの最終改定日。 */
-export const PRIVACY_REVISED_DATE = '2026-12-21';
+/** 利用規約・プライバシーポリシーの最終改定日。 */
+export const POLICY_REVISED_DATE = '2026-12-21';
 
 function effectiveDate(revised?: string): HTMLElement {
   return h(
@@ -297,9 +298,18 @@ function youtubeLinks(): HTMLElement {
   );
 }
 
+function analyticsLinks(): HTMLElement {
+  return h(
+    'p',
+    { class: 'info-links' },
+    externalLink(LINKS.googlePrivacy, 'Googleプライバシーポリシー'),
+    externalLink(LINKS.googlePartnerSites, 'Googleによるサイト・アプリの情報の利用'),
+  );
+}
+
 function renderTerms(): HTMLElement[] {
   return [
-    effectiveDate(),
+    effectiveDate(POLICY_REVISED_DATE),
     section(
       '1. 本サービスについて',
       h('p', {}, 'アトミル（以下「本サービス」）は、TMDBの日本向け定額配信情報をもとに、Netflix・Prime Video・U-NEXT・Hulu・ABEMAのうち情報を取得できたサービスのいずれかで配信されている可能性のある作品を候補として表示し、「あとで観る」「スキップ」をこの端末に記録できる非公式・非商用のサービスです。'),
@@ -348,6 +358,15 @@ function renderTerms(): HTMLElement[] {
       '5. 記録の管理',
       h('p', {}, '記録はこの端末のブラウザー内だけに保存されます。ブラウザーのデータ削除等で失われることがあるため、必要に応じてメニューの「データ管理」からバックアップを書き出してください。'),
     ),
+    h(
+      'section',
+      { class: 'info-section', 'data-fid': 'terms-analytics' },
+      h('h3', {}, '5-2. アクセス解析'),
+      h('p', {}, '本サービスは、利用者数の推移を知るためだけに、公開サイトのトップページでGoogle LLCの「Google Analytics 4」を使います。日本からのアクセスでは初期設定でオンになり、それ以外の地域や、地域を判定できない場合は、許可したときだけ使います。'),
+      h('p', {}, 'オンの間はCookieを使い、ページの表示、滞在時間、ブラウザーや端末の種類、IPアドレスなどを端末からGoogle LLCへ送ります。作品名、スワイプなどの操作の内容、記録は送りません。広告には使いません。'),
+      h('p', {}, 'メニューの「設定」にある「アクセス解析（Google Analytics）」で「許可しない」を選ぶと、いつでも停止できます。停止しても、すべての機能を使えます。送る情報の詳細は、プライバシーポリシーの「3-3. アクセス解析（Google Analytics）」に記載しています。'),
+      analyticsLinks(),
+    ),
     section(
       '6. 提供の変更・中断と免責',
       h('p', {}, '本サービスは現状のまま提供します。予告なく内容の変更・中断・終了をすることがあります。法令で認められる範囲で、本サービスの利用により生じた損害について責任を負いません。'),
@@ -366,7 +385,7 @@ function renderTerms(): HTMLElement[] {
 
 function renderPrivacy(): HTMLElement[] {
   return [
-    effectiveDate(PRIVACY_REVISED_DATE),
+    effectiveDate(POLICY_REVISED_DATE),
     section(
       '1. 端末に保存する情報',
       h('p', {}, '次の情報は、この端末のブラウザー内（IndexedDB）だけに保存し、本サービスのサーバーへは送りません。'),
@@ -409,8 +428,15 @@ function renderPrivacy(): HTMLElement[] {
       'section',
       { class: 'info-section', 'data-fid': 'privacy-analytics' },
       h('h3', {}, '3-3. アクセス解析（Google Analytics）'),
-      h('p', {}, '本サービスの利用者数の推移を知るためだけに、Google LLCの「Google Analytics 4」を使います。公開サイトのトップページで許可した場合だけ読み込みます。許可する前や許可しない場合、選択を端末に保存できない場合は、Google Analyticsの読み込みも通信もしません。許可しなくても、すべての機能を使えます。'),
-      h('p', {}, '許可した場合、ページを開いたときの表示1回と、Google Analyticsが標準で自動計測する滞在時間などを、端末からGoogleへ直接送ります。送る情報は次のとおりです。'),
+      h('p', {}, '本サービスの利用者数の推移を知るためだけに、公開サイトのトップページでGoogle LLCの「Google Analytics 4」を使います。使うかどうかは次のように決まります。'),
+      list(
+        '「許可する」「許可しない」を選んだことがある場合は、その選択に従います。',
+        '選んだことがなく、日本からのアクセスと判定した場合は、初期設定でオンになります。',
+        '選んだことがなく、日本以外からのアクセスの場合や判定できない場合は、許可したときだけ使います。',
+      ),
+      h('p', {}, '選んだことがない場合は、ページを開くたびに本サービスと同じサイトへ問い合わせ、ホスティング事業者のCloudflareがアクセス元から判定した国をもとに、日本かどうかだけを受け取ります。本サービスは、この判定のために国やIPアドレスを保存せず、判定結果も端末に保存しません。'),
+      h('p', {}, '「許可しない」を選んだ場合や、選択を端末に保存できない場合は、Google Analyticsの読み込みも、Google Analyticsへの通信もしません。使わなくても、すべての機能を使えます。'),
+      h('p', {}, 'オンの場合、ページを開いたときの表示1回と、Google Analyticsが標準で自動計測する滞在時間などを、端末からGoogle LLCへ直接送ります。送る情報は次のとおりです。'),
       list(
         'ページを表示したことと、その日時',
         '初めての訪問かどうか、訪問の開始、ページを画面に表示していた時間（滞在時間）',
@@ -420,14 +446,9 @@ function renderPrivacy(): HTMLElement[] {
         '通信に伴うIPアドレス（Googleがおおよその地域の推定に使います）',
       ),
       h('p', {}, '作品名や記録、絞り込み、スワイプやボタンなどの操作の内容、実際のURLのクエリ、氏名やアカウントなどのIDは、Google Analyticsへ渡しません。参照元のページは空の値を指定し、参照元として扱わない設定にしています。広告向けの機能（Googleシグナル、広告のパーソナライズ、広告用のCookie）は使いません。'),
-      h('p', {}, '許可すると、Google AnalyticsのCookie（「_ga」と、「_ga_」で始まるもの）をこの端末に最長2年間保存します。許可するかどうかの選択はブラウザーのローカルストレージに保存し、バックアップには含めません。'),
-      h('p', {}, '選択は、メニューの「設定」にある「アクセス解析（Google Analytics）」でいつでも変更できます。「許可しない」に変更すると、すぐに送信を止めて上記のCookieを消し、読み込み済みの場合はページを再読み込みします。送信済みの情報はGoogleのポリシーに従って扱われます。'),
-      h(
-        'p',
-        { class: 'info-links' },
-        externalLink(LINKS.googlePrivacy, 'Googleプライバシーポリシー'),
-        externalLink(LINKS.googlePartnerSites, 'Googleによるサイト・アプリの情報の利用'),
-      ),
+      h('p', {}, 'オンの間は、Google AnalyticsのCookie（「_ga」と、「_ga_」で始まるもの）をこの端末に最長2年間保存します。「許可する」「許可しない」の選択はブラウザーのローカルストレージに保存し、バックアップには含めません。初期設定でオンになったことは、選択としては保存しません。選んだことがなく、日本からのアクセスと判定できなかった場合は、以前に保存したこれらのCookieを消します。'),
+      h('p', {}, 'メニューの「設定」にある「アクセス解析（Google Analytics）」で、いつでも停止・再開できます。「許可しない」を選ぶと、すぐに送信を止めて上記のCookieを消し、読み込み済みの場合はページを再読み込みします。再開するときは「許可する」を選びます。送信済みの情報はGoogleのポリシーに従って扱われます。'),
+      analyticsLinks(),
     ),
     section(
       '4. 本ポリシーの変更',

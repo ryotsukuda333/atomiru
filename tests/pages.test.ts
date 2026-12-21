@@ -61,6 +61,46 @@ describe('Pages Functions', () => {
   }
 });
 
+describe('GET /api/analytics-region', () => {
+  const FILE = 'pages/functions/api/analytics-region.js';
+  const call = async (cf: unknown, init: RequestInit = {}, query = '') => {
+    const fetch = vi.fn();
+    const request = new Request(`https://atomiru.pages.dev/api/analytics-region${query}`, init);
+    if (cf !== undefined) Object.defineProperty(request, 'cf', { value: cf });
+    return { res: await (await loadOnRequest(FILE))({ request, env: { ATOMIRU: { fetch } } }), fetch };
+  };
+
+  it('request.cf.countryがJPの時だけtrue。国名を返さず、保存させず、Workerへも渡さない', async () => {
+    const { res, fetch } = await call({ country: 'JP' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ jp: true });
+    expect(res.headers.get('cache-control')).toBe('private, no-store');
+    expect(res.headers.get('content-type')).toContain('application/json');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('不明・日本以外はfalse', async () => {
+    for (const cf of [undefined, null, {}, { country: 'US' }, { country: 'T1' }, { country: 'XX' }, { country: 'jp' }, { country: ['JP'] }]) {
+      expect(await (await call(cf)).res.json(), JSON.stringify(cf)).toEqual({ jp: false });
+    }
+  });
+
+  it('ヘッダーやクエリの国は信用しない', async () => {
+    const headers = { 'cf-ipcountry': 'JP', 'accept-language': 'ja-JP', 'x-forwarded-for': '203.0.113.1' };
+    for (const cf of [undefined, { country: 'US' }]) {
+      expect(await (await call(cf, { headers }, '?country=JP&jp=true')).res.json()).toEqual({ jp: false });
+    }
+  });
+
+  it.each(['POST', 'HEAD', 'PUT', 'DELETE', 'OPTIONS'])('%sは405で断り、Workerへ流さない', async (method) => {
+    const { res, fetch } = await call({ country: 'JP' }, { method });
+    expect(res.status).toBe(405);
+    expect(res.headers.get('allow')).toBe('GET');
+    expect(res.headers.get('cache-control')).toBe('private, no-store');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
 describe('deploy workflow', () => {
   const wf = read('.github/workflows/deploy.yml');
 

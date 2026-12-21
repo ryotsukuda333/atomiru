@@ -69,7 +69,8 @@ npm run test:e2e     # Playwright（ブラウザーは各自で用意）
 
 本番は **Cloudflare Pages（project `atomiru`、本番ブランチ `main`、`https://atomiru.pages.dev`）+ 非公開 Worker（名前 `atomiru`）** で動かします。
 
-- Pages（`pages/`）: `dist/` の静的ファイルを配信します。`/api/*` と `/share/*` だけ Pages Functions（`pages/functions/api/[[path]].js`・`pages/functions/share/[[path]].js`）が Service Binding `ATOMIRU` で元の Request をそのまま Worker へ渡します。同一オリジンのままで、それ以外のパスは静的配信のみです。
+- Pages（`pages/`）で静的ファイルを配信します。`/api/analytics-region` は Pages Functions で Cloudflare の国判定から日本かどうかだけを返します。応答は保存せず、国コードや IP アドレスは返しません。その他の `/api/*` と `/share/*` は Service Binding `ATOMIRU` を通して非公開 Worker に転送します。
+- Google Analytics 4 は本番トップで利用者数の推移を調べるために使います。設定で選んだ許可・拒否を優先します。未選択で日本と判定されたときは自動で計測し、日本以外や地域不明では許可を待ちます。自動判定を本人の許可として記録しません。メニューの「設定」で停止できます。共有ページと開発環境は対象外です。
 - Worker（`wrangler.jsonc`）: `/api/*`・`/share/*` を処理し、KV（`CATALOG_KV`）と Durable Object（`CATALOG_COORDINATOR`）を使います。`workers_dev: false`・`preview_urls: false` で Worker 単体の公開 URL は持ちません。静的ファイル（assets）は持ちません。
 
 ### GitHub Actions（`.github/workflows/deploy.yml`）

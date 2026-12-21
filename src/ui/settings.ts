@@ -1,6 +1,6 @@
 // メニューdialog（項目一覧）と、その中で切り替える設定画面（作品数・表示設定）とデータ管理画面（書き出し・復元・見直し・消去）。
 // 常設タブにはしない。戻る・閉じる・Escape・focus復帰・確認・処理中ロックを持つ。
-import { analyticsAvailable, readAnalyticsConsent, setAnalyticsConsent } from '../analytics';
+import { analyticsAvailable, analyticsState, setAnalyticsConsent, watchAnalytics } from '../analytics';
 import {
   applyRestore,
   checkBackupFileSize,
@@ -157,26 +157,46 @@ function trailerModePref(ctx: SettingsContext): HTMLElement | null {
   );
 }
 
-/** Google Analyticsの許可（計測対象の本番トップだけに出す）。取り消しは即時に反映する。 */
+/** 未選択の間だけ先頭に出す状態の表示。選択肢ではないので、許可・許可しないのどちらもここから選べる。 */
+const ANALYTICS_UNSET_LABELS = {
+  auto: 'オン（日本の初期設定）',
+  pending: '初期設定を確認中',
+  off: 'オフ（許可していません）',
+} as const;
+
+/** Google Analyticsの設定（計測対象の本番トップだけに出す）。取り消しは即時に反映する。 */
 function analyticsPref(): HTMLElement | null {
   if (!analyticsAvailable()) return null;
-  const current = (): string => (readAnalyticsConsent() === 'granted' ? 'granted' : 'denied');
+  const unset = h('option', { value: '' });
   const select = h('select', { id: 'analytics-consent', class: 'settings-select', 'aria-describedby': 'analytics-note' },
     h('option', { value: 'denied' }, '許可しない'),
     h('option', { value: 'granted' }, '許可する'),
   );
-  select.value = current();
+  // 国の判定が終わった時や別のタブで変更された時も、表示を実際の状態に合わせる。
+  const refresh = (): void => {
+    const state = analyticsState();
+    if (state === 'granted' || state === 'denied') {
+      unset.remove();
+      select.value = state;
+      return;
+    }
+    unset.textContent = ANALYTICS_UNSET_LABELS[state];
+    if (!unset.parentNode) select.prepend(unset);
+    select.value = '';
+  };
+  refresh();
+  watchAnalytics(refresh);
   const result = h('p', { class: 'note', role: 'status' });
   select.addEventListener('change', () => {
-    const saved = setAnalyticsConsent(select.value === 'granted' ? 'granted' : 'denied');
-    select.value = current();
+    if (select.value !== 'granted' && select.value !== 'denied') return;
+    const saved = setAnalyticsConsent(select.value);
     result.textContent = saved ? '変更しました。' : 'この端末に選択を保存できませんでした。このページではGoogle Analyticsを使いません。';
   });
   return h('div', { class: 'settings-pref settings-pref-select' },
     h('label', { for: 'analytics-consent', class: 'settings-select-label' }, 'アクセス解析（Google Analytics）'),
     select,
     h('p', { class: 'note', id: 'analytics-note' },
-      '利用者数の推移を知るためだけに使います。許可した場合だけGoogleのCookieを保存し、閲覧情報をGoogleへ送ります。「許可しない」に戻すとすぐに停止してCookieを消し、読み込み済みの場合はページを再読み込みします。詳しくは「プライバシーポリシー」をご覧ください。'),
+      '利用者数の推移を知るためだけに使います。日本からのアクセスでは初期設定でオンです。それ以外の地域や判定できない場合は、許可したときだけ使います。オンの間はGoogleのCookieを保存し、閲覧情報をGoogle LLCへ送ります。「許可しない」を選ぶとすぐに停止してCookieを消し、読み込み済みの場合はページを再読み込みします。あとから「許可する」に戻せます。詳しくは「プライバシーポリシー」をご覧ください。'),
     result,
   );
 }
