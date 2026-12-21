@@ -2047,12 +2047,15 @@ test.describe('架空デモ: スマホ縦向きの探す画面', () => {
         const card = document.querySelector('article.ticket')!.getBoundingClientRect();
         const dockEl = document.querySelector('.dock')!.getBoundingClientRect();
         return {
-          scroll: document.documentElement.scrollHeight - window.innerHeight,
+          // 本体は1画面に収まり、その下に続くのは畳んだ「アトミルとは」の1行だけ。
+          scroll: document.querySelector('#app')!.getBoundingClientRect().bottom + window.scrollY - window.innerHeight,
+          about: document.documentElement.scrollHeight - document.querySelector('#app')!.getBoundingClientRect().bottom - window.scrollY,
           card: { left: card.left, right: card.right, bottom: card.bottom, height: card.height },
           dock: { top: dockEl.top, bottom: dockEl.bottom, height: dockEl.height },
         };
       });
-      expect(m.scroll, '縦スクロール').toBeLessThanOrEqual(1);
+      expect(m.scroll, '本体の縦スクロール').toBeLessThanOrEqual(1);
+      expect(m.about, '「アトミルとは」の高さ').toBeLessThanOrEqual(48);
       expect(m.dock.height, '下部帯の高さ').toBeLessThanOrEqual(52);
       expect(Math.abs(m.dock.bottom - vp.height)).toBeLessThanOrEqual(1);
       expect(m.card.bottom, 'カードは下部帯より上').toBeLessThanOrEqual(m.dock.top);
@@ -2208,6 +2211,8 @@ test.describe('架空デモ: スマホ縦向きの探す画面', () => {
     const dockBox = (await dock(page).boundingBox())!;
     expect(card.y + card.height).toBeLessThanOrEqual(actionBox.y);
     expect(actionBox.y + actionBox.height).toBeLessThanOrEqual(dockBox.y);
-    expect(await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight)).toBeLessThanOrEqual(1);
+    expect(
+      await page.evaluate(() => document.querySelector('#app')!.getBoundingClientRect().bottom + window.scrollY - window.innerHeight),
+    ).toBeLessThanOrEqual(1);
   });
 });

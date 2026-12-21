@@ -13,15 +13,15 @@ describe('smoke', () => {
   it('入口に必須表示がある', () => {
     expect(indexHtml).toContain('アトミル');
     expect(indexHtml).not.toContain('みるスワイプ');
-    // 初期HTMLは起動時の読み込み中だけ（開発用表示・ヘッダーは出さない）。noscriptは維持。
+    // 初期HTMLは起動時の読み込み中と短い説明だけ（開発用表示・ヘッダーは出さない）。noscriptは維持。
     expect(indexHtml).not.toContain('開発用・架空データ');
     expect(indexHtml).toContain('<div id="app" class="booting">');
-    expect(indexHtml).toContain('<div class="boot" role="status">');
-    expect(indexHtml).toContain('<p class="boot-text">読み込み中</p>');
+    expect(indexHtml).toContain('<div class="boot">');
+    expect(indexHtml).toContain('<p class="boot-text" role="status">読み込み中</p>');
     expect(indexHtml).toContain('<noscript>JavaScriptを有効にしてください。</noscript>');
     expect(indexHtml).not.toContain('<header');
     expect(indexHtml).not.toContain('候補を読み込んでいます');
-    expect(appSource).toContain("h('p', { class: 'boot-text' }, '読み込み中')");
+    expect(appSource).toContain("h('p', { class: 'boot-text', role: 'status' }, '読み込み中')");
     const boot = stylesCss.match(/\.boot \{[^}]*\}/)?.[0] ?? '';
     expect(boot).toContain('gap: 16px;');
     expect(stylesCss).toMatch(/\.boot-logo \{[^}]*width: 90px;[^}]*aspect-ratio: 240 \/ 256;/);

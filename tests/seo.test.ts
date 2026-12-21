@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import indexHtml from '../index.html?raw';
+import appSource from '../src/ui/app.ts?raw';
 import { applySiteHead, DEMO_ROBOTS_META, websiteJsonLd } from '../vite.config';
 import { PublicSiteUrlError } from '../src/ui/share';
 
@@ -80,6 +81,55 @@ describe('ビルド時head（applySiteHead）', () => {
   it('JSON-LDは<をエスケープし</script>を作らない', () => {
     expect(websiteJsonLd('https://a.example/</script>')).not.toContain('</script><');
     expect(websiteJsonLd('https://a.example/</script>').match(/<\/script>/g)).toHaveLength(1);
+  });
+});
+
+describe('JavaScript実行前の本文', () => {
+  const body = indexHtml.slice(indexHtml.indexOf('<body>'));
+  // #app は起動時に中身が置き換わる。説明（footer）はその外に残る。
+  const app = body.slice(body.indexOf('<div id="app"'), body.indexOf('<footer class="about">'));
+  const about = body.match(/<footer class="about">[\s\S]*?<\/footer>/)?.[0] ?? '';
+  const styles = read('../src/styles.css');
+
+  it('h1は#app内に1つだけで、起動後はヘッダーのロゴのh1だけになる', () => {
+    expect(body.match(/<h1\b/g)).toHaveLength(1);
+    expect(app).toMatch(/<h1 class="boot-title">アトミル｜[^<]+<\/h1>/);
+    // #app のdivは説明の手前で閉じている。
+    expect(app.match(/<div\b/g)).toHaveLength(app.match(/<\/div>/g)!.length);
+    expect(appSource).toContain('root.replaceChildren(');
+    expect(appSource.match(/'h1'/g)).toHaveLength(1);
+  });
+
+  it('起動中の画面は初期HTMLと同じ文を出す（ちらつき防止）', () => {
+    for (const c of ['boot-title', 'boot-lead']) {
+      const text = app.match(new RegExp(`class="${c}">([^<]+)<`))![1]!;
+      expect(appSource).toContain(`h('p', { class: '${c}' }, '${text}')`);
+    }
+  });
+
+  it('「読み込み中」とnoscriptだけを検索の抜粋から外す（data-nosnippetが有効なdivに付ける）', () => {
+    const excluded = body.match(/<div class="boot-status" data-nosnippet>([\s\S]*?)<\/div>/)![1]!;
+    expect(excluded).toContain('読み込み中');
+    expect(excluded).toContain('<noscript>');
+    expect(body.match(/data-nosnippet/g)).toHaveLength(1);
+    expect(body.match(/読み込み中/g)).toHaveLength(1);
+  });
+
+  it('#appの外の通常のdetailsに、対象・使い方・保存・配信確認の説明がある', () => {
+    expect(about).toMatch(/<details>\s*<summary>アトミルとは<\/summary>/);
+    for (const w of [
+      'Netflix・Prime Video・U-NEXT・Hulu・ABEMAのいずれか', '映画・ドラマ・アニメ', '画像', '1作ずつ', '右へスワイプ', '左へスワイプ',
+      'あとで観る', 'ログインは不要', 'この端末のブラウザー内だけに保存', '各配信サービスで確認', '非公式',
+    ]) {
+      expect(about).toContain(w);
+    }
+    expect(body).not.toMatch(/\shidden\b|display:\s*none|visually-hidden/);
+    expect(styles.match(/\n\.about[^{]*\{[^}]*\}/g)!.join('')).not.toMatch(/display: none|clip|opacity|position/);
+  });
+
+  it('起動画面は説明を覆わず、JavaScript無効時は「読み込み中」を出さない', () => {
+    expect(styles.match(/\n\.boot \{[^}]*\}/)![0]).not.toMatch(/position|inset|z-index/);
+    expect(styles).toMatch(/@media \(scripting: none\) \{[\s\S]*?\.boot-text \{\s*display: none;/);
   });
 });
 

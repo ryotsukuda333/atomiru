@@ -1565,7 +1565,15 @@ export class App {
     this.root.classList.toggle('booting', booting);
     this.view.replaceChildren(
       booting
-        ? h('div', { class: 'boot', role: 'status' }, h('span', { class: 'boot-logo', 'aria-hidden': 'true' }), h('p', { class: 'boot-text' }, '読み込み中'))
+        ? h(
+            'div',
+            { class: 'boot' },
+            h('span', { class: 'boot-logo', 'aria-hidden': 'true' }),
+            // h1はヘッダーのロゴだけにする（初期HTMLのh1は起動時に置き換わる）。文と見た目は初期HTMLと同じ。
+            h('p', { class: 'boot-title' }, 'アトミル｜映画・ドラマ・アニメを画像で探す'),
+            h('p', { class: 'boot-lead' }, '気になる作品は右へ、スキップは左へ。スワイプで今夜の1本を探せます。'),
+            h('div', { class: 'boot-status', 'data-nosnippet': '' }, h('p', { class: 'boot-text', role: 'status' }, '読み込み中')),
+          )
         : this.screen === 'discover'
           ? this.renderDiscover()
           : this.renderShelf(),

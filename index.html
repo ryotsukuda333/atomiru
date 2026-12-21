@@ -2,6 +2,7 @@
 <html lang="ja">
   <head>
     <meta charset="UTF-8" />
+    <meta name="google-site-verification" content="X1vplGBoeJRVzQvoMrhpUNM1QIiBJOQpmiHkuewNocI" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="referrer" content="no-referrer" />
     <meta name="theme-color" content="#FFF7E8" />
@@ -25,12 +26,25 @@
   </head>
   <body>
     <div id="app" class="booting">
-      <div class="boot" role="status">
+      <div class="boot">
         <span class="boot-logo" aria-hidden="true"></span>
-        <p class="boot-text">読み込み中</p>
-        <noscript>JavaScriptを有効にしてください。</noscript>
+        <h1 class="boot-title">アトミル｜映画・ドラマ・アニメを画像で探す</h1>
+        <p class="boot-lead">気になる作品は右へ、スキップは左へ。スワイプで今夜の1本を探せます。</p>
+        <div class="boot-status" data-nosnippet>
+          <p class="boot-text" role="status">読み込み中</p>
+          <noscript>JavaScriptを有効にしてください。</noscript>
+        </div>
       </div>
     </div>
+    <footer class="about">
+      <details>
+        <summary>アトミルとは</summary>
+        <p>アトミルは、日本のNetflix・Prime Video・U-NEXT・Hulu・ABEMAのいずれかで配信情報が見つかった映画・ドラマ・アニメを、画像で1作ずつ探せる非公式サービスです。</p>
+        <p>気になる作品は右へスワイプすると「あとで観る」に入り、左へスワイプするとスキップして次の作品へ進みます。</p>
+        <p>ログインは不要です。「あとで観る」とスキップの記録は、この端末のブラウザー内だけに保存します。</p>
+        <p>配信状況は変わることがあります。観る前に各配信サービスで確認してください。</p>
+      </details>
+    </footer>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

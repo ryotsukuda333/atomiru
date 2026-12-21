@@ -2771,18 +2771,23 @@ dialog.draw::backdrop {
   display: none;
 }
 
+#app.booting > .view {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+
+/* 画面に重ねず通常の流れで1画面分を占める（起動できない時も下の「アトミルとは」へ進める）。 */
 .boot {
-  position: fixed;
-  inset: 0;
-  z-index: 50;
+  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 16px;
-  background: var(--grain), var(--paper);
-  background-attachment: fixed;
+  padding: 24px 20px;
   color: var(--ink);
+  text-align: center;
 }
 
 .boot-logo {
@@ -2792,10 +2797,51 @@ dialog.draw::backdrop {
   background: url('/brand/atomiru.svg') left center / auto 100% no-repeat;
 }
 
+.boot-title {
+  font-size: 1.0625rem;
+  line-height: 1.5;
+  text-wrap: balance;
+}
+
+.boot-lead {
+  font-size: 0.8125rem;
+  color: var(--ink-2);
+  text-wrap: balance;
+}
+
 .boot-text,
 .boot noscript {
   font-size: 14px;
   line-height: 1.4;
+}
+
+/* JavaScriptが無効なら読み込みは進まないので「読み込み中」を出さず、説明を上から詰めて見せる。 */
+@media (scripting: none) {
+  #app.booting {
+    min-height: 0;
+  }
+
+  .boot-text {
+    display: none;
+  }
+}
+
+/* 本体（1画面分）の下に置くサイトの説明。普段は1行に畳む。 */
+.about {
+  max-width: 480px;
+  margin: 0 auto;
+  padding: 0 16px env(safe-area-inset-bottom, 0px);
+  font-size: 0.8125rem;
+  color: var(--ink-2);
+}
+
+.about summary {
+  padding: 11px 0;
+  cursor: pointer;
+}
+
+.about p {
+  margin-bottom: 10px;
 }
 
 .draw-back-label {
