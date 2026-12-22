@@ -359,7 +359,7 @@ export function openSettings(ctx: SettingsContext): void {
       status.textContent = 'スキップした記録はありません';
       return;
     }
-    confirmPanel('スキップを見直しますか', `スキップした${n(c.skipped)}件を未判断に戻し、再び候補に表示します。`, '見直す',
+    confirmPanel('スキップを見直しますか', `スキップした${n(c.skipped)}件（あとで観るから消した作品を含む）を未判断に戻し、再び候補に表示します。`, '見直す',
       () => run('見直し', async () => {
         const snap = ctx.getSnapshot();
         if (!snap) throw new Error('no snapshot');

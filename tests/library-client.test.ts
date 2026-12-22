@@ -371,4 +371,30 @@ describe('storage.decide: 長期DBの作品', () => {
     expect(snap.counts.saved).toBe(2);
     s.close();
   });
+
+  it('あとで観るから外した作品は、再起動後の初回ページ・追加読み込みで再び候補に入らない（同じ数値のtvは別）', async () => {
+    const S = 1 + 3 * 2 ** 47;
+    const P = `/api/library?start=${S}`;
+    const routes = {
+      [P]: () => json({ context: context(), total: 300, items: [entry(1), entry(2), entry(5, undefined, 'tv')], nextBefore: 50 }),
+      [`${P}&before=50`]: () => json({ total: 300, items: [entry(1), entry(3), entry(1, undefined, 'tv')], nextBefore: null }),
+    };
+    const factory = new IDBFactory();
+    let s = await openMiruStorage({ indexedDB: factory, dbName: 't', now: () => NOW });
+    let tok = (await s.readSnapshot()).mutationToken;
+    const w = parseLibraryPage({ total: 1, items: [entry(1)], nextBefore: null }, 1, NOW)!.items[0]!.work;
+    tok = (await s.decide('movie:1', 'saved', tok, { work: w, sourceFetchedAt: iso(NOW - HOUR_MS) })).mutationToken;
+    await s.removeSaved('movie:1', tok);
+    s.close();
+    // 再起動相当（開き直したDBの判断からdecidedを作る。app.tsと同じく全statusのkey）
+    s = await openMiruStorage({ indexedDB: factory, dbName: 't', now: () => NOW });
+    const keysOf = async (): Promise<Set<WorkKey>> => new Set((await s.readSnapshot()).decisions.map((d) => d.key));
+    const r = await LibraryFeed.start({ fetch: server(routes).fetch, now: () => NOW, startKey: () => S }, await keysOf());
+    if (r.kind !== 'ok') throw new Error('fallback');
+    expect(new Set(r.feed.keys)).toEqual(new Set(['movie:2', 'tv:5']));
+    expect(await r.feed.loadMore(await keysOf())).toBe('added');
+    expect(r.feed.keys).not.toContain('movie:1');
+    expect(new Set(r.feed.keys)).toEqual(new Set(['movie:2', 'tv:5', 'movie:3', 'tv:1']));
+    s.close();
+  });
 });

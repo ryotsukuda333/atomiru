@@ -523,10 +523,15 @@ export class MiruStorage {
     );
   }
 
-  /** 棚から外す（未判断へ戻す）。metadataも同時に消す。 */
+  /**
+   * 棚から外す。同じkeyのsavedをskipped（日時は操作時刻）へ同じtransactionで置き換え、metadataも消す。
+   * 未判断へ戻さないので探すには再表示しない（「スキップを見直す」では他のスキップと同様に戻る）。
+   * 置換なので件数は増えず上限検査は不要。Undoは元のsaved判断とmetadataを復元する。
+   */
   async removeSaved(key: WorkKey, expectedToken: string): Promise<DecisionMutationResult> {
     if (!isWorkKey(key)) throw new StorageError('invalid', `invalid key: ${String(key)}`);
     const nowMs = this.nowMs();
+    const updatedAt = new Date(nowMs).toISOString();
     return runTx(
       this.requireDb(),
       MUTATION_STORES,
@@ -539,7 +544,7 @@ export class MiruStorage {
         if (before?.status !== 'saved') throw new StorageError('not-found', `${key} is not saved`);
         const metaRaw = ((await req(metaStore.get(key))) as SavedMetadata | undefined) ?? null;
         const beforeMetadata = metaRaw && isMetadataUsable(metaRaw, nowMs) ? metaRaw : null;
-        decisions.delete(key);
+        decisions.put({ key, status: 'skipped', updatedAt } satisfies Decision);
         metaStore.delete(key);
         return {
           mutationToken: token,

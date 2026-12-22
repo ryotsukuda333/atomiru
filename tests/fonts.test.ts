@@ -124,6 +124,12 @@ describe('あとで観るからの削除（取り消し無し）', () => {
     expect(appSource).toContain('this.undo = { record: result.r.undo, label, restoreKey: key };');
   });
 
+  it('消した作品はスキップ扱い。「スキップを見直す」の確認文に削除分も対象と明記する', () => {
+    const reset = settingsSource.slice(settingsSource.indexOf('const resetBtn'), settingsSource.indexOf('const clearBtn'));
+    expect(reset).toContain('（あとで観るから消した作品を含む）を未判断に戻し、再び候補に表示します。');
+    expect(reset).toContain('ctx.storage.resetSkipped(snap.mutationToken)');
+  });
+
   it('確認は「消さない」が初期focus、Escapeもキャンセル。キャンセルでは×へfocusを戻す', () => {
     expect(confirmFn).toContain("'消さない'");
     expect(confirmFn).toContain("'消す'");

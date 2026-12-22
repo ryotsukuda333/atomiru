@@ -1,12 +1,14 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it } from 'vitest';
 import { makeDemoCatalog } from '../src/demo/catalog';
-import { HOUR_MS, type Catalog, type Decision, type WorkKey } from '../src/domain/index';
+import { applyRestore, exportBackup, parseBackupJson, previewRestore } from '../src/backup/index';
+import { buildQueue, FILTERS, HOUR_MS, type Catalog, type Decision, type Filter, type WorkKey } from '../src/domain/index';
 import {
   MAX_DECISIONS,
   METADATA_TTL_MS,
   openMiruStorage,
   StorageError,
+  type Snapshot,
   type StorageOptions,
 } from '../src/storage/index';
 import { openDatabase } from '../src/storage/idb';
@@ -212,11 +214,14 @@ describe('storage: 判断と取消', () => {
     expect((await s.readSnapshot()).mutationToken).toBe(tok);
     // 既存keyの状態変更は可能
     const upd = await s.decide('movie:900000000', 'saved', tok);
+    // 上限ちょうどでも外せる（skippedへの置換なので件数は増えない）
     const rm = await s.removeSaved('movie:900000000', upd.mutationToken);
-    expect((await s.readSnapshot()).counts.total).toBe(MAX_DECISIONS - 1);
-    // Undoで元の件数へ戻せる
+    let snap = await s.readSnapshot();
+    expect(snap.counts).toEqual({ saved: 0, skipped: MAX_DECISIONS, total: MAX_DECISIONS });
+    // Undoでsavedへ戻せる（件数は同じ）
     await s.undo(rm.undo);
-    expect((await s.readSnapshot()).counts.total).toBe(MAX_DECISIONS);
+    snap = await s.readSnapshot();
+    expect(snap.counts).toEqual({ saved: 1, skipped: MAX_DECISIONS - 1, total: MAX_DECISIONS });
     s.close();
   }, 60_000);
 
@@ -429,5 +434,199 @@ describe('storage: 判断と取消', () => {
     });
     expect(closed).toBe(true);
     expect(s.isClosed).toBe(true);
+  });
+});
+
+describe('storage: あとで観るから消した作品は探すに戻らない（T118）', () => {
+  /** 同じ数値IDのmovie/tvを含むデモカタログ。 */
+  function twinCatalog(nowMs: number): { cat: Catalog; movie: WorkKey; tv: WorkKey } {
+    const base = makeDemoCatalog(nowMs);
+    const m = base.items.find((w) => w.mediaType === 'movie');
+    const t = base.items.find((w) => w.mediaType === 'tv');
+    if (!m || !t) throw new Error('no item');
+    const tvKey = `tv:${m.id}` as WorkKey;
+    expect(base.items.some((w) => w.key === tvKey)).toBe(false);
+    const cat: Catalog = { ...base, items: [...base.items, { ...t, key: tvKey, id: m.id }] };
+    return { cat, movie: m.key, tv: tvKey };
+  }
+
+  const queueOf = (snap: Snapshot, filter: Filter): WorkKey[] =>
+    buildQueue({
+      orderKeys: snap.order?.keys ?? [],
+      works: snap.catalog?.items ?? [],
+      filter,
+      decidedKeys: new Set(snap.decisions.map((d) => d.key)),
+    });
+
+  it('savedを同じkeyのskipped（操作時刻）へ1 transactionで置換し、metadataを消す。同じ数値のtvは変えない', async () => {
+    const { open, clock } = setup();
+    const s = await open();
+    const { cat, movie, tv } = twinCatalog(T0);
+    await s.adoptCatalog(cat);
+    let tok = (await s.readSnapshot()).mutationToken;
+    tok = (await s.decide(movie, 'saved', tok)).mutationToken;
+    tok = (await s.decide(tv, 'saved', tok)).mutationToken;
+    const before = await s.readSnapshot();
+    const tvBefore = before.decisions.find((d) => d.key === tv);
+    const tvMeta = before.savedMetadata.get(tv);
+    expect(tvMeta).toBeDefined();
+
+    clock.now = T0 + HOUR_MS;
+    const rm = await s.removeSaved(movie, tok);
+    expect(rm.mutationToken).not.toBe(tok);
+    expect(rm.undo).toMatchObject({
+      kind: 'remove',
+      key: movie,
+      beforeDecision: { key: movie, status: 'saved', updatedAt: new Date(T0).toISOString() },
+      afterToken: rm.mutationToken,
+    });
+    expect(rm.undo.beforeMetadata?.key).toBe(movie);
+    const snap = await s.readSnapshot();
+    expect(snap.decisions.find((d) => d.key === movie)).toEqual({
+      key: movie,
+      status: 'skipped',
+      updatedAt: new Date(T0 + HOUR_MS).toISOString(),
+    });
+    expect(snap.savedMetadata.has(movie)).toBe(false);
+    expect(snap.counts).toEqual({ saved: 1, skipped: 1, total: 2 });
+    // 同じ数値IDのtvは別レコードとしてそのまま
+    expect(snap.decisions.find((d) => d.key === tv)).toEqual(tvBefore);
+    expect(snap.savedMetadata.get(tv)).toEqual(tvMeta);
+    // 掃除でもskippedは消えない
+    await s.cleanupExpired();
+    expect((await s.readSnapshot()).decisions.find((d) => d.key === movie)?.status).toBe('skipped');
+    // savedではないので再度は外せない
+    await expectCode(s.removeSaved(movie, rm.mutationToken), 'not-found');
+    s.close();
+  });
+
+  it('全種類・映画・ドラマ・アニメのどの絞り込みでも探す候補に戻らない', async () => {
+    const { open } = setup();
+    const s = await open();
+    const { cat, movie, tv } = twinCatalog(T0);
+    await s.adoptCatalog(cat);
+    const anime = cat.items.find((w) => w.isJapaneseAnime)?.key;
+    if (!anime) throw new Error('no anime');
+    let tok = (await s.readSnapshot()).mutationToken;
+    for (const k of [movie, tv, anime]) tok = (await s.decide(k, 'saved', tok)).mutationToken;
+    for (const k of [movie, anime]) tok = (await s.removeSaved(k, tok)).mutationToken;
+    const snap = await s.readSnapshot();
+    for (const f of FILTERS) {
+      const q = queueOf(snap, f);
+      expect(q).not.toContain(movie);
+      expect(q).not.toContain(anime);
+      expect(q).not.toContain(tv);
+    }
+    expect(queueOf(snap, 'movie').length).toBeGreaterThan(0);
+    s.close();
+  });
+
+  it('再起動（DBを開き直す）・新しい版の採用後も戻らず、metadataも作られない', async () => {
+    const { open, clock } = setup();
+    let s = await open();
+    const { cat, movie } = twinCatalog(T0);
+    await s.adoptCatalog(cat);
+    const t = (await s.decide(movie, 'saved', (await s.readSnapshot()).mutationToken)).mutationToken;
+    await s.removeSaved(movie, t);
+    s.close();
+
+    s = await open();
+    let snap = await s.readSnapshot();
+    expect(snap.decisions.find((d) => d.key === movie)?.status).toBe('skipped');
+    expect(queueOf(snap, 'all')).not.toContain(movie);
+
+    clock.now = T0 + DAY;
+    expect((await s.adoptCatalog(twinCatalog(T0 + DAY).cat)).outcome).toBe('adopted');
+    snap = await s.readSnapshot();
+    expect(snap.catalog?.items.some((w) => w.key === movie)).toBe(true);
+    expect(queueOf(snap, 'all')).not.toContain(movie);
+    expect(snap.savedMetadata.has(movie)).toBe(false);
+    s.close();
+  });
+
+  it('古いtoken（別画面の変更後）では外せず、判断・metadata・tokenは変わらない', async () => {
+    const { open } = setup();
+    const a = await open();
+    const b = await open();
+    const { cat, movie } = twinCatalog(T0);
+    await a.adoptCatalog(cat);
+    const stale = (await a.decide(movie, 'saved', (await a.readSnapshot()).mutationToken)).mutationToken;
+    await b.decide('tv:900000001', 'skipped', (await b.readSnapshot()).mutationToken);
+    const before = await a.readSnapshot();
+    await expectCode(a.removeSaved(movie, stale), 'conflict');
+    const after = await a.readSnapshot();
+    expect(after.mutationToken).toBe(before.mutationToken);
+    expect(after.decisions).toEqual(before.decisions);
+    expect([...after.savedMetadata]).toEqual([...before.savedMetadata]);
+    a.close();
+    b.close();
+  });
+
+  it('内部Undoは元のsaved（元の日時）とmetadataへ戻し、次の操作後は拒否される', async () => {
+    const { open, clock } = setup();
+    const s = await open();
+    const { cat, movie } = twinCatalog(T0);
+    await s.adoptCatalog(cat);
+    const saved = await s.decide(movie, 'saved', (await s.readSnapshot()).mutationToken);
+    const before = await s.readSnapshot();
+    clock.now = T0 + HOUR_MS;
+    const rm = await s.removeSaved(movie, saved.mutationToken);
+    const u = await s.undo(rm.undo);
+    const snap = await s.readSnapshot();
+    expect(snap.decisions).toEqual(before.decisions);
+    expect(snap.savedMetadata.get(movie)).toEqual(before.savedMetadata.get(movie));
+    const rm2 = await s.removeSaved(movie, u.mutationToken);
+    await s.decide('tv:900000002', 'skipped', rm2.mutationToken);
+    await expectCode(s.undo(rm2.undo), 'conflict');
+    expect((await s.readSnapshot()).decisions.find((d) => d.key === movie)?.status).toBe('skipped');
+    s.close();
+  });
+
+  it('JSONの書き出し→復元（全置換・マージ）でもskippedとして残る', async () => {
+    const { open } = setup();
+    const s = await open();
+    const { cat, movie, tv } = twinCatalog(T0);
+    await s.adoptCatalog(cat);
+    let tok = (await s.readSnapshot()).mutationToken;
+    tok = (await s.decide(movie, 'saved', tok)).mutationToken;
+    tok = (await s.decide(tv, 'saved', tok)).mutationToken;
+    await s.removeSaved(movie, tok);
+    const json = await exportBackup(s, () => T0);
+    const parsed = parseBackupJson(json);
+    if (!parsed.ok) throw new Error(parsed.message);
+    expect(parsed.backup.decisions.find((d) => d.key === movie)?.status).toBe('skipped');
+    expect(parsed.backup.decisions.find((d) => d.key === tv)?.status).toBe('saved');
+
+    for (const mode of ['replace', 'merge'] as const) {
+      const t = await setup().open();
+      await t.adoptCatalog(cat);
+      const preview = await previewRestore(t, parsed.backup);
+      await applyRestore(t, preview, { mode, confirmedReplace: true });
+      const snap = await t.readSnapshot();
+      expect(snap.decisions.find((d) => d.key === movie)?.status).toBe('skipped');
+      expect(snap.savedMetadata.has(movie)).toBe(false);
+      expect(snap.savedMetadata.has(tv)).toBe(true);
+      expect(queueOf(snap, 'all')).not.toContain(movie);
+      t.close();
+    }
+    s.close();
+  });
+
+  it('「スキップを見直す」では外した作品も未判断へ戻り、再び候補に出る', async () => {
+    const { open } = setup();
+    const s = await open();
+    const { cat, movie, tv } = twinCatalog(T0);
+    await s.adoptCatalog(cat);
+    let tok = (await s.readSnapshot()).mutationToken;
+    tok = (await s.decide(movie, 'saved', tok)).mutationToken;
+    tok = (await s.decide(tv, 'saved', tok)).mutationToken;
+    tok = (await s.removeSaved(movie, tok)).mutationToken;
+    const r = await s.resetSkipped(tok);
+    expect(r.removed).toBe(1);
+    const snap = await s.readSnapshot();
+    expect(snap.decisions.map((d) => d.key)).toEqual([tv]);
+    expect(queueOf(snap, 'all')).toContain(movie);
+    expect(queueOf(snap, 'all')).not.toContain(tv);
+    s.close();
   });
 });
