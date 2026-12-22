@@ -50,6 +50,11 @@ export interface Work {
    */
   readonly soleJpService?: SoleJpService;
   /**
+   * 同じwatchProviders JP応答から確認できた対象サービス（重複なし・空配列は「対象なし確認済み」）。
+   * 不明な提供元が含まれる場合も既知分のみ列挙する。未確認・旧データは省略。
+   */
+  readonly jpServices?: readonly SoleJpService[];
+  /**
    * TMDB公式のYouTube予告（site=YouTube・type=Trailer・official=true）の動画キー（11文字）。
    * URLではない。旧カタログ・該当なしは省略。
    */
@@ -94,6 +99,8 @@ export interface SavedMetadata {
   readonly posterPath: string | null;
   readonly sourceFetchedAt: string;
   readonly expiresAt: string;
+  /** 保存時点の確認済み配信先（jpServices優先・無ければ単社）。鮮度はsourceFetchedAtで判定。バックアップには含めない。 */
+  readonly jpServices?: readonly SoleJpService[];
 }
 
 export type DecisionStatus = 'saved' | 'skipped';

@@ -230,7 +230,13 @@ export function metadataFromWork(
   if (src === null) return null;
   const exp = src + ttlMs;
   if (exp <= nowMs) return null;
+  const services = Array.isArray(work.jpServices)
+    ? [...work.jpServices]
+    : work.soleJpService !== undefined
+      ? [work.soleJpService]
+      : undefined;
   return {
+    ...(services !== undefined ? { jpServices: services } : {}),
     key: work.key,
     title: work.title,
     mediaType: work.mediaType,

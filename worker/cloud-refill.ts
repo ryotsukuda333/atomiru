@@ -43,7 +43,7 @@ import {
 } from './refill';
 import { candidateKeys, checkKvMetadata } from './read-catalog';
 import { normalizeRefreshedWork } from './catalog-builder';
-import { soleJpServiceFromWatchProviders, type TmdbAdapter } from './tmdb-adapter';
+import { jpServicesFromWatchProviders, soleJpServiceFromWatchProviders, type TmdbAdapter } from './tmdb-adapter';
 import { catalogKvKey, type CatalogKvMetadata, type KvReadPort } from './types';
 import type { LibraryEnrichTarget, LibraryPort } from './library';
 
@@ -985,6 +985,7 @@ export class CloudRefill {
               {
                 youtubeTrailerId: isYoutubeTrailerId(r.youtubeTrailerId) ? r.youtubeTrailerId : null,
                 soleJpService: isSoleJpService(r.soleJpService) ? r.soleJpService : null,
+                jpServices: r.jpServices ?? null,
                 trailerChecked: r.trailerChecked !== false,
               },
               io.sentAt,
@@ -1004,6 +1005,14 @@ export class CloudRefill {
           // 長期DBの障害は付与処理に影響させない。
         }
         continue;
+      }
+      if (r !== null) {
+        // 短期カタログの作品: 公開カタログの形は変えず、長期DBの同じ作品行（あれば）のsole列にだけ確認結果を残す。
+        try {
+          lib?.applyServicesByKey?.(w.key, r, this.deps.now());
+        } catch {
+          // 長期DBの障害は付与処理に影響させない。
+        }
       }
       if (r === null || r.trailerChecked === false) {
         // 失敗（429以外・videos部の欠落/不正）。上限回数で打ち切り、後続が永久に止まらないようにする。
@@ -1128,8 +1137,11 @@ export class CloudRefill {
         const v = out.value;
         if (v.id !== w.id || v.mediaType !== w.mediaType) return null;
         const wp = v.watchProviders;
-        const sole = wp !== null && wp.id === w.id && wp.mediaType === w.mediaType ? soleJpServiceFromWatchProviders(wp, providerIds) : null;
-        return { soleJpService: sole, youtubeTrailerId: v.youtubeTrailerId, trailerChecked: v.trailerChecked !== false, details: v.details ?? null };
+        const match = wp !== null && wp.id === w.id && wp.mediaType === w.mediaType;
+        const sole = match ? soleJpServiceFromWatchProviders(wp, providerIds) : null;
+        // 同じ応答から各提供元を個別検証（追加通信なし）。不明項目があっても単社判定はnullのまま。
+        const jpServices = match ? jpServicesFromWatchProviders(wp, providerIds) : null;
+        return { soleJpService: sole, jpServices, youtubeTrailerId: v.youtubeTrailerId, trailerChecked: v.trailerChecked !== false, details: v.details ?? null };
       }
       if (out.error.kind === 'rate_limited') io.backoff(out.error.retryAt);
       return null;

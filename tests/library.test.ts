@@ -25,7 +25,7 @@ import type { TmdbAdapter, TmdbRequest } from '../worker/tmdb-adapter';
 import type { Catalog, Work } from '../src/domain/types';
 import { validateCatalog } from '../src/domain/validate';
 import type { WorkKey } from '../src/domain/index';
-import { LibraryFeed } from '../src/catalog-client/library';
+import { LibraryFeed, parseLibraryPage } from '../src/catalog-client/library';
 import type { FetchPort } from '../src/catalog-client/fetch';
 
 const BASE = 'jp-2026-12-17-0123456789abcdef0123456789abcdef';
@@ -103,6 +103,35 @@ describe('SqliteLibrary', () => {
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((t) => t.name);
     expect(tables).toContain('library_works');
     expect(tables).not.toContain('coordinator_state');
+  });
+
+  it('applyServicesByKey: 実SQLiteの複数→空→72時間経過をparseLibraryPageまで往復する', () => {
+    const { lib } = setupDb();
+    lib.syncCatalog(catalog([work(1)]), T0 + 1000);
+    const roundtrip = (now: number) => {
+      const p = parseLibraryPage(JSON.parse(JSON.stringify(lib.readPage(null, now))), null, now);
+      expect(p).not.toBeNull();
+      return p!.items.find((e) => e.work.key === 'movie:1')!.work;
+    };
+    // 複数社: 単社は付かず、jpServicesだけ載る。
+    lib.applyServicesByKey('movie:1', { soleJpService: null, jpServices: ['netflix', 'unext'] }, T0 + 1000);
+    const multi = roundtrip(T0 + 1000);
+    expect(multi.jpServices).toEqual(['netflix', 'unext']);
+    expect(multi.soleJpService).toBeUndefined();
+    // 空（対象なし）は空配列のまま往復し、旧値を消す。
+    lib.applyServicesByKey('movie:1', { soleJpService: null, jpServices: [] }, T0 + 2000);
+    const empty = roundtrip(T0 + 2000);
+    expect(empty.jpServices).toEqual([]);
+    expect(empty.soleJpService).toBeUndefined();
+    // 未確認（null）は保存値を保つ。
+    lib.applyServicesByKey('movie:1', { soleJpService: null, jpServices: null }, T0 + 3000);
+    expect(roundtrip(T0 + 3000).jpServices).toEqual([]);
+    // 元取得から72時間ちょうど以降は省略（境界含む）。
+    lib.applyServicesByKey('movie:1', { soleJpService: null, jpServices: ['hulu', 'netflix'] }, T0 + 3 * DAY - 1);
+    expect(roundtrip(T0 + 3 * DAY - 1).jpServices).toEqual(['hulu', 'netflix']);
+    const stale = roundtrip(T0 + 3 * DAY);
+    expect(stale.jpServices).toBeUndefined();
+    expect(stale.soleJpService).toBeUndefined();
   });
 
   it('同じ版の読み直しは書込み0・期限延長なし', () => {

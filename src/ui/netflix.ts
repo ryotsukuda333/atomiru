@@ -2,7 +2,8 @@
 // 任意機能。404・通信失敗・時間切れ・不正形式はすべて「無し」として扱い、リンクは検索URLへ戻す。
 // 任意のURLは受け付けない（IDは6〜9桁の数字文字列だけ。URLはこのモジュールで組み立てる）。
 import { isMediaType, isWorkId } from '../domain/key';
-import type { WorkKey } from '../domain/types';
+import type { SoleJpService, WorkKey } from '../domain/types';
+import { isSoleJpService } from '../domain/validate';
 
 export const NETFLIX_IDS_PATH = '/netflix-ids.json';
 export const NETFLIX_IDS_TIMEOUT_MS = 2000;
@@ -103,4 +104,62 @@ export function serviceSearchLinks(title: string | null, isDemo: boolean): Searc
   if (!q) return [];
   const enc = encodeURIComponent(q);
   return SEARCH_SERVICES.map((s) => ({ id: s.id, name: s.name, href: `${s.base}${enc}` }));
+}
+
+/** 詳細の配信先情報をそのまま信じてよい最大経過時間（取得時刻から72時間）。 */
+export const DETAIL_SERVICES_MAX_AGE_MS = 72 * 60 * 60 * 1000;
+
+const SOLE_TO_SEARCH: Readonly<Record<SoleJpService, SearchServiceId>> = {
+  netflix: 'netflix',
+  primeVideo: 'prime',
+  unext: 'unext',
+  hulu: 'hulu',
+  abema: 'abema',
+};
+
+export interface DetailServiceInput {
+  /** 確認済みの見放題配信先（新形式）。無い時はsoleJpServiceへ戻る。 */
+  readonly jpServices?: readonly SoleJpService[] | undefined;
+  readonly soleJpService?: SoleJpService | undefined;
+}
+
+export interface DetailServiceContext {
+  readonly isDemo: boolean;
+  /** 配信先情報の取得時刻（ms）。不明ならnull。 */
+  readonly fetchedAtMs: number | null;
+  readonly nowMs: number;
+}
+
+/** 詳細で使える確認済み配信先（検索ID）。デモ・未確認・取得時刻不明・72時間超・未来時刻は空。重複は除く。 */
+export function confirmedDetailServices(work: DetailServiceInput | null | undefined, ctx: DetailServiceContext): SearchServiceId[] {
+  if (ctx.isDemo || !work) return [];
+  const { fetchedAtMs, nowMs } = ctx;
+  if (fetchedAtMs === null || !Number.isFinite(fetchedAtMs) || !Number.isFinite(nowMs)) return [];
+  const age = nowMs - fetchedAtMs;
+  // 取得から72時間ちょうど以降は隠す（境界を含む）。
+  if (age < 0 || age >= DETAIL_SERVICES_MAX_AGE_MS) return [];
+  const raw: readonly unknown[] = Array.isArray(work.jpServices)
+    ? work.jpServices
+    : work.soleJpService !== undefined
+      ? [work.soleJpService]
+      : [];
+  const out = new Set<SearchServiceId>();
+  for (const s of raw) {
+    if (!isSoleJpService(s)) continue;
+    out.add(SOLE_TO_SEARCH[s]);
+  }
+  return SEARCH_SERVICES.map((s) => s.id).filter((id) => out.has(id));
+}
+
+/**
+ * 詳細の「作品名で検索」。確認済み配信先だけに絞る。Netflixの検証済み直リンクを別に出す時は
+ * Netflix検索を重ねない（omitNetflix）。
+ */
+export function detailServiceSearchLinks(
+  title: string | null,
+  confirmed: readonly SearchServiceId[],
+  opts: { readonly isDemo: boolean; readonly omitNetflix: boolean },
+): SearchServiceLink[] {
+  const allowed = new Set(confirmed);
+  return serviceSearchLinks(title, opts.isDemo).filter((l) => allowed.has(l.id) && !(opts.omitNetflix && l.id === 'netflix'));
 }

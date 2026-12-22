@@ -210,6 +210,8 @@ export interface RefillInput {
 /** 複合照会の結果（各欄は独立。null/省略=付けない）。 */
 export interface SoleLookup {
   readonly soleJpService?: SoleJpService | null;
+  /** 同じ応答で個別に確認できた対象サービス（空配列=対象なし確認済み、null/省略=未確認）。 */
+  readonly jpServices?: readonly SoleJpService[] | null;
   readonly youtubeTrailerId?: string | null;
   /** videos部が有効だったか（false=予告の有無は未確認。単社は使える）。省略はtrue扱い。 */
   readonly trailerChecked?: boolean;

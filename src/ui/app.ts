@@ -77,7 +77,14 @@ import {
   matchesGenre,
 } from './genres';
 import { loadLocalNotes, type LocalNotes } from './local-notes';
-import { loadNetflixIds, netflixLink, serviceSearchLinks, type NetflixIds } from './netflix';
+import {
+  confirmedDetailServices,
+  detailServiceSearchLinks,
+  loadNetflixIds,
+  netflixLink,
+  type NetflixIds,
+  type SearchServiceId,
+} from './netflix';
 import { ABOUT_LEAD, ABOUT_PARAGRAPHS, ABOUT_TITLE, contactLink, openInfo, type InfoPage, type SourceInfo } from './info';
 import { runtimePublicUrl, shareIntentUrl } from './share';
 
@@ -2401,9 +2408,29 @@ export class App {
     );
   }
 
-  /** 「作品名で検索」：5社の検索ページへの外部リンク（自動通信なし）。架空デモ・題名不明はnull。配信の保証ではない。 */
-  private serviceSearchEl(e: ShelfEntry): HTMLElement | null {
-    const links = serviceSearchLinks(e.title, this.isDemo || tmdbUrl(e.key) === null);
+  /**
+   * 詳細で使える確認済み配信先。jpServices優先・無ければsoleJpService。デモ・未確認・取得から72時間以上は空。
+   * 作品があれば、その作品の取得時刻（長期DBの項目→基準カタログ）で判定し、古い保存metadataは使わない。
+   * 作品が無い時だけ保存metadata（保存時点のjpServicesとその取得時刻）へ戻る。
+   */
+  private detailServices(e: ShelfEntry): SearchServiceId[] {
+    const src = e.work
+      ? { services: e.work, at: this.library?.entry(e.key)?.sourceFetchedAt ?? this.baseSnap?.catalog?.sourceFetchedAt ?? null }
+      : { services: e.meta ? { jpServices: e.meta.jpServices } : null, at: e.meta?.sourceFetchedAt ?? null };
+    const at = src.at;
+    return confirmedDetailServices(src.services, {
+      isDemo: this.isDemo || tmdbUrl(e.key) === null,
+      fetchedAtMs: parseIsoDateTime(at ?? ''),
+      nowMs: Date.now(),
+    });
+  }
+
+  /**
+   * 「作品名で検索」：確認済み配信先だけの検索ページへの外部リンク（自動通信なし）。
+   * 架空デモ・題名不明・未確認・古い情報はnull。Netflix直リンクを出す時はNetflix検索を重ねない。配信の保証ではない。
+   */
+  private serviceSearchEl(e: ShelfEntry, confirmed: readonly SearchServiceId[], omitNetflix: boolean): HTMLElement | null {
+    const links = detailServiceSearchLinks(e.title, confirmed, { isDemo: this.isDemo || tmdbUrl(e.key) === null, omitNetflix });
     if (!links.length) return null;
     const name = (e.title ?? '').trim();
     return h(
@@ -2496,10 +2523,13 @@ export class App {
       h('div', { class: 'detail-figure' }, this.posterEl(idOfKey(e.key), e.posterPath, e.title ?? '', 'detail-poster')),
       h('h2', { id: 'detail-heading', class: 'detail-title', tabindex: -1, 'data-fid': 'detail-heading' }, title),
     );
-    // 検証済みIDのNetflix直リンクだけを単独で出し、題名検索は下の5社グリッドにまとめる（重複させない）。
-    const nf = this.netflixAnchor(e.key, e.title, 'detail-netflix');
-    if (nf && nf.dataset['kind'] === 'title') sec.append(nf);
-    const search = this.serviceSearchEl(e);
+    // 確認済み配信先にNetflixがある時だけ検証済みIDのNetflix直リンクを単独で出し、
+    // その時は下の検索グリッドにNetflix検索を重ねない（重複させない）。
+    const confirmed = this.detailServices(e);
+    const nf = confirmed.includes('netflix') ? this.netflixAnchor(e.key, e.title, 'detail-netflix') : null;
+    const nfDirect = nf !== null && nf.dataset['kind'] === 'title';
+    if (nf && nfDirect) sec.append(nf);
+    const search = this.serviceSearchEl(e, confirmed, nfDirect);
     if (search) sec.append(search);
     const share = this.shareAnchor(e);
     if (share) sec.append(share);

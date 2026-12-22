@@ -801,6 +801,28 @@ export function soleJpServiceFromWatchProviders(
   return key as SoleJpService;
 }
 
+/**
+ * 同じwatchProviders JP応答の定額欄を1項目ずつ検証し、対象サービスのキーを重複なしで返す（追加通信なし）。
+ * 各項目は単社判定ヘルパーへ1項目だけの応答として渡して判定する（不明項目は無視するが、単社判定は別途nullのまま）。
+ * 定額欄が配列でなければnull（未確認）。空配列は「対象なし」。
+ */
+export function jpServicesFromWatchProviders(
+  wp: WatchProvidersJp | null | undefined,
+  allowedIds?: readonly number[] | null,
+): SoleJpService[] | null {
+  const entries = wp?.jpFlatrateProviders;
+  if (!wp || !Array.isArray(entries)) return null;
+  const out: SoleJpService[] = [];
+  for (const e of entries) {
+    const id = (e as { id?: unknown } | null)?.id;
+    if (!isWorkId(id)) continue;
+    const one = { ...wp, jpFlatrateProviders: [e], jpFlatrateProviderIds: [id] } as WatchProvidersJp;
+    const k = soleJpServiceFromWatchProviders(one, allowedIds);
+    if (k !== null && !out.includes(k)) out.push(k);
+  }
+  return out;
+}
+
 /** 確認候補の名称（ja-JP一覧は`アニメーション`の想定。実API未検証）。 */
 export const ANIMATION_GENRE_NAMES: readonly string[] = ['アニメーション', 'Animation'];
 
