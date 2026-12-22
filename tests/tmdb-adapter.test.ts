@@ -496,6 +496,62 @@ describe('作品別watchProviders: 単社判定', () => {
     const inconsistent = { mediaType: 'movie', id: 7, jpFlatrateProviderIds: [8, 9], jpFlatrateProviders: [{ id: 8, name: 'Netflix' }] } as const;
     expect(soleJpServiceFromWatchProviders(inconsistent, [8])).toBeNull();
   });
+
+  it('Netflix通常(8)＋広告付き(1796)の2プランのみ（順不同・重複可）はNetflix 1社', () => {
+    const std = { id: 8, name: 'Netflix' };
+    const adsStd = { id: 1796, name: 'Netflix Standard with Ads' };
+    const adsBasic = { id: 1796, name: 'Netflix basic with Ads' };
+    const good: [Entry[], number[] | undefined][] = [
+      [[std, adsStd], [8]],
+      [[adsStd, std], [8, 9]],
+      [[std, adsBasic], [8]],
+      [[adsBasic, std, adsStd, std], [8]],
+      [[std, adsStd], undefined],
+      [[std, adsStd], [8, 1796]],
+    ];
+    for (const [entries, allowed] of good) expect(soleJpServiceFromWatchProviders(wp(entries), allowed)).toBe('netflix');
+  });
+
+  it('Netflixプラン束ね: 広告付き単独・他社併存・不明・ID名称食い違い・ID配列不整合・通常プラン非許可は省略', () => {
+    const std = { id: 8, name: 'Netflix' };
+    const ads = { id: 1796, name: 'Netflix Standard with Ads' };
+    const bad: [Entry[], number[]][] = [
+      [[ads], [8, 1796]],
+      [[ads, ads], [1796]],
+      [[{ id: 1796, name: 'Netflix basic with Ads' }], [1796]],
+      [[std, ads, { id: 9, name: 'Amazon Prime Video' }], [8, 9]],
+      [[std, ads, { id: 555, name: 'Other' }], [8]],
+      [[std, ads, { id: 556, name: null }], [8]],
+      [[std, { id: 1796, name: null }], [8]],
+      [[{ id: 8, name: null }, ads], [8]],
+      [[{ id: 8, name: 'Netflix Standard with Ads' }, ads], [8]],
+      [[std, { id: 1796, name: 'Netflix' }], [8]],
+      [[std, { id: 1797, name: 'Netflix Standard with Ads' }], [8]],
+      [[std, { id: 1796, name: 'Netflix standard with ads' }], [8]],
+      [[std, { id: 1796, name: ' Netflix Standard with Ads' }], [8]],
+      [[std, { id: 1796, name: 'Netflix with Ads' }], [8]],
+      [[std, ads], [1796]],
+      [[std, ads], [9]],
+    ];
+    for (const [entries, allowed] of bad) expect(soleJpServiceFromWatchProviders(wp(entries), allowed)).toBeNull();
+    const withIds = (ids: number[]) =>
+      ({ mediaType: 'movie', id: 7, jpFlatrateProviderIds: ids, jpFlatrateProviders: [std, ads] }) as const;
+    for (const ids of [[8, 1796, 9], [8], [1796], []]) expect(soleJpServiceFromWatchProviders(withIds(ids), [8])).toBeNull();
+    expect(soleJpServiceFromWatchProviders(withIds([1796, 8, 8]), [8])).toBe('netflix');
+  });
+
+  it('Netflixプラン束ね: 複合応答経由でも同じ判定（追加取得なし）', async () => {
+    const s = setup(async () =>
+      jsonResponse({
+        id: 7,
+        results: { JP: { flatrate: [{ provider_id: 1796, provider_name: 'Netflix Standard with Ads' }, { provider_id: 8, provider_name: 'Netflix' }] } },
+      }),
+    );
+    const w = await s.adapter.execute({ kind: 'watchProviders', mediaType: 'movie', id: 7 });
+    expect(s.fetch).toHaveBeenCalledTimes(1);
+    expect(w.ok && soleJpServiceFromWatchProviders(w.value, [8])).toBe('netflix');
+    expect(w.ok && soleJpServiceFromWatchProviders(w.value, [1796])).toBeNull();
+  });
 });
 
 describe('Cron複合照会: watch/providers+videos', () => {

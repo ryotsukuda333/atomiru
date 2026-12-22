@@ -735,10 +735,44 @@ export function resolveJpProviderIds(providers: readonly ProviderEntry[]): Resol
   return { ok: true, ids, services };
 }
 
+/** 単社表示でNetflix 1社として束ねるプラン（IDと名称の組を完全一致で照合。未確認の別名は足さない）。 */
+const NETFLIX_STANDARD_PLAN = { id: 8, names: ['Netflix'] } as const;
+const NETFLIX_ADS_PLAN = { id: 1796, names: ['Netflix Standard with Ads', 'Netflix basic with Ads'] } as const;
+
+/**
+ * JP定額欄がNetflix通常プラン(8)と広告付きプラン(1796)の2つだけ（順不同・重複可）かを判定する。
+ * 両プランが揃い、全項目のIDと名称が対応し、ID配列もその2つ以外を含まず、
+ * allowedIds指定時は通常プランのIDを含むときだけtrue。
+ */
+function isNetflixPlanPair(
+  wp: WatchProvidersJp,
+  entries: readonly unknown[],
+  allowedIds: readonly number[] | null | undefined,
+): boolean {
+  let standard = false;
+  let ads = false;
+  for (const e of entries) {
+    if (e === null || typeof e !== 'object') return false;
+    const { id, name } = e as { id?: unknown; name?: unknown };
+    if (typeof name !== 'string') return false;
+    if (id === NETFLIX_STANDARD_PLAN.id && (NETFLIX_STANDARD_PLAN.names as readonly string[]).includes(name)) standard = true;
+    else if (id === NETFLIX_ADS_PLAN.id && (NETFLIX_ADS_PLAN.names as readonly string[]).includes(name)) ads = true;
+    else return false;
+  }
+  if (!standard || !ads) return false;
+  const listed = wp.jpFlatrateProviderIds;
+  if (!Array.isArray(listed)) return false;
+  if (listed.some((x) => x !== NETFLIX_STANDARD_PLAN.id && x !== NETFLIX_ADS_PLAN.id)) return false;
+  if (!listed.includes(NETFLIX_STANDARD_PLAN.id) || !listed.includes(NETFLIX_ADS_PLAN.id)) return false;
+  if (allowedIds != null && !allowedIds.includes(NETFLIX_STANDARD_PLAN.id)) return false;
+  return (SOLE_JP_SERVICES as readonly string[]).includes('netflix');
+}
+
 /**
  * 作品別watchProvidersから「見放題は◯◯のみ」の1社を判定する。
  * JP定額欄の全項目（他社・名称不明を含む）でIDがちょうど1つ、その名称（全項目）が1社の許可名と完全一致、
  * かつallowedIds（元の種別のカタログproviderIds）指定時はそこに含まれるときだけキーを返す。
+ * 例外としてNetflix通常(8)＋広告付き(1796)の2プランのみはNetflix 1社として扱う（isNetflixPlanPair）。
  * 空・不明・複数・不整合はnull（省略）。
  */
 export function soleJpServiceFromWatchProviders(
@@ -747,6 +781,7 @@ export function soleJpServiceFromWatchProviders(
 ): SoleJpService | null {
   const entries = wp?.jpFlatrateProviders;
   if (!Array.isArray(entries) || entries.length === 0) return null;
+  if (wp && isNetflixPlanPair(wp, entries, allowedIds)) return 'netflix' as SoleJpService;
   const ids = new Set(entries.map((e) => e?.id));
   if (ids.size !== 1) return null;
   const id = entries[0]?.id;
