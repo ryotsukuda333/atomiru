@@ -59,6 +59,49 @@ export interface Work {
    * URLではない。旧カタログ・該当なしは省略。
    */
   readonly youtubeTrailerId?: string;
+  /** 映画のみ。上映時間・監督（確認できた項目だけ）。旧データ・TVは省略。 */
+  readonly movieInfo?: MovieInfo;
+}
+
+/** 映画の補足情報（各項目は確認できたときだけ）。 */
+export interface MovieInfo {
+  /** 上映時間（分、正の整数）。 */
+  readonly runtimeMinutes?: number;
+  /** 監督名（重複なし・空でない）。 */
+  readonly directors?: readonly string[];
+}
+
+export const MAX_MOVIE_RUNTIME_MINUTES = 6000;
+export const MAX_MOVIE_DIRECTORS = 5;
+export const MAX_DIRECTOR_NAME_CHARS = 100;
+
+/** 不明な値を検証済みのMovieInfoへ。不正項目は落とし、何も残らなければnull。 */
+export function normalizeMovieInfo(v: unknown): MovieInfo | null {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  const rt = o['runtimeMinutes'];
+  const runtimeMinutes =
+    typeof rt === 'number' && Number.isSafeInteger(rt) && rt > 0 && rt <= MAX_MOVIE_RUNTIME_MINUTES ? rt : undefined;
+  const directors = normalizeDirectorNames(o['directors']);
+  if (runtimeMinutes === undefined && directors.length === 0) return null;
+  return {
+    ...(runtimeMinutes !== undefined ? { runtimeMinutes } : {}),
+    ...(directors.length > 0 ? { directors } : {}),
+  };
+}
+
+/** 監督名の配列を前後空白除去・重複除去・件数/文字数上限付きで。不正要素は無視。 */
+export function normalizeDirectorNames(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const out: string[] = [];
+  for (const e of v.slice(0, 50)) {
+    if (typeof e !== 'string') continue;
+    const name = e.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    if (name === '' || [...name].length > MAX_DIRECTOR_NAME_CHARS || out.includes(name)) continue;
+    out.push(name);
+    if (out.length >= MAX_MOVIE_DIRECTORS) break;
+  }
+  return out;
 }
 
 /** 「見放題は◯◯のみ」表示に使う配信サービス識別子（列挙のみ）。 */
@@ -101,6 +144,8 @@ export interface SavedMetadata {
   readonly expiresAt: string;
   /** 保存時点の確認済み配信先（jpServices優先・無ければ単社）。鮮度はsourceFetchedAtで判定。バックアップには含めない。 */
   readonly jpServices?: readonly SoleJpService[];
+  /** 保存時点の映画の上映時間・監督（映画のみ・確認できた項目だけ）。バックアップには含めない。 */
+  readonly movieInfo?: MovieInfo;
 }
 
 export type DecisionStatus = 'saved' | 'skipped';

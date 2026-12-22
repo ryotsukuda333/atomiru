@@ -1,6 +1,6 @@
 // Worker共通の型とポート。Cloudflareのグローバル型には依存しない構造型だけを置く
 // （tests/はブラウザー側tsconfigでも型検査されるため）。Cloudflare型はtsconfig.worker.jsonに限定する。
-import type { MediaType } from '../src/domain/types';
+import type { MediaType, MovieInfo } from '../src/domain/types';
 
 /** 別々に数えるメーター。上流（TMDB JSON API）とKV/自サイトHTTP/画像CDNを混ぜない。 */
 export type MeterName = 'upstream' | 'kvRead' | 'http' | 'image';
@@ -172,6 +172,8 @@ export interface ProvidersAndTrailer {
    * genres[].idはgenreIdsへ変換。欠落・不正はnull（長期DBの期限前更新だけが使う）。
    */
   readonly details?: DiscoverItem | null;
+  /** 映画のみ。同じ応答のruntimeとcredits.crew(job=Director)。確認できた項目が無い・TVはnull/省略。 */
+  readonly movieInfo?: MovieInfo | null;
 }
 
 export interface SearchSummary {

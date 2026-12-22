@@ -17,7 +17,7 @@ import {
 } from '../domain/index';
 import { Failure, FETCH_TIMEOUT_MS, readLimited, type FetchFailure, type FetchPort } from './fetch';
 import { isSoleJpService } from '../domain/validate';
-import type { SoleJpService } from '../domain/types';
+import { normalizeMovieInfo, type SoleJpService } from '../domain/types';
 
 /** 項目と兄弟のjpServices（重複なし・既知キーのみの配列）を検証する。不正はnull。 */
 export function parseJpServices(v: unknown): readonly SoleJpService[] | null {
@@ -146,6 +146,11 @@ export function parseLibraryPage(raw: unknown, before: number | null, nowMs: num
     }
     const js = parseJpServices((e as Record<string, unknown>)['jpServices']);
     if (js !== null && nowMs - t < LIBRARY_SOLE_TTL_MS) work = { ...work, jpServices: js };
+    // 映画の上映時間・監督（兄弟。期限は作品と同じ。不正・映画以外は無視）。
+    if (work.mediaType === 'movie') {
+      const mi = normalizeMovieInfo((e as Record<string, unknown>)['movieInfo']);
+      if (mi !== null) work = { ...work, movieInfo: mi };
+    }
     seen.add(work.key);
     out.push({ work, sourceFetchedAt: at });
   }

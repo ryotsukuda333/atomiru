@@ -53,10 +53,11 @@ describe('複数配信サービス対応の文言', () => {
     expect(renderSharePage('https://a.example', { mediaType: 'tv', id: 2 }, null)).toContain(SITE_DESCRIPTION);
   });
 
-  it('利用規約: 取得できたサービスのいずれか・全件/独占判定でない・検索ボタンは配信保証でない', () => {
+  it('利用規約: 取得できたサービスのいずれか・全件/独占判定でない・配信先を確認は配信保証でない', () => {
     expect(infoSource).toContain(`${SERVICES}のうち情報を取得できたサービスのいずれか`);
     expect(infoSource).toContain('全配信作品を網羅するものではなく、独占配信かどうかも判定しません');
-    expect(infoSource).toContain('検索ボタンは作品名で検索するだけで、配信を保証するものではありません');
+    expect(infoSource).toContain('「配信先を確認」はTMDBの日本の配信先ページを開くだけで、配信を保証するものではありません');
+    expect(infoSource).not.toContain('検索ボタンは作品名で検索するだけ');
   });
 
   it('非公式・帰属・端末内保存・外部送信の記載は維持', () => {

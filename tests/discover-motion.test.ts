@@ -176,7 +176,7 @@ describe('探す画面の操作ボタン', () => {
     expect(block('.rating-ribbon .stars-gold')).toMatch(/--star-color: #ffce57;/);
     expect(block('.rating-ribbon .star')).toMatch(/width: 21px;\s*height: 21px;/);
     // 読み上げ（星の数と銀・金）と詳細の点数・件数は保持。
-    const fn = appSource.slice(appSource.indexOf('private ratingRibbon('), appSource.indexOf('private netflixAnchor('));
+    const fn = appSource.slice(appSource.indexOf('private ratingRibbon('), appSource.indexOf('private detailLinksEl('));
     expect(fn).toContain("role: 'img'");
     expect(fn).toContain("'aria-label': r.starLabel");
     expect(appSource).toContain("sec.append(this.ratingEl('p', rating, 'rating detail-rating'))");

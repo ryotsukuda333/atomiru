@@ -203,10 +203,10 @@ describe('あとで観るの一覧・詳細の整理', () => {
     expect(shelfFn).toContain('this.removeButton(e, `remove-${e.key}`)');
   });
 
-  it('TMDBリンクはNetflixと同じ↗で、下に説明一行。外部サイトの文言なし', () => {
-    expect(detailFn).toContain("'TMDBで作品を確認 ↗'");
+  it('TMDBの2ボタンの下に説明一行。外部サイトの文言なし', () => {
+    expect(detailFn).toContain('this.detailLinksEl(e, title)');
     expect(detailFn).toContain("h('p', { class: 'note tmdb-about' }, 'TMDBは映画やドラマの情報を集めたデータベースです。')");
-    expect(detailFn.indexOf('tmdb-about')).toBeGreaterThan(detailFn.indexOf("'TMDBで作品を確認 ↗'"));
+    expect(detailFn.indexOf('tmdb-about')).toBeGreaterThan(detailFn.indexOf('this.detailLinksEl(e, title)'));
     const tmdb = detailFn.slice(detailFn.indexOf('tmdbUrl(e.key)'), detailFn.indexOf('架空デモ作品'));
     expect(tmdb).not.toContain('外部サイト');
     expect(tmdb).not.toContain('配信の確認ではありません');

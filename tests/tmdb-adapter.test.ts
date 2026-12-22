@@ -582,8 +582,42 @@ describe('Cron複合照会: watch/providers+videos', () => {
         mediaType: 'movie', id: 7, title: 'x', originalTitle: null, overview: null, posterPath: null, date: null,
         genreIds: [], originCountries: null, adult: false, voteAverage: null, voteCount: null,
       },
+      movieInfo: null,
     });
     expect(r.ok && soleJpServiceFromWatchProviders(r.value.watchProviders, [8])).toBe('netflix');
+  });
+
+  it('映画だけ同じ呼出しにcreditsを足し、runtimeと監督を読む（追加通信なし）', async () => {
+    const movie = buildTmdbUrl({ kind: 'providersAndTrailer', mediaType: 'movie', id: 7 });
+    expect(movie.searchParams.get('append_to_response')).toBe('watch/providers,videos,credits');
+    const r = await run(body({
+      runtime: 106,
+      credits: {
+        crew: [
+          { job: 'Director', name: ' 新海誠 ' },
+          { job: 'Director', name: '新海誠' },
+          { job: 'Writer', name: '脚本家' },
+          { job: 'Director', name: '' },
+          { job: 'Director', name: 5 },
+          { job: 'Director', name: 'x'.repeat(101) },
+          { job: 'Director', name: '共同監督' },
+        ],
+      },
+    }));
+    expect(r.ok && r.value.movieInfo).toEqual({ runtimeMinutes: 106, directors: ['新海誠', '共同監督'] });
+    // 上映時間だけ・監督だけ・不正は省く
+    const rtOnly = await run(body({ runtime: 90 }));
+    expect(rtOnly.ok && rtOnly.value.movieInfo).toEqual({ runtimeMinutes: 90 });
+    const bad = await run(body({ runtime: 0, credits: { crew: 'x' } }));
+    expect(bad.ok && bad.value.movieInfo).toBeNull();
+    const frac = await run(body({ runtime: 90.5, credits: { crew: [{ job: 'Director', name: 'A' }] } }));
+    expect(frac.ok && frac.value.movieInfo).toEqual({ directors: ['A'] });
+  });
+
+  it('TVは監督・上映時間を読まない', async () => {
+    const s = setup(async () => jsonResponse({ id: 7, name: 'x', runtime: 30, credits: { crew: [{ job: 'Director', name: 'A' }] } }));
+    const r = await s.adapter.execute({ kind: 'providersAndTrailer', mediaType: 'tv', id: 7 });
+    expect(r.ok && r.value.movieInfo).toBeNull();
   });
 
   it('同じ本体の詳細: genres→genreIds、種類別の題名キーで照合、不正はdetailsだけnull（他の部は保持）', async () => {

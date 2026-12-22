@@ -10,7 +10,7 @@
 // - 失敗は呼出し側で握りつぶす前提（現行サイトの経路を止めない）。
 // Cloudflare型に依存しない構造型だけを使う（tests/はブラウザー側tsconfigでも型検査されるため）。
 import { parseIsoDateTime } from '../src/domain/time';
-import type { Catalog, SoleJpService, Work } from '../src/domain/types';
+import { normalizeMovieInfo, type Catalog, type MovieInfo, type SoleJpService, type Work } from '../src/domain/types';
 import { MAX_CATALOG_BYTES, isSoleJpService, isYoutubeTrailerId, utf8ByteLength, validateCatalog } from '../src/domain/validate';
 import { parseRefillVersion } from './refill';
 
@@ -81,6 +81,29 @@ export interface LibraryEntry {
   readonly sourceFetchedAt: string;
   /** 確認済み対象サービス（互換のためworkの外の兄弟）。未確認・期限切れは省略。 */
   readonly jpServices?: readonly SoleJpService[];
+  /** 映画の上映時間・監督（互換のためworkの外の兄弟）。映画以外・未確認は省略。期限は作品と同じ。 */
+  readonly movieInfo?: MovieInfo;
+}
+
+/** movie_info列を追加済みかの印（schema版とは独立）。 */
+const MOVIE_INFO_META_KEY = 'movie_info_col';
+/** UPDATE用: 映画の行だけ新しい値で（null=保存値を保つ）。束縛1個。 */
+const MOVIE_INFO_SET = "CASE WHEN wkey LIKE 'movie:%' THEN COALESCE(?, movie_info) ELSE movie_info END";
+
+/** movie_info列へ保存するJSON。検証して何も残らなければnull。 */
+export function encodeMovieInfoColumn(v: unknown): string | null {
+  const m = normalizeMovieInfo(v);
+  return m === null ? null : JSON.stringify(m);
+}
+
+/** movie_info列の値を検証して戻す。不正・空はnull。 */
+export function decodeMovieInfoColumn(v: unknown): MovieInfo | null {
+  if (typeof v !== 'string' || v.length > 4096) return null;
+  try {
+    return normalizeMovieInfo(JSON.parse(v));
+  } catch {
+    return null;
+  }
 }
 
 /** 既存sole列に複数・空の確認結果を入れる印（旧形式の単一キー値と区別する）。 */
@@ -154,7 +177,7 @@ export interface LibraryPort {
    */
   applyEnrich(
     seq: number,
-    result: { readonly youtubeTrailerId?: string | null; readonly soleJpService?: string | null; readonly jpServices?: readonly string[] | null; readonly trailerChecked?: boolean } | null,
+    result: { readonly youtubeTrailerId?: string | null; readonly soleJpService?: string | null; readonly jpServices?: readonly string[] | null; readonly trailerChecked?: boolean; readonly movieInfo?: MovieInfo | null } | null,
     now: number,
   ): void;
   /**
@@ -163,7 +186,7 @@ export interface LibraryPort {
    */
   applyServicesByKey?(
     key: string,
-    result: { readonly soleJpService?: string | null; readonly jpServices?: readonly string[] | null },
+    result: { readonly soleJpService?: string | null; readonly jpServices?: readonly string[] | null; readonly movieInfo?: MovieInfo | null },
     now: number,
   ): void;
   /** 短期側で確認した作品をキューから外す（failedに含むkeyは失敗打ち切りとして記録）。 */
@@ -188,7 +211,13 @@ export interface LibraryPort {
   applyRefresh?(
     seq: number,
     work: Work,
-    extras: { readonly youtubeTrailerId: string | null; readonly soleJpService: string | null; readonly jpServices?: readonly string[] | null; readonly trailerChecked?: boolean },
+    extras: {
+      readonly youtubeTrailerId: string | null;
+      readonly soleJpService: string | null;
+      readonly jpServices?: readonly string[] | null;
+      readonly trailerChecked?: boolean;
+      readonly movieInfo?: MovieInfo | null;
+    },
     fetchedMs: number,
     now: number,
   ): boolean;
@@ -314,10 +343,20 @@ export class SqliteLibrary implements LibraryPort {
         'wkey TEXT NOT NULL UNIQUE, ' +
         'fetched_ms INTEGER NOT NULL, ' +
         'fetched_at TEXT NOT NULL, ' +
-        'work TEXT NOT NULL, trailer TEXT, sole TEXT, sole_ms INTEGER, checked_ms INTEGER, rkey INTEGER, vstat INTEGER)',
+        'work TEXT NOT NULL, trailer TEXT, sole TEXT, sole_ms INTEGER, checked_ms INTEGER, rkey INTEGER, vstat INTEGER, movie_info TEXT)',
     );
     s.exec(`CREATE INDEX IF NOT EXISTS ${LIBRARY_TABLE}_fetched ON ${LIBRARY_TABLE} (fetched_ms)`);
     s.exec(`CREATE TABLE IF NOT EXISTS ${LIBRARY_META_TABLE} (k TEXT PRIMARY KEY, v TEXT NOT NULL)`);
+    // 映画の上映時間・監督の列（schema版とは独立に1度だけ。既存行は埋め直さない・キューにも入れない）。
+    if (this.getMeta(MOVIE_INFO_META_KEY) !== '1') {
+      // 既存列（新規作成した表を含む）は追加しない。ALTERの失敗は握りつぶさない。
+      try {
+        s.exec(`SELECT movie_info FROM ${LIBRARY_TABLE} LIMIT 0`).toArray();
+      } catch {
+        s.exec(`ALTER TABLE ${LIBRARY_TABLE} ADD COLUMN movie_info TEXT`);
+      }
+      this.setMeta(MOVIE_INFO_META_KEY, '1');
+    }
     s.exec(
       `CREATE TABLE IF NOT EXISTS ${LIBRARY_QUEUE_TABLE} (seq INTEGER PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, recheck INTEGER NOT NULL DEFAULT 0)`,
     );
@@ -758,18 +797,28 @@ export class SqliteLibrary implements LibraryPort {
 
   applyServicesByKey(
     key: string,
-    result: { readonly soleJpService?: string | null; readonly jpServices?: readonly string[] | null },
+    result: { readonly soleJpService?: string | null; readonly jpServices?: readonly string[] | null; readonly movieInfo?: MovieInfo | null },
     now: number,
   ): void {
     const s = encodeSoleColumn(result);
-    if (s === null) return;
+    // 映画の行だけ（得られなければ保存値を保つ）。
+    const m = key.startsWith('movie:') ? encodeMovieInfoColumn(result.movieInfo) : null;
+    if (s === null && m === null) return;
     this.init();
-    this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET sole = ?, sole_ms = ? WHERE wkey = ?`, s, now, key);
+    this.sql.exec(
+      `UPDATE ${LIBRARY_TABLE} SET sole = COALESCE(?, sole), sole_ms = CASE WHEN ? IS NULL THEN sole_ms ELSE ? END, ` +
+        'movie_info = COALESCE(?, movie_info) WHERE wkey = ?',
+      s,
+      s,
+      now,
+      m,
+      key,
+    );
   }
 
   applyEnrich(
     seq: number,
-    result: { readonly youtubeTrailerId?: string | null; readonly soleJpService?: string | null; readonly jpServices?: readonly string[] | null; readonly trailerChecked?: boolean } | null,
+    result: { readonly youtubeTrailerId?: string | null; readonly soleJpService?: string | null; readonly jpServices?: readonly string[] | null; readonly trailerChecked?: boolean; readonly movieInfo?: MovieInfo | null } | null,
     now: number,
   ): void {
     this.init();
@@ -780,18 +829,30 @@ export class SqliteLibrary implements LibraryPort {
         if (row === undefined) return;
         // videos部だけ不正: 単社は反映し、予告は未確認のまま失敗に数える（予告列は保つ）。
         const s = result !== null ? encodeSoleColumn(result) : null;
+        const m = result !== null ? encodeMovieInfoColumn(result.movieInfo) : null;
         const n = (int(row['fails']) ?? 0) + 1;
         if (n < LIBRARY_ENRICH_MAX_FAILURES) {
-          if (s !== null) this.sql.exec(`UPDATE ${LIBRARY_TABLE} SET sole = ?, sole_ms = ? WHERE seq = ?`, s, now, seq);
+          if (s !== null || m !== null) {
+            this.sql.exec(
+              `UPDATE ${LIBRARY_TABLE} SET sole = COALESCE(?, sole), sole_ms = CASE WHEN ? IS NULL THEN sole_ms ELSE ? END, ` +
+                `movie_info = ${MOVIE_INFO_SET} WHERE seq = ?`,
+              s,
+              s,
+              now,
+              m,
+              seq,
+            );
+          }
           this.sql.exec(`UPDATE ${LIBRARY_QUEUE_TABLE} SET fails = ? WHERE seq = ?`, n, seq);
           return;
         }
         this.sql.exec(
           `UPDATE ${LIBRARY_TABLE} SET sole = COALESCE(?, sole), sole_ms = CASE WHEN ? IS NULL THEN sole_ms ELSE ? END, ` +
-            'checked_ms = ?, vstat = ? WHERE seq = ?',
+            `movie_info = ${MOVIE_INFO_SET}, checked_ms = ?, vstat = ? WHERE seq = ?`,
           s,
           s,
           now,
+          m,
           now,
           VSTAT_FAILED,
           seq,
@@ -803,16 +864,19 @@ export class SqliteLibrary implements LibraryPort {
       // 予告なしの確認で、前回確認（無ければ元取得）から120日以上の古い予告は持ち越さない（式は更新前の値を使う）。
       const t = isYoutubeTrailerId(result.youtubeTrailerId) ? result.youtubeTrailerId : null;
       const s = encodeSoleColumn(result);
+      const m = encodeMovieInfoColumn(result.movieInfo);
       this.sql.exec(
         `UPDATE ${LIBRARY_TABLE} SET ` +
           'trailer = CASE WHEN ? IS NOT NULL THEN ? WHEN trailer IS NOT NULL AND COALESCE(checked_ms, fetched_ms) <= ? THEN NULL ELSE trailer END, ' +
-          'sole = COALESCE(?, sole), sole_ms = CASE WHEN ? IS NULL THEN sole_ms ELSE ? END, checked_ms = ?, vstat = ? WHERE seq = ?',
+          'sole = COALESCE(?, sole), sole_ms = CASE WHEN ? IS NULL THEN sole_ms ELSE ? END, ' +
+          `movie_info = ${MOVIE_INFO_SET}, checked_ms = ?, vstat = ? WHERE seq = ?`,
         t,
         t,
         now - LIBRARY_REFRESH_AFTER_MS,
         s,
         s,
         now,
+        m,
         now,
         VSTAT_OK,
         seq,
@@ -912,7 +976,13 @@ export class SqliteLibrary implements LibraryPort {
   applyRefresh(
     seq: number,
     work: Work,
-    extras: { readonly youtubeTrailerId: string | null; readonly soleJpService: string | null; readonly jpServices?: readonly string[] | null; readonly trailerChecked?: boolean },
+    extras: {
+      readonly youtubeTrailerId: string | null;
+      readonly soleJpService: string | null;
+      readonly jpServices?: readonly string[] | null;
+      readonly trailerChecked?: boolean;
+      readonly movieInfo?: MovieInfo | null;
+    },
     fetchedMs: number,
     now: number,
   ): boolean {
@@ -922,6 +992,8 @@ export class SqliteLibrary implements LibraryPort {
     if (w === null) return false;
     const trailer = isYoutubeTrailerId(extras.youtubeTrailerId) ? extras.youtubeTrailerId : null;
     const sole = encodeSoleColumn(extras);
+    // 上映時間・監督も新しい値へ置換（得られなければ消す。映画のみ）。
+    const movieInfo = w.mediaType === 'movie' ? encodeMovieInfoColumn(extras.movieInfo) : null;
     this.init();
     return this.transact(() => {
       const row = this.sql.exec(`SELECT wkey, fetched_ms FROM ${LIBRARY_TABLE} WHERE seq = ?`, seq).toArray()[0];
@@ -931,7 +1003,7 @@ export class SqliteLibrary implements LibraryPort {
       // videos部が欠落・不正なら予告列と確認状態は変えない。
       this.sql.exec(
         `UPDATE ${LIBRARY_TABLE} SET fetched_ms = ?, fetched_at = ?, work = ?, trailer = CASE WHEN ? THEN ? ELSE trailer END, ` +
-          'sole = ?, sole_ms = ?, checked_ms = ?, vstat = CASE WHEN ? THEN ? ELSE vstat END WHERE seq = ?',
+          'sole = ?, sole_ms = ?, movie_info = ?, checked_ms = ?, vstat = CASE WHEN ? THEN ? ELSE vstat END WHERE seq = ?',
         fetchedMs,
         new Date(fetchedMs).toISOString(),
         JSON.stringify(w),
@@ -939,6 +1011,7 @@ export class SqliteLibrary implements LibraryPort {
         trailer,
         sole,
         sole === null ? null : fetchedMs,
+        movieInfo,
         now,
         videosOk ? 1 : 0,
         VSTAT_OK,
@@ -1060,7 +1133,7 @@ export class SqliteLibrary implements LibraryPort {
       const total = Math.max(0, base - expired);
       // 初回は保存済みの集計をそのまま付ける（読取りでは集計・書込みしない）。
       const head = before === null ? { context: this.readContext(now), stats: this.readStats() } : {};
-      const cols = 'seq, fetched_ms, fetched_at, work, trailer, sole, sole_ms, rkey';
+      const cols = 'seq, fetched_ms, fetched_at, work, trailer, sole, sole_ms, rkey, movie_info';
       // 初回・連番順は100件、ランダム巡回の続きは500件（各区間1回のLIMIT付き範囲検索、折返しは1回だけ）。
       const limit = start !== null && before !== null ? LIBRARY_CONT_PAGE_LIMIT : LIBRARY_PAGE_LIMIT;
       const want = limit + 1;
@@ -1131,7 +1204,16 @@ export class SqliteLibrary implements LibraryPort {
               ...(dec?.sole != null ? { soleJpService: dec.sole } : {}),
             });
             // jpServicesは互換のためworkの外（兄弟）に載せる。
-            if (w !== null) entry = { work: w, sourceFetchedAt: at, ...(dec?.services ? { jpServices: dec.services } : {}) };
+            // 映画の上映時間・監督も兄弟に（期限は作品と同じ。不正・空・映画以外は省略）。
+            const mi = w !== null && w.mediaType === 'movie' ? decodeMovieInfoColumn(r['movie_info']) : null;
+            if (w !== null) {
+              entry = {
+                work: w,
+                sourceFetchedAt: at,
+                ...(dec?.services ? { jpServices: dec.services } : {}),
+                ...(mi !== null ? { movieInfo: mi } : {}),
+              };
+            }
           }
         } catch {
           entry = null;

@@ -1,5 +1,5 @@
 // 表示用の文言・日時整形・ポスター解決。
-import { buildPosterUrl, isDramaMeta, mediaTypeOfKey, parseIsoDateTime, type Catalog, type Filter, type ImageConfig, type MediaType, type WorkKey } from '../domain/index';
+import { buildPosterUrl, isDramaMeta, mediaTypeOfKey, normalizeMovieInfo, parseIsoDateTime, type Catalog, type Filter, type ImageConfig, type MediaType, type WorkKey } from '../domain/index';
 import { isDemoWorkId } from '../demo/catalog';
 import ticket from '../assets/poster-ticket.svg';
 import reel from '../assets/poster-reel.svg';
@@ -162,6 +162,27 @@ const JST_DATE = new Intl.DateTimeFormat('ja-JP', {
   day: '2-digit',
 });
 
+/** 上映時間を「1時間46分」「45分」「2時間」の形に。不正はnull。 */
+export function formatRuntime(minutes: unknown): string | null {
+  if (typeof minutes !== 'number' || !Number.isSafeInteger(minutes) || minutes <= 0) return null;
+  const hr = Math.floor(minutes / 60);
+  const min = minutes % 60;
+  if (hr === 0) return `${min}分`;
+  return min === 0 ? `${hr}時間` : `${hr}時間${min}分`;
+}
+
+/** 映画の補足（例: 「1時間46分 · 監督 新海誠」）。映画以外・何も無ければnull。 */
+export function movieInfoText(mediaType: MediaType, info: unknown): string | null {
+  if (mediaType !== 'movie') return null;
+  const m = normalizeMovieInfo(info);
+  if (m === null) return null;
+  const parts: string[] = [];
+  const rt = formatRuntime(m.runtimeMinutes);
+  if (rt !== null) parts.push(rt);
+  if (m.directors && m.directors.length > 0) parts.push(`監督 ${m.directors.join('、')}`);
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
 export function formatJst(iso: string): string {
   const ms = parseIsoDateTime(iso);
   return ms === null ? '日時不明' : `${JST.format(ms)} JST`;
@@ -203,6 +224,13 @@ export function tmdbUrl(key: WorkKey): string | null {
   const id = idOfKey(key);
   if (isDemoWorkId(id)) return null;
   return `https://www.themoviedb.org/${mediaTypeOfKey(key)}/${id}`;
+}
+
+/** TMDBの配信先ページ（日本）。検証済みの作品キーだけ。架空IDや不正値はnull。 */
+export function tmdbWatchUrl(key: WorkKey): string | null {
+  const m = /^(movie|tv):([1-9]\d{0,9})$/.exec(String(key));
+  if (!m || isDemoWorkId(Number(m[2]))) return null;
+  return `https://www.themoviedb.org/${m[1]}/${m[2]}/watch?locale=JP`;
 }
 
 export function isDemoCatalogVersion(catalog: Pick<Catalog, 'version'> | null): boolean {

@@ -987,6 +987,7 @@ export class CloudRefill {
                 soleJpService: isSoleJpService(r.soleJpService) ? r.soleJpService : null,
                 jpServices: r.jpServices ?? null,
                 trailerChecked: r.trailerChecked !== false,
+                movieInfo: r.movieInfo ?? null,
               },
               io.sentAt,
               this.deps.now(),
@@ -1141,7 +1142,16 @@ export class CloudRefill {
         const sole = match ? soleJpServiceFromWatchProviders(wp, providerIds) : null;
         // 同じ応答から各提供元を個別検証（追加通信なし）。不明項目があっても単社判定はnullのまま。
         const jpServices = match ? jpServicesFromWatchProviders(wp, providerIds) : null;
-        return { soleJpService: sole, jpServices, youtubeTrailerId: v.youtubeTrailerId, trailerChecked: v.trailerChecked !== false, details: v.details ?? null };
+        // 映画の上映時間・監督も同じ応答から（TVは付けない）。
+        const movieInfo = w.mediaType === 'movie' ? (v.movieInfo ?? null) : null;
+        return {
+          soleJpService: sole,
+          jpServices,
+          youtubeTrailerId: v.youtubeTrailerId,
+          trailerChecked: v.trailerChecked !== false,
+          details: v.details ?? null,
+          ...(movieInfo !== null ? { movieInfo } : {}),
+        };
       }
       if (out.error.kind === 'rate_limited') io.backoff(out.error.retryAt);
       return null;

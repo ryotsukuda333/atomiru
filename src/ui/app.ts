@@ -50,7 +50,7 @@ import {
 import { openDraw } from './draw';
 import { TrailerController, defaultTrailerEnv, navigatorConnection, trailerAllowed, type TrailerTarget } from './trailer';
 import { onFontsLoaded } from './fonts';
-import { icon, serviceBadge, tmdbFilmIcon } from './icons';
+import { icon, tmdbFilmIcon } from './icons';
 import {
   FILTER_LABELS,
   FILTER_ORDER,
@@ -60,11 +60,13 @@ import {
   cardMetaText,
   cardTags,
   mediaLabel,
+  movieInfoText,
   OVERVIEW_UNAVAILABLE,
   posterSource,
   RATING_PENDING_TEXT,
   ratingView,
   tmdbUrl,
+  tmdbWatchUrl,
   type RatingView,
 } from './format';
 import {
@@ -77,16 +79,8 @@ import {
   matchesGenre,
 } from './genres';
 import { loadLocalNotes, type LocalNotes } from './local-notes';
-import {
-  confirmedDetailServices,
-  detailServiceSearchLinks,
-  loadNetflixIds,
-  netflixLink,
-  type NetflixIds,
-  type SearchServiceId,
-} from './netflix';
 import { ABOUT_LEAD, ABOUT_PARAGRAPHS, ABOUT_TITLE, contactLink, openInfo, type InfoPage, type SourceInfo } from './info';
-import { runtimePublicUrl, shareIntentUrl } from './share';
+import { lineShareUrl, runtimePublicUrl, shareIntentUrl, shareWorkUrl } from './share';
 
 // 共有に添える公開URL。ビルド時のVITE_PUBLIC_SITE_URLだけを使い、現在のURL（location）は使わない。
 const PUBLIC_SITE_URL = runtimePublicUrl(import.meta.env['VITE_PUBLIC_SITE_URL']);
@@ -183,8 +177,6 @@ export class App {
   private readonly localNotesEnabled: boolean;
   /** 表示専用の補足説明（カタログ・保存には書かない）。 */
   private notes: LocalNotes = new Map();
-  /** PCプレビュー専用の検証済みNetflix ID（表示専用）。 */
-  private netflixIds: NetflixIds = new Map();
   private readonly gate = new BusyGate({ onBusy: (b) => this.setBusy(b) });
   private sync: CatalogSync | null = null;
   /** sharedモード: 直近の確認が失敗したか（有効な旧版は維持して表示する）。 */
@@ -360,7 +352,6 @@ export class App {
     this.render();
     // 補足説明は起動時に1回だけ、DBを開くのと並行して読む（短い時間切れ付き・失敗は無視）。
     const notesLoad = this.localNotesEnabled ? loadLocalNotes(this.fetchPort) : null;
-    const idsLoad = this.localNotesEnabled ? loadNetflixIds(this.fetchPort) : null;
     try {
       this.storage = await openMiruStorage({
         dbName: dbNameForMode(this.mode),
@@ -380,7 +371,6 @@ export class App {
     if (this.mode === 'demo') await this.ensureDemoCatalog();
     await this.cleanup();
     if (notesLoad) this.notes = await notesLoad;
-    if (idsLoad) this.netflixIds = await idsLoad;
     // sharedでもDBの有効catalogを先に表示してから、共通キャッシュを1回だけ確認する。
     await this.refresh();
     if (this.mode === 'shared') {
@@ -2389,104 +2379,147 @@ export class App {
     );
   }
 
-  /** 実作品だけのNetflixリンク（自動通信なし）。架空デモ・題名不明はnull。 */
-  private netflixAnchor(key: WorkKey, title: string | null, cls: string): HTMLElement | null {
-    const link = netflixLink(key, title, this.netflixIds, this.isDemo || tmdbUrl(key) === null);
-    if (!link) return null;
-    const name = (title ?? '').trim();
-    return h(
-      'a',
-      {
-        class: `netflix-link ${cls}`,
-        href: link.href,
-        target: '_blank',
-        rel: 'noopener noreferrer',
-        'data-kind': link.kind,
-        'aria-label': `${link.label.replace(' ↗', '')}: ${name}（外部サイト・新しいタブ）`,
-      },
-      link.label,
-    );
-  }
-
   /**
-   * 詳細で使える確認済み配信先。jpServices優先・無ければsoleJpService。デモ・未確認・取得から72時間以上は空。
-   * 作品があれば、その作品の取得時刻（長期DBの項目→基準カタログ）で判定し、古い保存metadataは使わない。
-   * 作品が無い時だけ保存metadata（保存時点のjpServicesとその取得時刻）へ戻る。
+   * 詳細の外部リンク2つ（「作品を確認」＝TMDB作品ページ、「配信先を確認」＝TMDBの日本の配信先ページ）。
+   * 検証済みの実作品キーだけ。押した時だけ新しいタブで開き、自動通信はしない。架空デモはnull。
    */
-  private detailServices(e: ShelfEntry): SearchServiceId[] {
-    const src = e.work
-      ? { services: e.work, at: this.library?.entry(e.key)?.sourceFetchedAt ?? this.baseSnap?.catalog?.sourceFetchedAt ?? null }
-      : { services: e.meta ? { jpServices: e.meta.jpServices } : null, at: e.meta?.sourceFetchedAt ?? null };
-    const at = src.at;
-    return confirmedDetailServices(src.services, {
-      isDemo: this.isDemo || tmdbUrl(e.key) === null,
-      fetchedAtMs: parseIsoDateTime(at ?? ''),
-      nowMs: Date.now(),
-    });
-  }
-
-  /**
-   * 「作品名で検索」：確認済み配信先だけの検索ページへの外部リンク（自動通信なし）。
-   * 架空デモ・題名不明・未確認・古い情報はnull。Netflix直リンクを出す時はNetflix検索を重ねない。配信の保証ではない。
-   */
-  private serviceSearchEl(e: ShelfEntry, confirmed: readonly SearchServiceId[], omitNetflix: boolean): HTMLElement | null {
-    const links = detailServiceSearchLinks(e.title, confirmed, { isDemo: this.isDemo || tmdbUrl(e.key) === null, omitNetflix });
-    if (!links.length) return null;
-    const name = (e.title ?? '').trim();
+  private detailLinksEl(e: ShelfEntry, title: string): HTMLElement | null {
+    const work = this.isDemo ? null : tmdbUrl(e.key);
+    const watch = this.isDemo ? null : tmdbWatchUrl(e.key);
+    if (!work || !watch) return null;
+    const ext = (): SVGElement => {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 16 16');
+      svg.setAttribute('width', '12');
+      svg.setAttribute('height', '12');
+      svg.setAttribute('aria-hidden', 'true');
+      svg.setAttribute('focusable', 'false');
+      svg.setAttribute('class', 'detail-link-ext');
+      const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p.setAttribute('d', 'M6 3h7v7M13 3 4 12');
+      p.setAttribute('fill', 'none');
+      p.setAttribute('stroke', 'currentColor');
+      p.setAttribute('stroke-width', '1.8');
+      p.setAttribute('stroke-linecap', 'round');
+      p.setAttribute('stroke-linejoin', 'round');
+      svg.append(p);
+      return svg;
+    };
+    const link = (href: string, label: string, fid: string, aria: string): HTMLElement =>
+      h('a', { class: 'detail-link', href, target: '_blank', rel: 'noopener noreferrer', 'data-fid': fid, 'aria-label': aria },
+        h('span', { class: 'detail-link-label' }, label), ext());
     return h(
       'div',
-      { class: 'service-search', 'data-fid': 'service-search' },
-      h('p', { class: 'service-search-heading', id: 'service-search-heading' }, '作品名で検索'),
-      h(
-        'ul',
-        { class: 'service-search-grid', 'aria-labelledby': 'service-search-heading' },
-        ...links.map((l) =>
-          h(
-            'li',
-            {},
-            h(
-              'a',
-              {
-                class: `service-search-link service-${l.id}`,
-                href: l.href,
-                target: '_blank',
-                rel: 'noopener noreferrer',
-                'data-service': l.id,
-                'aria-label': `${l.name}で「${name}」を検索（外部サイト・新しいタブ）`,
-              },
-              serviceBadge(l.id),
-              h('span', { class: 'service-search-name' }, l.name),
-              h('span', { class: 'service-search-ext', 'aria-hidden': 'true' }, '↗'),
-            ),
-          ),
-        ),
-      ),
-      h('p', { class: 'service-search-note' }, '各サービスの検索結果を開くだけです。配信中であることは保証しません。'),
+      { class: 'detail-links', 'data-fid': 'detail-links' },
+      link(work, '作品を確認', 'detail-tmdb', `作品を確認: ${title}（TMDB・新しいタブ）`),
+      link(watch, '配信先を確認', 'detail-watch', `配信先を確認: ${title}（TMDB・新しいタブ）`),
     );
   }
 
+  /** 詳細上部の丸い44pxアイコンボタン（SVGは装飾、名前はaria-label）。 */
+  private detailIconBtn(fid: string, label: string, d: string, onclick: () => void, extra: Record<string, string> = {}): HTMLElement {
+    const btn = h('button', { type: 'button', class: 'detail-icon-btn', 'data-fid': fid, 'aria-label': label, title: label, onclick: () => onclick(), ...extra });
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '22');
+    svg.setAttribute('height', '22');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', d);
+    p.setAttribute('fill', 'none');
+    p.setAttribute('stroke', 'currentColor');
+    p.setAttribute('stroke-width', '2');
+    p.setAttribute('stroke-linecap', 'round');
+    p.setAttribute('stroke-linejoin', 'round');
+    svg.append(p);
+    btn.append(svg);
+    return btn;
+  }
+
   /**
-   * 「Xでシェア」（実作品で作品名がある時だけ）。押すと新しいタブでXの投稿画面を開くだけで、
-   * 投稿の確定は利用者がX上で行う。外部スクリプト・自動共有なし。公開URL設定時だけ
-   * 検証済み作品キーから作品別共有ページURL（TMDBの公開番号のみ）を添え、記録・履歴・現在のURLは渡さない。
+   * 共有シート（下から出る小さなdialog）。実作品だけ。開いただけでは外部通信しない。
+   * X（投稿画面）・LINE（共有画面）・リンクをコピー・その他（navigator.share対応時のみ）・キャンセル。
+   * 渡すのは作品名と作品別共有ページの公開URL（TMDBの公開番号のみ）だけで、記録・履歴・現在のURLは渡さない。
+   * Escape・キャンセル・×で閉じ、開いたボタンへfocusを戻す。
    */
-  private shareAnchor(e: ShelfEntry): HTMLElement | null {
+  private openShareSheet(e: ShelfEntry, opener: HTMLElement): void {
     const isReal = !this.isDemo && tmdbUrl(e.key) !== null;
-    const href = shareIntentUrl({ title: e.title, isReal, publicUrl: PUBLIC_SITE_URL, key: isReal ? e.key : null });
-    if (!href) return null;
-    return h(
-      'a',
-      {
-        class: 'share-link detail-share',
-        href,
-        target: '_blank',
-        rel: 'noopener noreferrer',
-        referrerpolicy: 'no-referrer',
-        'data-fid': 'detail-share',
-        'aria-label': `Xでシェア: ${(e.title ?? '').trim()}（外部サイト・新しいタブ。投稿前に内容を確認できます）`,
-      },
-      'Xでシェア ↗',
+    const target = { title: e.title, isReal, publicUrl: PUBLIC_SITE_URL, key: isReal ? e.key : null };
+    const xHref = shareIntentUrl(target);
+    const lineHref = lineShareUrl(target);
+    const pageUrl = isReal ? shareWorkUrl(PUBLIC_SITE_URL, e.key) : null;
+    const name = (e.title ?? '').trim();
+    const dlg = h('dialog', { class: 'share-sheet', 'aria-labelledby': 'share-sheet-title', 'data-fid': 'share-sheet' }) as HTMLDialogElement;
+    const status = h('p', { class: 'share-sheet-status', role: 'status', 'aria-live': 'polite' });
+    const close = (): void => {
+      if (dlg.open) dlg.close();
+    };
+    dlg.addEventListener('close', () => {
+      window.removeEventListener('popstate', close);
+      dlg.remove();
+      if (opener.isConnected) opener.focus();
+    });
+    window.addEventListener('popstate', close);
+    const extLink = (href: string, label: string, fid: string, aria: string): HTMLElement =>
+      h('a', {
+        class: 'share-sheet-item', href, target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer',
+        'data-fid': fid, 'aria-label': aria, onclick: () => close(),
+      }, label);
+    const items: HTMLElement[] = [];
+    if (xHref) items.push(extLink(xHref, 'X', 'share-x', `Xでシェア: ${name}（新しいタブ。投稿前に内容を確認できます）`));
+    if (lineHref) items.push(extLink(lineHref, 'LINE', 'share-line', `LINEで送る: ${name}（新しいタブ）`));
+    if (pageUrl) {
+      items.push(h('button', {
+        type: 'button', class: 'share-sheet-item', 'data-fid': 'share-copy',
+        onclick: async () => {
+          let ok = false;
+          try {
+            if (navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(pageUrl);
+              ok = true;
+            }
+          } catch {
+            ok = false;
+          }
+          if (ok) {
+            status.textContent = 'リンクをコピーしました';
+          } else {
+            // コピーできない環境では選択可能な欄にURLを出す。
+            status.replaceChildren(
+              'コピーできませんでした。下のリンクを選んでコピーしてください。',
+              h('input', { type: 'text', class: 'share-sheet-url', readonly: true, value: pageUrl, 'aria-label': '共有リンク', onfocus: (ev: Event) => (ev.target as HTMLInputElement).select() }),
+            );
+          }
+        },
+      }, 'リンクをコピー'));
+      if (typeof navigator.share === 'function') {
+        items.push(h('button', {
+          type: 'button', class: 'share-sheet-item', 'data-fid': 'share-more',
+          onclick: async () => {
+            try {
+              await navigator.share({ title: name, url: pageUrl });
+              close();
+            } catch {
+              // 利用者の取消は何もしない。
+            }
+          },
+        }, 'その他'));
+      }
+    }
+    dlg.append(
+      h('h2', { class: 'share-sheet-title', id: 'share-sheet-title' }, '共有'),
+      h('div', { class: 'share-sheet-items' }, ...items),
+      status,
+      h('button', { type: 'button', class: 'btn share-sheet-cancel', 'data-fid': 'share-cancel', onclick: () => close() }, 'キャンセル'),
     );
+    // Escapeはdialogのcancel→closeで閉じる（closeでfocus復帰）。
+    dlg.addEventListener('click', (ev) => {
+      if (ev.target === dlg) close();
+    });
+    document.body.append(dlg);
+    dlg.showModal();
+    (items[0] ?? dlg.querySelector<HTMLElement>('.share-sheet-cancel'))?.focus();
   }
 
   /** 詳細の評価。点数・件数は常に残し、1～29票は星を出さず「評価保留」を明示する。 */
@@ -2518,21 +2551,27 @@ export class App {
   private renderDetail(e: ShelfEntry): HTMLElement {
     const title = this.entryTitle(e);
     const sec = h('section', { class: 'screen detail', 'aria-labelledby': 'detail-heading' });
+    // 上部：左に戻る（←）、右に共有（トレイから上向き矢印）。どちらも44pxの丸ボタンで名前はaria-label。
+    const bar = h('div', { class: 'detail-topbar' },
+      this.detailIconBtn('detail-back', 'あとで観るに戻る', 'M15 5l-7 7 7 7', () => this.closeDetail(true)),
+    );
+    const canShare = !this.isDemo && tmdbUrl(e.key) !== null && !!(e.title ?? '').trim();
+    if (canShare) {
+      const shareBtn: HTMLElement = this.detailIconBtn('detail-share', '共有', 'M12 15V4M7.5 8.5 12 4l4.5 4.5M5 13v6h14v-6',
+        () => this.openShareSheet(e, shareBtn), { 'aria-haspopup': 'dialog' });
+      bar.append(shareBtn);
+    }
     sec.append(
-      h('button', { type: 'button', class: 'btn back', 'data-fid': 'detail-back', onclick: () => this.closeDetail(true) }, '← あとで観るに戻る'),
+      bar,
       h('div', { class: 'detail-figure' }, this.posterEl(idOfKey(e.key), e.posterPath, e.title ?? '', 'detail-poster')),
       h('h2', { id: 'detail-heading', class: 'detail-title', tabindex: -1, 'data-fid': 'detail-heading' }, title),
     );
-    // 確認済み配信先にNetflixがある時だけ検証済みIDのNetflix直リンクを単独で出し、
-    // その時は下の検索グリッドにNetflix検索を重ねない（重複させない）。
-    const confirmed = this.detailServices(e);
-    const nf = confirmed.includes('netflix') ? this.netflixAnchor(e.key, e.title, 'detail-netflix') : null;
-    const nfDirect = nf !== null && nf.dataset['kind'] === 'title';
-    if (nf && nfDirect) sec.append(nf);
-    const search = this.serviceSearchEl(e, confirmed, nfDirect);
-    if (search) sec.append(search);
-    const share = this.shareAnchor(e);
-    if (share) sec.append(share);
+    // 映画の上映時間・監督（作品が一覧に無く保存棚だけのときも保存時の値で）。
+    const mk = mediaTypeOfKey(e.key);
+    const info = mk !== null ? movieInfoText(mk, e.work?.movieInfo ?? e.meta?.movieInfo) : null;
+    if (info) sec.append(h('p', { class: 'meta detail-movie-info', 'data-fid': 'detail-movie-info' }, info));
+    const links = this.detailLinksEl(e, title);
+    if (links) sec.append(links, h('p', { class: 'note tmdb-about' }, 'TMDBは映画やドラマの情報を集めたデータベースです。'));
     const past = this.pastSourceAt(e);
     if (past) {
       sec.append(
@@ -2565,18 +2604,7 @@ export class App {
     } else {
       sec.append(h('p', { class: 'meta' }, '情報未取得'), h('p', { class: 'overview missing' }, '現在の一覧に作品情報がありません'));
     }
-    const url = tmdbUrl(e.key);
-    if (url) {
-      sec.append(
-        h('a', {
-          class: 'btn external', href: url, target: '_blank', rel: 'noopener noreferrer', 'data-fid': 'detail-tmdb',
-          'aria-label': `TMDBで作品を確認: ${title}（新しいタブ）`,
-        }, 'TMDBで作品を確認 ↗'),
-        h('p', { class: 'note tmdb-about' }, 'TMDBは映画やドラマの情報を集めたデータベースです。'),
-      );
-    } else {
-      sec.append(h('p', { class: 'note' }, '架空デモ作品のため外部リンクはありません'));
-    }
+    if (!links) sec.append(h('p', { class: 'note' }, '架空デモ作品のため外部リンクはありません'));
     // 削除はポスター上の×ではなく、下部の通常ボタンから（確認ダイアログは一覧の×と共通）。
     sec.append(
       h('div', { class: 'detail-remove-row' },

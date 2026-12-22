@@ -24,6 +24,7 @@ import {
   type Work,
   type WorkKey,
   FILTERS,
+  normalizeMovieInfo,
 } from '../domain/index';
 import { StorageError } from './errors';
 import {
@@ -235,8 +236,11 @@ export function metadataFromWork(
     : work.soleJpService !== undefined
       ? [work.soleJpService]
       : undefined;
+  // 映画の上映時間・監督（保存棚表示用。バックアップには含めない）。
+  const movieInfo = work.mediaType === 'movie' ? normalizeMovieInfo(work.movieInfo) : null;
   return {
     ...(services !== undefined ? { jpServices: services } : {}),
+    ...(movieInfo !== null ? { movieInfo } : {}),
     key: work.key,
     title: work.title,
     mediaType: work.mediaType,
@@ -450,7 +454,9 @@ export class MiruStorage {
             continue;
           }
           const meta = metadataFromWork(work, catalog, nowMs, this.ttlMs);
-          if (meta) metaStore.put(meta);
+          // 短期カタログには上映時間・監督が無いので、保存済みの値は持ち越す。
+          const keepInfo = meta && meta.movieInfo === undefined && existing?.mediaType === 'movie' ? normalizeMovieInfo(existing.movieInfo) : null;
+          if (meta) metaStore.put(keepInfo !== null ? { ...meta, movieInfo: keepInfo } : meta);
         }
         // カタログ切替でUndoを失効させる（metadataも変わり得るため）。
         const token = this.newToken(settings.mutationToken);

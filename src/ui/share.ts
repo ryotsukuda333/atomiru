@@ -185,6 +185,20 @@ export function shareIntentUrl(t: ShareTarget): string | null {
   return `${SHARE_INTENT_BASE}?${params.toString()}`;
 }
 
+/** LINEの共有画面（利用者が押した時だけ新しいタブで開く）。 */
+export const LINE_SHARE_BASE = 'https://social-plugins.line.me/lineit/share';
+
+/**
+ * LINEで送る画面のURL。実作品で、公開URLと作品キーから作品別共有ページURLが作れる時だけ返す。
+ * 渡すのは作品別共有ページの公開URL（TMDBの公開番号のみ）だけ。
+ */
+export function lineShareUrl(t: ShareTarget): string | null {
+  if (!t.isReal) return null;
+  const url = shareWorkUrl(t.publicUrl, t.key);
+  if (!url) return null;
+  return `${LINE_SHARE_BASE}?url=${encodeURIComponent(url)}`;
+}
+
 /** アプリ実行時の公開URL。ビルド時に検証済みだが、不正値でも例外にせずnull（送らない）にする。 */
 export function runtimePublicUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;

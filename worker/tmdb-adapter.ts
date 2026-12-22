@@ -4,7 +4,7 @@
 //   （Locationは追わず、キーを他へ送らず、追加送信0）。本文込み10秒、展開後本文1MiBで打切り。
 // - retryしない。予算・再試行・429の永続化はcoordinator側の責務。
 import { isMediaType, isWorkId } from '../src/domain/key';
-import { SOLE_JP_SERVICES, type MediaType, type SoleJpService } from '../src/domain/types';
+import { SOLE_JP_SERVICES, normalizeMovieInfo, type MediaType, type MovieInfo, type SoleJpService } from '../src/domain/types';
 import { isYoutubeTrailerId } from '../src/domain/validate';
 import {
   NOOP_METER,
@@ -187,7 +187,8 @@ export function buildTmdbUrl(req: TmdbRequest): URL {
       assertId(req.id, 'id');
       url.pathname = `/3/${req.mediaType}/${req.id}`;
       q.set('language', 'ja-JP');
-      q.set('append_to_response', 'watch/providers,videos');
+      // 映画だけ同じ呼出しにcreditsを足す（監督用。追加通信なし・既存順は保つ）。
+      q.set('append_to_response', req.mediaType === 'movie' ? 'watch/providers,videos,credits' : 'watch/providers,videos');
       q.set('include_video_language', 'ja,en');
       break;
     case 'negativeSearch': {
@@ -611,7 +612,20 @@ function parseProvidersAndTrailer(mediaType: MediaType, id: number, v: unknown):
     youtubeTrailerId: trailer ?? null,
     trailerChecked: trailer !== undefined,
     details: parseDetailsItem(mediaType, id, v),
+    movieInfo: mediaType === 'movie' ? parseMovieInfo(v) : null,
   };
+}
+
+/** 映画の複合応答本体からruntimeとcredits.crewのDirectorを読む（追加の呼出しなし）。不正項目は省く。 */
+export function parseMovieInfo(v: Obj): MovieInfo | null {
+  const credits = v['credits'];
+  const names: unknown[] = [];
+  if (isObj(credits) && Array.isArray(credits['crew'])) {
+    for (const c of (credits['crew'] as unknown[]).slice(0, 2000)) {
+      if (isObj(c) && c['job'] === 'Director') names.push(c['name']);
+    }
+  }
+  return normalizeMovieInfo({ runtimeMinutes: v['runtime'], directors: names });
 }
 
 /**

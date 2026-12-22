@@ -84,6 +84,71 @@ function setupDb() {
   return { db, lib, writes, seqOf, sql, transact };
 }
 
+describe('SqliteLibrary: 映画の上映時間・監督（movie_info）', () => {
+  const INFO = { runtimeMinutes: 106, directors: ['新海誠'] };
+  const roundtrip = (lib: SqliteLibrary, key: string, now: number) => {
+    const raw = JSON.parse(JSON.stringify(lib.readPage(null, now)));
+    const p = parseLibraryPage(raw, null, now);
+    return { raw: raw.items.find((e: { work: { key: string } }) => e.work.key === key), work: p!.items.find((e) => e.work.key === key)!.work };
+  };
+
+  it('applyServicesByKey/applyEnrichで保存し、workの兄弟として返す（workの形は変えない）。得られなければ保存値を保つ', () => {
+    const { lib, seqOf } = setupDb();
+    lib.syncCatalog(catalog([work(1), work(2)]), T0 + 1000);
+    lib.applyServicesByKey('movie:1', { soleJpService: null, jpServices: null, movieInfo: INFO }, T0 + 1000);
+    const a = roundtrip(lib, 'movie:1', T0 + 1000);
+    expect(a.raw.movieInfo).toEqual(INFO);
+    expect(a.raw.work.movieInfo).toBeUndefined();
+    expect(a.work.movieInfo).toEqual(INFO);
+    // 欠落は保存値を保つ
+    lib.applyServicesByKey('movie:1', { soleJpService: 'netflix', movieInfo: null }, T0 + 2000);
+    expect(roundtrip(lib, 'movie:1', T0 + 2000).work.movieInfo).toEqual(INFO);
+    lib.applyEnrich(seqOf('movie:2'), { youtubeTrailerId: TRAILER, movieInfo: { runtimeMinutes: 45 } }, T0 + 2000);
+    expect(roundtrip(lib, 'movie:2', T0 + 2000).work.movieInfo).toEqual({ runtimeMinutes: 45 });
+    // 不正値は保存しない
+    lib.applyServicesByKey('movie:1', { movieInfo: { runtimeMinutes: -1, directors: [''] } as never }, T0 + 2000);
+    expect(roundtrip(lib, 'movie:1', T0 + 2000).work.movieInfo).toEqual(INFO);
+  });
+
+  it('TVの行には保存しない', () => {
+    const { lib, db } = setupDb();
+    lib.syncCatalog(catalog([work(5, { key: 'tv:5', mediaType: 'tv' })]), T0 + 1000);
+    lib.applyServicesByKey('tv:5', { soleJpService: 'netflix', movieInfo: INFO }, T0 + 1000);
+    expect((db.prepare("SELECT movie_info FROM library_works WHERE wkey = 'tv:5'").get() as { movie_info: unknown }).movie_info).toBeNull();
+    expect(JSON.stringify(lib.readPage(null, T0 + 1000))).not.toContain('runtimeMinutes');
+  });
+
+  it('期限前更新で置換し、得られなければ消す', () => {
+    const { lib, seqOf } = setupDb();
+    lib.syncCatalog(catalog([work(1)]), T0 + 1000);
+    lib.applyServicesByKey('movie:1', { movieInfo: INFO }, T0 + 1000);
+    const seq = seqOf('movie:1');
+    expect(lib.applyRefresh(seq, work(1), { youtubeTrailerId: null, soleJpService: null, movieInfo: { directors: ['B'] } }, T0 + DAY, T0 + DAY)).toBe(true);
+    expect(roundtrip(lib, 'movie:1', T0 + DAY).work.movieInfo).toEqual({ directors: ['B'] });
+    expect(lib.applyRefresh(seq, work(1), { youtubeTrailerId: null, soleJpService: null }, T0 + 2 * DAY, T0 + 2 * DAY)).toBe(true);
+    expect(roundtrip(lib, 'movie:1', T0 + 2 * DAY).work.movieInfo).toBeUndefined();
+  });
+
+  it('列の追加はschema版と独立に1度だけ（既存行の再キュー・埋め直しをしない）', () => {
+    const { lib, db, sql, transact } = setupDb();
+    lib.syncCatalog(catalog([work(1), work(2)]), T0 + 1000);
+    // 列追加前の表を再現（schema版は現行のまま）
+    db.exec('ALTER TABLE library_works DROP COLUMN movie_info');
+    db.exec("DELETE FROM library_meta WHERE k = 'movie_info_col'");
+    const queueBefore = db.prepare('SELECT COUNT(*) AS n FROM library_enrich_queue').get() as { n: number };
+    const rowsBefore = db.prepare('SELECT seq, rkey, checked_ms, vstat FROM library_works ORDER BY seq').all();
+    const lib2 = new SqliteLibrary(sql, transact);
+    expect(lib2.readPage(null, T0 + 1000).items).toHaveLength(2);
+    const cols = (db.prepare('PRAGMA table_info(library_works)').all() as { name: string }[]).map((c) => c.name);
+    expect(cols).toContain('movie_info');
+    expect(db.prepare('SELECT COUNT(*) AS n FROM library_enrich_queue').get()).toEqual(queueBefore);
+    expect(db.prepare('SELECT seq, rkey, checked_ms, vstat FROM library_works ORDER BY seq').all()).toEqual(rowsBefore);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM library_works WHERE movie_info IS NOT NULL").get()).toEqual({ n: 0 });
+    // 2回目以降は何もしない
+    expect(() => new SqliteLibrary(sql, transact).readPage(null, T0 + 1000)).not.toThrow();
+  });
+});
+
 describe('SqliteLibrary', () => {
   it('正常系: 1作品1行・新しいseqから降順・実取得時刻を保持・soleJpServiceは元取得72時間以内だけ', () => {
     const { lib, db } = setupDb();

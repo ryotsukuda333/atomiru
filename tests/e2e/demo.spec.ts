@@ -711,7 +711,7 @@ test.describe('架空デモ: 判断と棚', () => {
     const heading = page.getByRole('heading', { level: 2 }).first();
     await expect(heading).toBeFocused();
     expect((await heading.innerText()).trim()).toBe(picked);
-    await page.getByRole('button', { name: '← あとで観るに戻る' }).click();
+    await page.getByRole('button', { name: 'あとで観るに戻る' }).click();
     await expect(randomButton).toBeFocused();
 
     // 上キー/ボタンでもめくれる。閉じる・Escape・端末の戻るで閉じ、フォーカス復帰。判断は不変。
@@ -2003,7 +2003,7 @@ for (const vp of VIEWPORTS) {
       const detailRemove = page.getByRole('button', { name: 'あとで観るから消す', exact: true });
       await expectNotCoveredByDock(detailRemove, '詳細の「あとで観るから消す」');
       await shot('detail', true);
-      await page.getByRole('button', { name: '← あとで観るに戻る' }).click();
+      await page.getByRole('button', { name: 'あとで観るに戻る' }).click();
       const dialog = await openSettings(page);
       await expectNoHorizontalOverflow(page, 'メニュー');
       await shot('settings');

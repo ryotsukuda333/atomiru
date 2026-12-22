@@ -10,6 +10,9 @@ import {
   detailServiceSearchLinks,
   serviceSearchLinks,
 } from '../src/ui/netflix';
+import { tmdbWatchUrl } from '../src/ui/format';
+import { lineShareUrl } from '../src/ui/share';
+import type { WorkKey } from '../src/domain/index';
 
 const css = readFileSync(fileURLToPath(new URL('../src/styles.css', import.meta.url)), 'utf8');
 
@@ -32,36 +35,75 @@ describe('作品名で検索（5社）', () => {
     expect(serviceSearchLinks('   ', false)).toEqual([]);
   });
 
-  it('詳細は新しいタブ・noopener noreferrer・社名明記・配信保証でない旨', () => {
-    const fn = appSource.slice(appSource.indexOf('private serviceSearchEl('), appSource.indexOf('private shareAnchor('));
-    expect(fn).toContain("'作品名で検索'");
-    expect(fn).toContain("target: '_blank'");
-    expect(fn).toContain("rel: 'noopener noreferrer'");
-    expect(fn).toContain('serviceBadge(l.id)');
-    expect(fn).toContain('l.name');
-    expect(fn).toContain('↗');
-    expect(fn).toContain('配信中であることは保証しません');
-    expect(fn).toContain('this.isDemo || tmdbUrl(e.key) === null');
+});
+
+describe('あとで観るの詳細（TMDBの2ボタン・共有シート）', () => {
+  const detailFn = appSource.slice(appSource.indexOf('private renderDetail('), appSource.indexOf('private renderActions('));
+  const linksFn = appSource.slice(appSource.indexOf('private detailLinksEl('), appSource.indexOf('private detailIconBtn('));
+  const sheetFn = appSource.slice(appSource.indexOf('private openShareSheet('), appSource.indexOf('private ratingEl('));
+
+  it('5社の検索・Netflix直リンク・単独のXボタンを詳細に出さない', () => {
+    expect(detailFn).not.toMatch(/serviceSearchEl|netflixAnchor|detailServices|shareAnchor|あとで観るに戻る'\)|'← /);
+    expect(appSource).not.toContain('private serviceSearchEl(');
+    expect(appSource).not.toContain('private shareAnchor(');
   });
 
-  it('Netflix直リンクは確認済みの時だけ出し、出す時はNetflix検索をグリッドに重複させない', () => {
-    const fn = appSource.slice(appSource.indexOf('private renderDetail('));
-    expect(fn).toContain('const confirmed = this.detailServices(e)');
-    expect(fn).toContain("confirmed.includes('netflix') ? this.netflixAnchor(");
-    expect(fn).toContain("nf.dataset['kind'] === 'title'");
-    expect(fn).toContain('this.serviceSearchEl(e, confirmed, nfDirect)');
+  it('作品を確認・配信先を確認は新しいタブ・noopener noreferrer・小さな外部矢印SVG・検証済みIDのみ', () => {
+    expect(linksFn).toContain("'作品を確認'");
+    expect(linksFn).toContain("'配信先を確認'");
+    expect(linksFn).toContain("target: '_blank'");
+    expect(linksFn).toContain("rel: 'noopener noreferrer'");
+    expect(linksFn).toContain("createElementNS('http://www.w3.org/2000/svg', 'svg')");
+    expect(linksFn).toContain('tmdbWatchUrl(e.key)');
+    expect(tmdbWatchUrl('movie:603' as WorkKey)).toBe('https://www.themoviedb.org/movie/603/watch?locale=JP');
+    expect(tmdbWatchUrl('tv:1399' as WorkKey)).toBe('https://www.themoviedb.org/tv/1399/watch?locale=JP');
+    expect(tmdbWatchUrl('movie:abc' as WorkKey)).toBeNull();
+    expect(tmdbWatchUrl('person:1' as WorkKey)).toBeNull();
   });
 
-  it('詳細の配信先はjpServices優先・soleJpServiceへ戻り、既存の取得時刻で鮮度判定する', () => {
-    const fn = appSource.slice(appSource.indexOf('private detailServices('), appSource.indexOf('private serviceSearchEl('));
-    expect(fn).toContain('sourceFetchedAt');
-    expect(fn).toContain('confirmedDetailServices(src.services');
-    expect(fn).toContain('this.isDemo || tmdbUrl(e.key) === null');
-    // 作品がある時は長期DB項目→基準カタログの取得時刻。保存metadataは作品が無い時だけ。
-    const withWork = fn.slice(fn.indexOf('? { services: e.work'), fn.indexOf(': { services: e.meta'));
-    expect(withWork).toContain('this.library?.entry(e.key)?.sourceFetchedAt ?? this.baseSnap?.catalog?.sourceFetchedAt');
-    expect(withWork).not.toContain('e.meta');
-    expect(fn).toContain(': { services: e.meta ? { jpServices: e.meta.jpServices } : null, at: e.meta?.sourceFetchedAt ?? null }');
+  it('2ボタンは320pxでも同幅で横並び・角丸・44px', () => {
+    const block = (re: RegExp) => css.match(re)?.[1] ?? '';
+    expect(block(/\.detail-links\s*\{([^}]*)\}/)).toContain('grid-template-columns: repeat(2, minmax(0, 1fr))');
+    const link = block(/\.detail-link\s*\{([^}]*)\}/);
+    expect(link).toContain('min-height: 44px');
+    expect(link).toContain('border-radius: 999px');
+    expect(link).not.toContain('white-space: nowrap');
+  });
+
+  it('上部は左の戻る（SVG）・右の共有（SVG）で44px・名前付き', () => {
+    expect(detailFn).toContain("this.detailIconBtn('detail-back', 'あとで観るに戻る'");
+    expect(detailFn).toContain("this.detailIconBtn('detail-share', '共有'");
+    expect(detailFn).toContain("{ 'aria-haspopup': 'dialog' }");
+    const btn = css.match(/\.detail-icon-btn\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(btn).toContain('width: 44px');
+    expect(btn).toContain('height: 44px');
+  });
+
+  it('共有シートはX・LINE・リンクをコピー（失敗時は手動コピー）・その他（対応時のみ）・キャンセル・Escape・focus復帰', () => {
+    expect(sheetFn).toContain("h('dialog'");
+    expect(sheetFn).toContain('dlg.showModal()');
+    expect(sheetFn).toContain('shareIntentUrl(target)');
+    expect(sheetFn).toContain('lineShareUrl(target)');
+    expect(sheetFn).toContain("'リンクをコピー'");
+    expect(sheetFn).toContain('navigator.clipboard');
+    expect(sheetFn).toContain("'リンクをコピーしました'");
+    expect(sheetFn).toContain('share-sheet-url');
+    expect(sheetFn).toContain("typeof navigator.share === 'function'");
+    expect(sheetFn).toContain("'その他'");
+    expect(sheetFn).toContain("'キャンセル'");
+    expect(sheetFn).toContain('opener.focus()');
+    // 共有ページの公開URLだけ。現在のURLは使わない。
+    expect(sheetFn).toContain('shareWorkUrl(PUBLIC_SITE_URL, e.key)');
+    expect(sheetFn).not.toMatch(/location\.|fetch\(/);
+  });
+
+  it('LINEの共有URLは作品別共有ページの公開URLだけ', () => {
+    expect(lineShareUrl({ title: 'x', isReal: true, publicUrl: 'https://atomiru.example.com/', key: 'movie:603' })).toBe(
+      `https://social-plugins.line.me/lineit/share?url=${encodeURIComponent('https://atomiru.example.com/share/movie/603')}`,
+    );
+    expect(lineShareUrl({ title: 'x', isReal: false, publicUrl: 'https://atomiru.example.com/', key: 'movie:603' })).toBeNull();
+    expect(lineShareUrl({ title: 'x', isReal: true, publicUrl: null, key: 'movie:603' })).toBeNull();
+    expect(lineShareUrl({ title: 'x', isReal: true, publicUrl: 'https://atomiru.example.com/', key: 'movie:../1' })).toBeNull();
   });
 });
 
@@ -126,18 +168,5 @@ describe('詳細の確認済み配信先で絞る', () => {
     }
     expect(iconsSource).toContain('export function serviceBadge(');
     for (const id of ['netflix', 'prime', 'unext', 'hulu', 'abema']) expect(css).toContain(`.service-badge-${id}`);
-    expect(css).toMatch(/\.service-search-grid\s*\{[^}]*display: grid/);
-  });
-
-  it('作品名で検索は2列固定・社名を省略しない（折返し可）・44px維持', () => {
-    const block = (re: RegExp) => css.match(re)?.[1] ?? '';
-    const grid = block(/\.service-search-grid\s*\{([^}]*)\}/);
-    expect(grid).toContain('grid-template-columns: repeat(2, minmax(0, 1fr))');
-    expect(grid).not.toMatch(/auto-fill|auto-fit|repeat\(3/);
-    const link = block(/\.service-search-link\s*\{([^}]*)\}/);
-    expect(link).toContain('min-height: 44px');
-    expect(link).not.toContain('white-space: nowrap');
-    const name = block(/\.service-search-name\s*\{([^}]*)\}/);
-    expect(name).not.toMatch(/text-overflow: ellipsis|white-space: nowrap/);
   });
 });

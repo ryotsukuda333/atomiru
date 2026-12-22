@@ -2,7 +2,7 @@
 // 既存カタログの項目・順序・時刻（sourceFetchedAt/jobDateJst/freshUntil/expiresAt）は一切変えず、
 // 新しい一意の作品を末尾に足した累積カタログを作る。TTLは延ばさない。
 import { buildCatalog, SLOT_MEDIA_TYPE, type SlotName } from './catalog-builder';
-import type { Catalog, Filter, SoleJpService, Work, WorkKey } from '../src/domain/types';
+import type { Catalog, Filter, MovieInfo, SoleJpService, Work, WorkKey } from '../src/domain/types';
 import { FILTERS } from '../src/domain/types';
 import { MAX_CATALOG_BYTES, MAX_ITEMS, isSoleJpService, isYoutubeTrailerId, parseCatalogJson, utf8ByteLength } from '../src/domain/validate';
 import type { DiscoverItem, DiscoverPage } from './types';
@@ -217,6 +217,8 @@ export interface SoleLookup {
   readonly trailerChecked?: boolean;
   /** 同じ複合応答の作品詳細（長期DBの期限前更新だけが使う）。 */
   readonly details?: DiscoverItem | null;
+  /** 映画のみ。同じ複合応答の上映時間・監督（null/省略=付けない）。長期DBだけに保存する。 */
+  readonly movieInfo?: MovieInfo | null;
 }
 
 /**

@@ -1853,51 +1853,78 @@ dialog.remove-confirm {
   height: 18px;
 }
 
-.detail-netflix {
-  margin: 8px 0 4px;
-}
-
-/* 作品名で検索（5社・新しいタブ）。自作の色別バッジ＋社名＋↗。公式ロゴではない。 */
-.service-search {
-  margin: 8px 0 4px;
-}
-
-.service-search-heading {
-  margin: 0 0 4px;
-  font-size: 0.8125rem;
-}
-
-.service-search-grid {
-  display: grid;
-  /* アプリ最大480pxなので2列固定。社名は省略せず必要なら折返す。 */
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.service-search-link {
+/* 詳細上部：左に戻る、右に共有。44pxの丸いアイコンボタン。 */
+.detail-topbar {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  margin: 0 0 8px;
+}
+
+.detail-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.detail-icon-btn:hover {
+  background: var(--skip-tint);
+}
+
+.detail-icon-btn:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+
+/* 作品を確認・配信先を確認（TMDB・新しいタブ）。320px幅でも2つ横並びで同じ幅。 */
+.detail-links {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+
+.detail-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
   min-height: 44px;
   padding: 0 8px;
   border: 1px solid var(--rule-strong);
-  border-radius: 6px;
+  border-radius: 999px;
   background: var(--paper);
   color: var(--ink);
   font-size: 0.8125rem;
+  line-height: 1.2;
+  text-align: center;
   text-decoration: none;
-  line-height: 1.25;
 }
 
-.service-search-link:hover {
+.detail-link-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.detail-link-ext {
+  flex: none;
+}
+
+.detail-link:hover {
   border-color: var(--ink);
   background: var(--skip-tint);
 }
 
-.service-search-link:focus-visible {
+.detail-link:focus-visible {
   outline: 3px solid var(--ink);
   outline-offset: 2px;
 }
@@ -1908,27 +1935,11 @@ dialog.remove-confirm {
   height: 20px;
 }
 
-.service-search-name {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.service-search-ext {
-  flex: none;
-}
-
 .service-badge-netflix { color: #b3261e; }
 .service-badge-prime { color: #1f6fb2; }
 .service-badge-unext { color: #2b2b2b; }
 .service-badge-hulu { color: #2e7d32; }
 .service-badge-abema { color: #6a4c93; }
-
-.service-search-note {
-  margin: 4px 0 0;
-  font-size: 0.75rem;
-  color: var(--skip);
-}
 
 /* Xでシェア（実作品のみ・新しいタブ。投稿確定はX上で利用者）。墨の線。 */
 .share-link {
@@ -1957,8 +1968,78 @@ dialog.remove-confirm {
   outline-offset: 2px;
 }
 
-.detail-share {
-  margin: 4px 0 4px 8px;
+/* 共有シート（下から出る小さなdialog）。 */
+.share-sheet {
+  position: fixed;
+  inset: auto 0 0;
+  width: 100%;
+  max-width: 480px;
+  margin: 0 auto;
+  padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+  border: 0;
+  border-radius: 16px 16px 0 0;
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.share-sheet::backdrop {
+  background: rgb(0 0 0 / 40%);
+}
+
+.share-sheet-title {
+  margin: 0 0 12px;
+  font-size: 1rem;
+}
+
+.share-sheet-items {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.share-sheet-item {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 8px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.875rem;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.share-sheet-item:focus-visible,
+.share-sheet-cancel:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.share-sheet-status {
+  margin: 8px 0 0;
+  font-size: 0.8125rem;
+}
+
+.share-sheet-status:empty {
+  display: none;
+}
+
+.share-sheet-url {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 4px;
+  font: inherit;
+}
+
+.share-sheet-cancel {
+  width: 100%;
+  min-height: 44px;
+  margin-top: 12px;
 }
 
 .discover-head {

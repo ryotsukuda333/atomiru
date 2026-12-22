@@ -301,7 +301,7 @@ describe('評価: 1～29票は星なし（評価保留）・30票の閾値境界
     expect(ratingView({})).toBeNull();
   });
   it('カード右上は評価保留なら要素を作らず、詳細は星要素を省いて点数・件数と評価保留を出す', () => {
-    const ribbon = appSource.slice(appSource.indexOf('private ratingRibbon('), appSource.indexOf('private netflixAnchor('));
+    const ribbon = appSource.slice(appSource.indexOf('private ratingRibbon('), appSource.indexOf('private detailLinksEl('));
     expect(ribbon).toContain('if (!r || r.pending || r.starLabel === null) return null;');
     const starsFn = appSource.slice(appSource.indexOf('private starsEl('), appSource.indexOf('private ratingRibbon('));
     expect(starsFn).toContain('if (r.stars === 0 || r.medal === null) return null;');
