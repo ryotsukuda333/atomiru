@@ -14,6 +14,10 @@ import { B_MOVIE_GENRE_ID, parseLibraryPage } from '../src/catalog-client/librar
 import { B_MOVIE_GENRE_LABEL, genreAllowedFor, genreLabels, genreOptions, genreRefillId } from '../src/ui/genres';
 import type { Work } from '../src/domain/types';
 import appSource from '../src/ui/app.ts?raw';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const stylesCss = readFileSync(fileURLToPath(new URL('../src/styles.css', import.meta.url)), 'utf8');
 
 const T0 = Date.parse('2026-12-17T03:00:00Z');
 const AT = new Date(T0).toISOString();
@@ -133,8 +137,54 @@ describe('genres: B級映画', () => {
     expect(genreOptions([work(1, { genreIds: [18, B_MOVIE_GENRE_ID] })], '', 'movie')).toContain(B_MOVIE_GENRE_LABEL);
   });
 
-  it('探すカードでB級映画タグを優先する', () => {
-    expect(appSource).toContain('[this.genre, B_MOVIE_GENRE_LABEL]');
+  it('探すカードのポスタータグにB級映画を出さない（選択中でも）。他2つは選択中ジャンルを先頭に', () => {
+    const card = appSource.slice(appSource.indexOf('private renderCard('), appSource.indexOf('const overviewId', appSource.indexOf('private renderCard(')));
+    expect(card).not.toContain('[this.genre, B_MOVIE_GENRE_LABEL]');
+    expect(card).toContain('labels.filter((g) => g !== B_MOVIE_GENRE_LABEL)');
+    expect(card).toContain('const first = [this.genre].filter((g) => g !== NO_GENRE && allGenres.includes(g));');
+    expect(card).toContain('...allGenres.filter((g) => !first.includes(g))].slice(0, 2)');
+    // ポスタータグはB除外後のgenresだけから作る。
+    expect(card).toMatch(/'poster-genres'[^\n]*\.\.\.genres\.map/);
+  });
+
+  it('B級映画はB2枠、B以外の★★★はS5枠（B+★★★はB2＋通常の金星）', () => {
+    const card = appSource.slice(appSource.indexOf('private renderCard('), appSource.indexOf('this.enterNext = false;', appSource.indexOf('private renderCard(')));
+    expect(card).toContain("const frameKind = isBMovie ? 'b2' : ribbon && rating?.stars === 3 ? 's5' : null;");
+    expect(card).toContain("'aria-hidden': 'true', 'data-frame': frameKind");
+    // 星（リボン）はB2でもそのまま出す。枠は最後の子（他要素の順序・配置を変えない）。
+    expect(card).toMatch(/\.\.\.\(ribbon \? \[ribbon\] : \[\]\),\s*badge,\s*\.\.\.\(frame \? \[frame\] : \[\]\),\s*\);/);
+  });
+
+  it('枠のCSS：操作不可・寸法不変・予告編中は非表示・B2は黄黒帯、S5は全周の金ファセット', () => {
+    const block = (sel: string) => {
+      const i = stylesCss.indexOf(`${sel} {`);
+      expect(i).toBeGreaterThan(-1);
+      return stylesCss.slice(i, stylesCss.indexOf('\n}', i));
+    };
+    const base = block('.ticket > .ticket-frame');
+    expect(base).toContain('position: absolute;');
+    expect(base).toContain('inset: 0;');
+    expect(base).toContain('pointer-events: none;');
+    expect(base).toContain('border-radius: inherit;');
+    expect(base).not.toMatch(/content:|margin|padding|width|height/);
+    expect(block('.ticket.trailer-on > .ticket-frame')).toContain('display: none;');
+    const b2 = block('.ticket > .frame-b2');
+    expect(b2).toContain('#f6cf39 0 10.78px, #000 10.78px 21.56px');
+    expect(b2).toMatch(/124deg/);
+    expect(b2).toContain('top / 100% 10px no-repeat');
+    expect(b2).toContain('bottom / 100% 10px no-repeat');
+    expect(b2).toContain('inset 0 0 0 2px #f6cf39');
+    const s5 = block('.ticket > .frame-s5');
+    expect(s5.match(/repeating-conic-gradient/g)).toHaveLength(4);
+    expect(s5).toContain('top left / 16px 7px repeat-x');
+    expect(s5).toContain('bottom left / 16px 7px repeat-x');
+    expect(s5).toContain('top left / 7px 16px repeat-y');
+    expect(s5).toContain('top right / 7px 16px repeat-y');
+    expect(s5).toMatch(/linear-gradient\(90deg/);
+    expect(s5).not.toContain('box-shadow');
+    const s5Inner = block('.ticket > .frame-s5::after');
+    expect(s5Inner).toContain('inset: 7px;');
+    expect(s5Inner).toContain('inset 0 0 0 1px #f3d98a');
   });
 
   it('B級映画は長期DBの最後で短期版・汎用refillへ進まない', () => {

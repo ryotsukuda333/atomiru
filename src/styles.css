@@ -1104,6 +1104,63 @@ select:disabled {
   display: none;
 }
 
+/* 装飾枠（T124）。文字なし・操作不可・寸法不変（absoluteで縁に重ねるだけ）。角丸は.ticketを継承。
+   本文（z-index 4）より後のDOMで縁だけ描き、focusの内側二重線（::after）より下。スワイプ中もカードと一緒に動く。
+   予告編再生中は隠す。 */
+.ticket > .ticket-frame {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.ticket.trailer-on > .ticket-frame {
+  display: none;
+}
+
+/* B2：B級映画。上下10pxに黄#f6cf39と黒の注意帯（各13px幅・-34°傾斜）＋内側2pxの黄線。 */
+.ticket > .frame-b2 {
+  /* 13px×cos34° ≈ 10.78px（横方向の幅が13pxになる垂直方向の幅）。 */
+  --b2-stripe: repeating-linear-gradient(124deg, #f6cf39 0 10.78px, #000 10.78px 21.56px);
+  background:
+    var(--b2-stripe) top / 100% 10px no-repeat,
+    var(--b2-stripe) bottom / 100% 10px no-repeat;
+  box-shadow: inset 0 0 0 2px #f6cf39;
+}
+
+/* S5：B級以外の★★★。全周7pxのシャンパンゴールドのダイヤカット（三角の面を敷き詰め）＋内側の細い金線。 */
+.ticket > .frame-s5 {
+  --s5-metal-x: linear-gradient(90deg, #a8843a, #f7e7b4 18%, #c9a55a 36%, #fff6d6 52%, #b8913f 70%, #f1d98f 86%, #9c7a30);
+  --s5-metal-y: linear-gradient(180deg, #a8843a, #f7e7b4 18%, #c9a55a 36%, #fff6d6 52%, #b8913f 70%, #f1d98f 86%, #9c7a30);
+  /* 上下：16×7の三角面（下辺中央を頂点に4面）。左右：7×16。 */
+  --s5-facet-top: repeating-conic-gradient(from -90deg at 50% 100%, rgb(110 80 20 / 0.55) 0 41.2deg, rgb(255 250 225 / 0.6) 41.2deg 90deg, rgb(220 180 90 / 0.25) 90deg 138.8deg, rgb(90 64 14 / 0.5) 138.8deg 180deg);
+  --s5-facet-bottom: repeating-conic-gradient(from 90deg at 50% 0, rgb(110 80 20 / 0.55) 0 41.2deg, rgb(255 250 225 / 0.6) 41.2deg 90deg, rgb(220 180 90 / 0.25) 90deg 138.8deg, rgb(90 64 14 / 0.5) 138.8deg 180deg);
+  --s5-facet-left: repeating-conic-gradient(from 180deg at 100% 50%, rgb(110 80 20 / 0.55) 0 41.2deg, rgb(255 250 225 / 0.6) 41.2deg 90deg, rgb(220 180 90 / 0.25) 90deg 138.8deg, rgb(90 64 14 / 0.5) 138.8deg 180deg);
+  --s5-facet-right: repeating-conic-gradient(from 0deg at 0 50%, rgb(110 80 20 / 0.55) 0 41.2deg, rgb(255 250 225 / 0.6) 41.2deg 90deg, rgb(220 180 90 / 0.25) 90deg 138.8deg, rgb(90 64 14 / 0.5) 138.8deg 180deg);
+  background:
+    var(--s5-facet-top) top left / 16px 7px repeat-x,
+    var(--s5-facet-bottom) bottom left / 16px 7px repeat-x,
+    var(--s5-facet-left) top left / 7px 16px repeat-y,
+    var(--s5-facet-right) top right / 7px 16px repeat-y,
+    var(--s5-metal-x) top / 100% 7px no-repeat,
+    var(--s5-metal-x) bottom / 100% 7px no-repeat,
+    var(--s5-metal-y) left / 7px 100% no-repeat,
+    var(--s5-metal-y) right / 7px 100% no-repeat;
+}
+
+/* 7pxの金属面の内側に1pxの細い金線、その内側に影の髪線（面を覆わないよう内側7pxから描く）。 */
+.ticket > .frame-s5::after {
+  content: '';
+  position: absolute;
+  inset: 7px;
+  border-radius: calc(var(--card-radius) - 7px);
+  box-shadow:
+    inset 0 0 0 1px #f3d98a,
+    inset 0 0 0 2px rgb(60 40 5 / 0.55);
+  pointer-events: none;
+}
+
 .card-poster .poster-missing {
   border: none;
   background: #2e2924;

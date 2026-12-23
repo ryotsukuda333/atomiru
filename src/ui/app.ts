@@ -2111,9 +2111,11 @@ export class App {
     const poster = this.posterEl(work.id, work.posterPath, work.title, 'card-poster');
     this.posterPush(work.key, poster);
     // 選択中のジャンルは3つ以上あっても必ず表示する2つに含める（先頭）。
-    // B級映画タグはジャンルが多くても必ず含める（選択中ジャンルの次）。
-    const allGenres = genreLabels(work.genreIds);
-    const first = [this.genre, B_MOVIE_GENRE_LABEL].filter((g, i, a) => g !== NO_GENRE && allGenres.includes(g) && a.indexOf(g) === i);
+    // B級映画はタグにせず（選択中でも出さない）、カードの黄黒枠（B2）で示す。
+    const labels = genreLabels(work.genreIds);
+    const isBMovie = labels.includes(B_MOVIE_GENRE_LABEL);
+    const allGenres = labels.filter((g) => g !== B_MOVIE_GENRE_LABEL);
+    const first = [this.genre].filter((g) => g !== NO_GENRE && allGenres.includes(g));
     const genres = [...first, ...allGenres.filter((g) => !first.includes(g))].slice(0, 2);
     if (genres.length) {
       poster.append(h('ul', { class: 'poster-genres', 'aria-label': 'ジャンル' }, ...genres.map((g) => h('li', { class: 'poster-genre' }, g))));
@@ -2138,6 +2140,10 @@ export class App {
       ...cardTags(work.mediaType, work.isJapaneseAnime, work.year, work.genreIds).map((t) => h('li', { class: `tag tag-${t.kind}` }, t.label)),
     );
     const ribbon = this.ratingRibbon(rating);
+    // 装飾枠（文字なし・aria-hidden・pointer-events none・寸法不変）。B級映画はB2（黄黒の注意帯）が★★★より優先、
+    // それ以外の★★★はS5（金のダイヤカット）。
+    const frameKind = isBMovie ? 'b2' : ribbon && rating?.stars === 3 ? 's5' : null;
+    const frame = frameKind ? h('div', { class: `ticket-frame frame-${frameKind}`, 'aria-hidden': 'true', 'data-frame': frameKind }) : null;
     // 傾き中にカード上へ重ねる記号と短い文言（読み上げはボタン・通知が担うのでaria-hidden）。
     const badge = h(
       'div',
@@ -2166,6 +2172,7 @@ export class App {
       ),
       ...(ribbon ? [ribbon] : []),
       badge,
+      ...(frame ? [frame] : []),
     );
     this.enterNext = false;
     const body = card.querySelector('.ticket-body') as HTMLElement;
