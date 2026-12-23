@@ -182,7 +182,11 @@ export function renderSharePage(origin: string, target: SharePageTarget, work: S
     `<meta name="twitter:description" content="${e(description)}" />`,
     `<meta name="twitter:image" content="${e(image)}" />`,
     `<meta name="twitter:image:alt" content="${e(imageAlt)}" />`,
-    `<link rel="icon" href="${e(LOGO_PATH)}" />`,
+    `<meta name="application-name" content="アトミル" />`,
+    `<link rel="icon" href="/favicon.ico" sizes="any" />`,
+    `<link rel="icon" href="/favicon.svg" type="image/svg+xml" />`,
+    `<link rel="icon" href="/favicon-96.png" type="image/png" sizes="96x96" />`,
+    `<link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />`,
     `<style>${CSS}</style>`,
   ];
 

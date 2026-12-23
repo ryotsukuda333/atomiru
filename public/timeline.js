@@ -14,6 +14,8 @@
   let loading = false;
   let failed = false;
   let manualOnly = false;
+  const MAX_EMPTY = 4;
+  let emptyScans = 0;
   let extra = [];
   const seen = new Set();
   for (const a of list.querySelectorAll('a.tl-card')) seen.add(a.getAttribute('href'));
@@ -80,7 +82,7 @@
 
   function finish() {
     if (observer) observer.disconnect();
-    more.replaceChildren(el('p', 'tl-end', 'ここまでが直近7日間のタイムラインです。'));
+    more.replaceChildren(el('p', 'tl-end', 'ここまでがタイムラインのすべてです。'));
     more.querySelector('p').setAttribute('role', 'status');
   }
 
@@ -102,6 +104,7 @@
     loading = true;
     const requested = nextBefore;
     if (status) status.textContent = '読み込み中…';
+    let again = false;
     try {
       const res = await fetch(`/api/timeline?before=${requested}`, { headers: { accept: 'application/json' } });
       if (!res.ok) throw new Error(String(res.status));
@@ -112,11 +115,17 @@
       const nb = data.nextBefore;
       if (status) status.textContent = '';
       // 進まない nextBefore は無限ループになるので打ち切る。
-      // 表示できる作品が0件でも前へ進むなら続ける。ただし自動読み込みは止め、手動の「もっと見る」だけにする。
+      // 表示できる作品が0件でも前へ進むなら自動で続ける。ただし0件ページが MAX_EMPTY 回続いたら手動の「もっと見る」だけにする。
       if (Number.isSafeInteger(nb) && nb > 0 && nb < requested) {
         setNext(nb);
-        manualOnly = added === 0;
+        if (added > 0) {
+          emptyScans = 0;
+          document.querySelector('.tl-empty')?.remove();
+        } else emptyScans++;
+        manualOnly = emptyScans >= MAX_EMPTY;
         if (manualOnly && status) status.textContent = 'この範囲には表示できる作品がありませんでした。';
+        // 番兵がまだ見えていれば、再observeで初回コールバックを受けて続きを読む。
+        again = !manualOnly;
       } else {
         nextBefore = null;
         finish();
@@ -129,6 +138,10 @@
     } finally {
       loading = false;
     }
+    if (again && observer && nextBefore != null) {
+      observer.unobserve(more);
+      observer.observe(more);
+    }
   }
 
   link.addEventListener('click', (e) => {
@@ -136,6 +149,7 @@
     e.preventDefault();
     failed = false;
     manualOnly = false;
+    emptyScans = 0;
     load();
   });
 

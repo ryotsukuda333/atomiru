@@ -6,6 +6,7 @@ const KEY_RE = /^(movie|tv):([1-9][0-9]{0,9})$/;
 const POSTER_RE = /^\/[A-Za-z0-9_-]{1,100}\.(?:jpg|jpeg|png|webp)$/;
 const MS_RE = /^[1-9][0-9]{0,15}$/;
 const JST = 9 * 60 * 60 * 1000;
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 
 export function esc(v) {
   return String(v).replace(/[&<>"'`]/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -30,7 +31,7 @@ export function formatJst(at) {
 
 function cleanItem(v) {
   if (typeof v !== 'object' || v === null) return null;
-  const { key, title, posterPath, mediaType, year, overview, at } = v;
+  const { key, title, posterPath, mediaType, year, overview, at, isJapaneseAnime, sourceFetchedAt } = v;
   const m = typeof key === 'string' ? KEY_RE.exec(key) : null;
   if (!m || m[1] !== mediaType) return null;
   if (typeof title !== 'string' || !title.trim()) return null;
@@ -43,8 +44,27 @@ function cleanItem(v) {
     posterPath: typeof posterPath === 'string' ? posterPath : null,
     year: Number.isSafeInteger(year) && year > 1800 && year < 3000 ? year : null,
     overview: typeof overview === 'string' ? overview.slice(0, 2000) : '',
+    isJapaneseAnime: typeof isJapaneseAnime === 'boolean' ? isJapaneseAnime : null,
+    sourceFetchedAt: typeof sourceFetchedAt === 'string' && ISO_RE.test(sourceFetchedAt) ? sourceFetchedAt : null,
     at,
   };
+}
+
+/** 詳細の「あとで観るに追加」（保存元データが揃うときだけ）。値はすべて属性エスケープ。 */
+export function saveButtonHtml(item) {
+  if (item.isJapaneseAnime === null || item.sourceFetchedAt === null) return '';
+  const attrs = {
+    'data-key': item.key,
+    'data-title': item.title,
+    'data-poster-path': item.posterPath ?? '',
+    'data-media-type': item.mediaType,
+    'data-year': item.year ?? '',
+    'data-overview': item.overview,
+    'data-anime': item.isJapaneseAnime ? '1' : '0',
+    'data-source-fetched-at': item.sourceFetchedAt,
+  };
+  const a = Object.entries(attrs).map(([k, v]) => ` ${k}="${esc(v)}"`).join('');
+  return `<p class="tl-save-row"><button type="button" class="tl-save"${a}>あとで観るに追加</button><span class="tl-save-status" role="status" aria-live="polite"></span></p><p class="tl-save-note">この端末の「あとで観る」にだけ追加します。タイムラインには掲載されません。</p>`;
 }
 
 /** 応答を検証して {items,nextBefore} に。不正なら null。 */
@@ -80,7 +100,7 @@ export function cardHtml(item) {
   return `<li class="tl-item"><a class="tl-card" href="/timeline/${item.at}">${poster(item, 'tl-poster')}<span class="tl-body"><time class="tl-time" datetime="${esc(new Date(item.at).toISOString())}">${esc(formatJst(item.at))}</time><span class="tl-title">${esc(item.title)}</span><span class="tl-meta">${esc(meta)}</span>${item.overview ? `<span class="tl-overview">${esc(item.overview)}</span>` : ''}</span><span class="tl-arrow" aria-hidden="true">›</span></a></li>`;
 }
 
-function layout({ title, description, canonical, robots, body, script }) {
+function layout({ title, description, canonical, robots, body, script, saveScript }) {
   return `<!doctype html>
 <html lang="ja">
 <head>
@@ -89,10 +109,14 @@ function layout({ title, description, canonical, robots, body, script }) {
 <title>${esc(title)}</title>
 <meta name="description" content="${esc(description)}">
 ${robots ? `<meta name="robots" content="${esc(robots)}">\n` : ''}${canonical ? `<link rel="canonical" href="${esc(canonical)}">\n` : ''}<meta name="theme-color" content="#fff7e8">
-<link rel="icon" href="/brand/atomiru.svg" type="image/svg+xml">
+<meta name="application-name" content="アトミル">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-96.png" type="image/png" sizes="96x96">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
 <link rel="preload" href="/fonts/noto-sans-jp/500.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/timeline.css">
-${script ? '<script src="/timeline.js" defer></script>\n' : ''}</head>
+${script ? '<script src="/timeline.js" defer></script>\n' : ''}${saveScript ? '<script type="module" src="/timeline-save.js"></script>\n' : ''}</head>
 <body>
 <header class="tl-header"><a class="tl-logo" href="/"><img src="/brand/atomiru.svg" alt="アトミル" width="120" height="32"></a></header>
 <main class="tl-main" id="main">
@@ -103,7 +127,7 @@ ${body}
 </html>`;
 }
 
-const INTRO = `<section class="tl-intro" aria-labelledby="tl-h1"><h1 id="tl-h1">みんなのタイムライン</h1><p>みんなが「あとで観る」に加えた作品を、新しい順に紹介します。</p><p class="tl-note">アトミルの探すで新しく「あとで観る」に保存された作品が、自動で匿名のまま最大7日間ここに公開されます（参加・不参加の設定はありません）。名前やアカウントは表示しません。リストから外しても公開は取り消されません。</p></section>`;
+const INTRO = `<section class="tl-intro" aria-labelledby="tl-h1"><h1 id="tl-h1">みんなのタイムライン</h1><p>みんなが「あとで観る」に加えた作品を、新しい順に紹介します。</p></section>`;
 
 function html(body, status, extra = {}) {
   return { body, status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...extra } };
@@ -111,7 +135,7 @@ function html(body, status, extra = {}) {
 
 function nextLink(nextBefore) {
   return nextBefore == null
-    ? `<p class="tl-end" role="status">ここまでが直近7日間のタイムラインです。</p>`
+    ? `<p class="tl-end" role="status">ここまでがタイムラインのすべてです。</p>`
     : `<nav class="tl-more" aria-label="さらに読み込む"><a class="tl-next" href="/timeline?before=${nextBefore}" data-next-before="${nextBefore}" rel="next">もっと見る</a><p class="tl-status" role="status" aria-live="polite"></p></nav>`;
 }
 
@@ -131,16 +155,16 @@ async function listPage(env, origin, url) {
   const list = page.items.length
     ? `<ol class="tl-list" id="tl-list" aria-label="タイムライン">${page.items.map(cardHtml).join('')}</ol>${nextLink(next)}`
     : next != null
-      ? `<p class="tl-empty" role="status">この範囲には表示できる作品がありませんでした。</p>${nextLink(next)}`
+      ? `<ol class="tl-list" id="tl-list" aria-label="タイムライン"></ol><p class="tl-empty" role="status">この範囲には表示できる作品がありませんでした。</p>${nextLink(next)}`
       : `<p class="tl-empty" role="status">${before == null ? 'まだ作品がありません。' : 'これより前の作品はありません。'}</p><p>${before == null ? '' : '<a href="/timeline">タイムラインの最初へ</a> ・ '}<a href="/">トップで作品を探す</a></p>`;
   return html(
     layout({
       title: 'みんなのタイムライン | アトミル',
-      description: 'アトミルで誰かが「あとで観る」に加えた映画・ドラマ・アニメを新しい順に匿名で紹介。直近7日間のみんなのタイムライン。',
+      description: 'アトミルで誰かが「あとで観る」に加えた映画・ドラマ・アニメを新しい順に匿名で紹介するみんなのタイムライン。',
       canonical,
       robots,
       body: INTRO + list,
-      script: page.items.length > 0 && next != null,
+      script: next != null,
     }),
     200,
   );
@@ -150,11 +174,12 @@ async function detailPage(env, origin, at) {
   const page = await fetchPage(env, origin, at + 1);
   if (!page) return errorPage(503, 'タイムラインを読み込めませんでした', `<p><a href="/timeline/${at}">再読み込み</a> ・ <a href="/timeline">タイムラインへ戻る</a></p>`);
   const item = page.items.find((i) => i.at === at);
-  if (!item) return errorPage(404, 'この記録は見つかりません', '<p>公開期間（7日間）が過ぎたか、存在しない記録です。</p><p><a href="/timeline">タイムラインへ戻る</a></p>');
+  if (!item) return errorPage(404, 'この記録は見つかりません', '<p>表示できないか、存在しない記録です。</p><p><a href="/timeline">タイムラインへ戻る</a></p>');
   const tmdb = `https://www.themoviedb.org/${item.mediaType}/${item.id}`;
   const meta = [mediaLabel(item.mediaType), item.year ? `${item.year}年` : ''].filter(Boolean).join(' · ');
-  const body = `<p class="tl-back"><a href="/timeline">‹ タイムラインへ戻る</a></p><article class="tl-detail">${poster(item, 'tl-detail-poster')}<div class="tl-detail-body"><time class="tl-time" datetime="${esc(new Date(item.at).toISOString())}">${esc(formatJst(item.at))} に「あとで観る」へ</time><h1 class="tl-detail-title">${esc(item.title)}</h1><p class="tl-meta">${esc(meta)}</p>${item.overview ? `<p class="tl-detail-overview">${esc(item.overview)}</p>` : '<p class="tl-detail-overview tl-muted">あらすじは登録されていません。</p>'}<p class="tl-actions"><a class="tl-btn" href="${esc(tmdb)}" rel="noopener" target="_blank">作品を確認</a><a class="tl-btn tl-btn-sub" href="${esc(`${tmdb}/watch?locale=JP`)}" rel="noopener" target="_blank">配信先を確認</a></p></div></article>`;
-  return html(layout({ title: `${item.title} | みんなのタイムライン | アトミル`, description: `${item.title}（${meta}）`, robots: 'noindex, follow', body }), 200);
+  const save = saveButtonHtml(item);
+  const body = `<p class="tl-back"><a href="/timeline">‹ タイムラインへ戻る</a></p><article class="tl-detail">${poster(item, 'tl-detail-poster')}<div class="tl-detail-body"><time class="tl-time" datetime="${esc(new Date(item.at).toISOString())}">${esc(formatJst(item.at))} に「あとで観る」へ</time><h1 class="tl-detail-title">${esc(item.title)}</h1><p class="tl-meta">${esc(meta)}</p>${item.overview ? `<p class="tl-detail-overview">${esc(item.overview)}</p>` : '<p class="tl-detail-overview tl-muted">あらすじは登録されていません。</p>'}<p class="tl-actions"><a class="tl-btn" href="${esc(tmdb)}" rel="noopener" target="_blank">作品を確認</a><a class="tl-btn tl-btn-sub" href="${esc(`${tmdb}/watch?locale=JP`)}" rel="noopener" target="_blank">配信先を確認</a></p>${save}</div></article>`;
+  return html(layout({ title: `${item.title} | みんなのタイムライン | アトミル`, description: `${item.title}（${meta}）`, robots: 'noindex, follow', body, saveScript: save !== '' }), 200);
 }
 
 function errorPage(status, heading, extra) {

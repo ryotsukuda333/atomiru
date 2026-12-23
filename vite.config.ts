@@ -7,7 +7,7 @@ import { applyPublicUrlToHtml, parsePublicSiteUrl } from './src/ui/share';
 
 /** 検索向けの簡潔なWebSite構造化データ（本番＝shared＋公開URL設定時だけ）。`<`は\u003cにして</script>を作らせない。 */
 export function websiteJsonLd(origin: string): string {
-  const data = { '@context': 'https://schema.org', '@type': 'WebSite', name: 'アトミル', url: origin, inLanguage: 'ja' };
+  const data = { '@context': 'https://schema.org', '@type': 'WebSite', name: 'アトミル', alternateName: 'Atomiru', url: origin, inLanguage: 'ja' };
   return `<script type="application/ld+json">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`;
 }
 
@@ -61,6 +61,13 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: 'dist',
       sourcemap: false,
+      rollupOptions: {
+        // /timeline/<at> 詳細（Pages Functions SSR）が固定パス /timeline-save.js で読み込む追加エントリ。
+        input: { index: 'index.html', 'timeline-save': 'src/timeline-save.ts' },
+        output: {
+          entryFileNames: (chunk) => (chunk.name === 'timeline-save' ? 'timeline-save.js' : 'assets/[name]-[hash].js'),
+        },
+      },
     },
   };
 });

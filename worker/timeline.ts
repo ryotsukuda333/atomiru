@@ -1,4 +1,4 @@
-// 公開タイムライン（直近7日の「作品キー＋サーバー時刻」だけ）。利用者情報は保存しない。
+// 公開タイムライン（「作品キー＋サーバー時刻」だけ。時刻による保持期限なし）。利用者情報は保存しない。
 // 表はDO SQLiteの timeline(at INTEGER PRIMARY KEY, wkey TEXT)。照会はすべて主キー（時刻）範囲で、全表走査しない。
 // 作品の中身は長期作品DB（library_works）の有効行からだけ返す（上流0）。
 import { LIBRARY_RETENTION_MS, LIBRARY_TABLE, validateLibraryWork, type LibrarySql } from './library';
@@ -10,8 +10,6 @@ export const TIMELINE_POST_PATH = '/internal/timeline-post';
 export const TIMELINE_KEY_HEADER = 'X-Timeline-Key';
 export const TIMELINE_BEFORE_HEADER = 'X-Timeline-Before';
 
-/** 表示・保持期間。 */
-export const TIMELINE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 export const TIMELINE_PAGE_SIZE = 20;
 /** 1ページで読む時刻表の最大行数（欠落作品を飛ばしても上限内で止める）。 */
 export const TIMELINE_SCAN_LIMIT = 100;
@@ -20,7 +18,6 @@ export const TIMELINE_MAX_PAGE_BYTES = 64 * 1024;
 export const TIMELINE_PER_MINUTE = 10;
 export const TIMELINE_PER_DAY = 1200;
 export const TIMELINE_DEDUP_MS = 5 * 60 * 1000;
-export const TIMELINE_PURGE_BATCH = 500;
 export const TIMELINE_POST_MAX_BYTES = 80;
 const MINUTE_MS = 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -70,6 +67,9 @@ export interface TimelineItem {
   readonly mediaType: 'movie' | 'tv';
   readonly year: number | null;
   readonly overview: string;
+  readonly isJapaneseAnime: boolean;
+  /** 長期作品DBの元取得時刻（fetched_ms）。詳細ページの保存で棚metadataの期限起点に使う（延長しない）。 */
+  readonly sourceFetchedAt: string;
   readonly at: number;
 }
 export interface TimelinePage {
@@ -148,10 +148,9 @@ export class SqliteTimeline {
     });
   }
 
-  /** 新しい順の1ページ。before未満・直近7日・有効作品だけ。欠落作品は飛ばす。 */
+  /** 新しい順の1ページ。before未満・有効作品だけ（時刻の下限なし）。欠落作品は飛ばす。 */
   readPage(before: number | null, now: number): TimelinePage {
     this.init();
-    const cutoff = now - TIMELINE_WINDOW_MS;
     const upper = before === null ? Number.MAX_SAFE_INTEGER : before;
     return this.transact(() => {
       let rows: Record<string, unknown>[];
@@ -159,9 +158,8 @@ export class SqliteTimeline {
         rows = this.sql
           .exec(
             `SELECT t.at AS at, t.wkey AS wkey, l.work AS work, l.fetched_ms AS fms FROM ` +
-              `(SELECT at, wkey FROM ${TIMELINE_TABLE} WHERE at > ? AND at < ? ORDER BY at DESC LIMIT ?) t ` +
+              `(SELECT at, wkey FROM ${TIMELINE_TABLE} WHERE at < ? ORDER BY at DESC LIMIT ?) t ` +
               `LEFT JOIN ${LIBRARY_TABLE} l ON l.wkey = t.wkey ORDER BY t.at DESC`,
-            cutoff,
             upper,
             TIMELINE_SCAN_LIMIT,
           )
@@ -182,7 +180,7 @@ export class SqliteTimeline {
           try {
             const w = validateLibraryWork(JSON.parse(r['work']));
             if (w !== null && w.key === r['wkey']) {
-              item = { key: w.key, title: w.title, posterPath: w.posterPath, mediaType: w.mediaType, year: w.year, overview: w.overview, at };
+              item = { key: w.key, title: w.title, posterPath: w.posterPath, mediaType: w.mediaType, year: w.year, overview: w.overview, isJapaneseAnime: w.isJapaneseAnime, sourceFetchedAt: new Date(fms).toISOString(), at };
             }
           } catch {
             item = null;
@@ -199,23 +197,7 @@ export class SqliteTimeline {
       }
       // 20件そろった、または走査上限に達した場合だけ続きがあり得る。
       const more = items.length >= TIMELINE_PAGE_SIZE || rows.length >= TIMELINE_SCAN_LIMIT;
-      return { items, nextBefore: more && lastAt !== null && lastAt > cutoff ? lastAt : null };
-    });
-  }
-
-  /** 7日を過ぎた行を最大batch件だけ古い順に消す（主キー範囲）。 */
-  purge(now: number, batch: number = TIMELINE_PURGE_BATCH): number {
-    if (!Number.isSafeInteger(now)) return 0;
-    this.init();
-    const cutoff = now - TIMELINE_WINDOW_MS;
-    return this.transact(() => {
-      const rows = this.sql
-        .exec(`SELECT at FROM ${TIMELINE_TABLE} WHERE at <= ? ORDER BY at LIMIT ?`, cutoff, batch)
-        .toArray();
-      const last = num(rows[rows.length - 1]?.['at']);
-      if (last === null) return 0;
-      this.sql.exec(`DELETE FROM ${TIMELINE_TABLE} WHERE at <= ?`, last);
-      return rows.length;
+      return { items, nextBefore: more && lastAt !== null ? lastAt : null };
     });
   }
 }

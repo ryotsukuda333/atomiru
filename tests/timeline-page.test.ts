@@ -17,6 +17,8 @@ const item = (o: Record<string, unknown> = {}) => ({
   mediaType: 'movie',
   year: 1999,
   overview: 'あらすじ',
+  isJapaneseAnime: false,
+  sourceFetchedAt: '2026-12-20T03:00:00.000Z',
   at: AT,
   ...o,
 });
@@ -41,10 +43,10 @@ describe('timeline SSR', () => {
     const html = await res.text();
     expect(html).toContain('みんなのタイムライン');
     expect(html).toContain('みんなが「あとで観る」に加えた作品を、新しい順に紹介します。');
-    // 参加は全員自動（設定はない）。匿名・最大7日・リストから外しても取り消されないことを明記する。
+    // 補足の段落（tl-note）は出さず、公開期限も書かない。
     expect(html).not.toContain('設定から');
-    expect(html).toMatch(/自動で匿名のまま最大7日間ここに公開されます（参加・不参加の設定はありません）/);
-    expect(html).toContain('リストから外しても公開は取り消されません');
+    expect(html).not.toContain('tl-note');
+    expect(html).not.toMatch(/最大7日|直近7日|7日間/);
     expect(html).toContain('2026年12月23日 14:07');
     expect(html).toContain('https://image.tmdb.org/t/p/w342/abc123.jpg');
     expect(html).toContain('tl-noposter');
@@ -66,7 +68,7 @@ describe('timeline SSR', () => {
     expect(html).not.toContain('<script>alert');
     expect(html).not.toContain('<img onerror');
     expect(html).not.toContain('evil.example');
-    expect(html).toContain('ここまでが直近7日間');
+    expect(html).toContain('ここまでがタイムラインのすべてです。');
   });
 
   it('空・エラー・不正before', async () => {
@@ -107,6 +109,50 @@ describe('timeline SSR', () => {
     expect(html).toContain('href="/timeline"');
   });
 
+  it('詳細だけに「あとで観るに追加」とmodule scriptを出し、保存元データを属性エスケープで渡す', async () => {
+    const onRequest = await loadOnRequest();
+    const evil = item({ title: '"><script>x</script>', overview: `a"b'c<d>` });
+    const html = await (await onRequest({ request: req(`/timeline/${AT}`), env: env({ items: [evil], nextBefore: null }).env })).text();
+    expect(html).toContain('あとで観るに追加</button>');
+    expect(html).toContain('<script type="module" src="/timeline-save.js"></script>');
+    expect(html).toContain('data-key="movie:550"');
+    expect(html).toContain('data-media-type="movie"');
+    expect(html).toContain('data-poster-path="/abc123.jpg"');
+    expect(html).toContain('data-year="1999"');
+    expect(html).toContain('data-anime="0"');
+    expect(html).toContain('data-source-fetched-at="2026-12-20T03:00:00.000Z"');
+    expect(html).toContain('data-title="&#34;&#62;&#60;script&#62;x&#60;/script&#62;"');
+    expect(html).toContain('data-overview="a&#34;b&#39;c&#60;d&#62;"');
+    expect(html).not.toContain('<script>x');
+    expect(html).toContain('タイムラインには掲載されません');
+    // 一覧には出さない
+    const list = await (await onRequest({ request: req('/timeline'), env: env({ items: [item()], nextBefore: null }).env })).text();
+    expect(list).not.toContain('tl-save');
+    expect(list).not.toContain('timeline-save.js');
+  });
+
+  it('詳細: 保存元データ（取得時刻・アニメ判定）が欠ける/不正ならボタンもscriptも出さない', async () => {
+    const onRequest = await loadOnRequest();
+    for (const o of [{ sourceFetchedAt: undefined }, { sourceFetchedAt: 'x"><b>' }, { isJapaneseAnime: 'yes' }]) {
+      const html = await (await onRequest({ request: req(`/timeline/${AT}`), env: env({ items: [item(o)], nextBefore: null }).env })).text();
+      expect(html).toContain('ファイト・クラブ');
+      expect(html).not.toContain('tl-save');
+      expect(html).not.toContain('timeline-save.js');
+    }
+  });
+
+  it('保存スクリプトは共有DBとtoken付きdecideを使い、タイムラインへPOSTしない', () => {
+    const src = read('src/timeline-save.ts');
+    expect(src).toContain('openMiruStorage({ dbName: SHARED_DB_NAME })');
+    expect(src).toContain('readDecisions()');
+    expect(src).toMatch(/decide\(src\.work\.key, 'saved', mutationToken, src\)/);
+    expect(src).not.toMatch(/fetch\(|\/api\/timeline|innerHTML/);
+    const vite = read('vite.config.ts');
+    expect(vite).toContain("'timeline-save': 'src/timeline-save.ts'");
+    expect(vite).toContain("'timeline-save.js'");
+    expect(read('public/timeline.css')).toContain('.tl-save');
+  });
+
   it('詳細: 一致しない・期限切れは404、不正パスは404でAPIを呼ばない', async () => {
     const onRequest = await loadOnRequest();
     const miss = await onRequest({ request: req(`/timeline/${AT}`), env: env({ items: [item({ at: AT - 1 })], nextBefore: null }).env });
@@ -134,5 +180,25 @@ describe('timeline SSR', () => {
     expect(js).toContain('IntersectionObserver');
     expect(js).toContain('if (loading');
     expect(js).toContain('nb < requested');
+    // 0件ページが続いても番兵が見えていれば再observeで続け、MAX_EMPTY回で手動に切り替える。
+    expect(js).toContain('const MAX_EMPTY = 4;');
+    expect(js).toContain('manualOnly = emptyScans >= MAX_EMPTY;');
+    expect(js).toMatch(/if \(added > 0\) \{\s*emptyScans = 0;/);
+    expect(js).toMatch(/observer\.unobserve\(more\);\s*observer\.observe\(more\);/);
+    // 失敗時は再observeしない（again はtry内の成功経路でだけ立つ）。
+    expect(js).toMatch(/catch \{\s*failed = true;/);
+  });
+
+  it('一覧: 初回が0件でも nextBefore が進むなら空の ol と timeline.js を出す', async () => {
+    const onRequest = await loadOnRequest();
+    const res = await onRequest({ request: req('/timeline'), env: env({ items: [], nextBefore: AT - 1000 }).env });
+    const html = await res.text();
+    expect(html).toContain('<ol class="tl-list" id="tl-list" aria-label="タイムライン"></ol>');
+    expect(html).toContain('<script src="/timeline.js" defer></script>');
+    expect(html).toContain(`data-next-before="${AT - 1000}"`);
+    // 進まない nextBefore はリンクもscriptも出さない。
+    const stuck = await (await onRequest({ request: req(`/timeline?before=${AT}`), env: env({ items: [], nextBefore: AT }).env })).text();
+    expect(stuck).not.toContain('timeline.js');
+    expect(stuck).not.toContain('tl-next');
   });
 });

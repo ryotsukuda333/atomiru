@@ -26,12 +26,11 @@ const SHAPES: Record<IconName, readonly Shape[]> = {
   chevron: [['path', { d: 'M7 10l5 5 5-5' }]],
   // 右向き矢印（初回案内）。横3〜21で×・ハートと同じ24枠。
   arrow: [['path', { d: 'M3 12h17M14 5.5l6.5 6.5-6.5 6.5' }]],
-  // タイムライン（左に点・右に線の3行リスト）。横4〜20。
+  // タイムライン（太い線の時計と、左上から回り込む履歴の矢印）。
   timeline: [
-    ['circle', { cx: 5, cy: 6, r: 1.2, fill: 'currentColor', stroke: 'none' }],
-    ['circle', { cx: 5, cy: 12, r: 1.2, fill: 'currentColor', stroke: 'none' }],
-    ['circle', { cx: 5, cy: 18, r: 1.2, fill: 'currentColor', stroke: 'none' }],
-    ['path', { d: 'M9 6h11M9 12h11M9 18h11' }],
+    ['path', { d: 'M3.5 12a8.5 8.5 0 1 0 2.5-6L3.5 8', 'stroke-width': 2.4 }],
+    ['path', { d: 'M3.5 3.5V8H8', 'stroke-width': 2.4 }],
+    ['path', { d: 'M12 7.5V12l3 2', 'stroke-width': 2.4 }],
   ],
   dice: [
     ['rect', { x: 4, y: 4, width: 16, height: 16, rx: 3 }],

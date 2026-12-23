@@ -34,16 +34,18 @@ describe('参加設定はない（全員自動・匿名）', () => {
     expect(read('src/ui/app.ts')).toContain("timeline: this.mode === 'shared',");
   });
 
-  it('説明文は自動・匿名・公開・最大7日・リスト削除で消えない・送らない物を明記する', () => {
-    for (const w of ['自動', '匿名', '作品ID', '受信時刻', '公開', '最大7日', '設定はありません', 'スキップ', '履歴', '取り込み', '同期', 'リストから外し', '消えません']) {
+  it('説明文は自動・匿名・公開・リスト削除で消えない・送らない物を明記する（7日の期限は書かない）', () => {
+    expect(TIMELINE_NOTE).not.toMatch(/7日/);
+    for (const w of ['自動', '匿名', '作品ID', '受信時刻', '公開', '設定はありません', 'スキップ', '履歴', '取り込み', '同期', 'リストから外し', '消えません']) {
       expect(TIMELINE_NOTE).toContain(w);
     }
   });
 });
 
 describe('探す画面の告知', () => {
-  it('短い1行で匿名・最大7日の公開を伝える', () => {
-    for (const w of ['保存した作品', '匿名', 'タイムライン', '最大7日間', '公開']) expect(TIMELINE_NOTICE).toContain(w);
+  it('短い1行で匿名の公開を伝える（期限は書かない）', () => {
+    for (const w of ['保存した作品', '匿名', 'タイムライン', '公開']) expect(TIMELINE_NOTICE).toContain(w);
+    expect(TIMELINE_NOTICE).not.toMatch(/7日/);
     // 幅320pxの画面でも「詳しく」と並んで1行に収まる長さ。
     expect([...TIMELINE_NOTICE].length).toBeLessThanOrEqual(25);
   });
@@ -134,19 +136,26 @@ describe('案内・規約・ポリシー・メタ情報の文言', () => {
     }
   });
 
-  it('ポリシー3-4・規約は自動・匿名・最大7日・リストから外しても消えないことを明記する', () => {
+  it('ポリシー3-4・規約は自動・匿名・決まった期限なし・リストから外しても消えないことを明記する', () => {
     const info = read('src/ui/info.ts');
     const privacy = info.slice(info.indexOf("'data-fid': 'privacy-timeline'"), info.indexOf("'4. 本ポリシーの変更'"));
-    for (const w of ['自動', '匿名', '最大7日間', '設定や同意の手続きはありません', '「あとで観る」から外し', '削除されず', '架空デモ', 'バックアップの復元']) {
+    expect(privacy).not.toMatch(/7日/);
+    for (const w of ['自動', '匿名', '公開期間に決まった期限はありません', '設定や同意の手続きはありません', '「あとで観る」から外し', '削除されません', 'タイムラインには送りません', '架空デモ', 'バックアップの復元']) {
       expect(privacy).toContain(w);
     }
     const terms = info.slice(info.indexOf("'data-fid': 'terms-timeline'"));
-    expect(terms.slice(0, 300)).toMatch(/自動で名前を付けずに.*最大7日間公開されます。参加・不参加を選ぶ設定はありません。リストから外し/);
+    expect(terms.slice(0, 300)).toMatch(/自動で名前を付けずに「みんなのタイムライン」に公開されます。公開期間に決まった期限はありません。参加・不参加を選ぶ設定はありません。リストから外し/);
+  });
+
+  it('7日間の公開期限をどこにも書かない', () => {
+    for (const p of ['src/ui/info.ts', 'src/ui/settings.ts', 'src/ui/share.ts', 'src/ui/timeline.ts', 'index.html', 'pages/lib/timeline.js', 'public/timeline.js']) {
+      expect(read(p), p).not.toMatch(/7日/);
+    }
   });
 
   it('共有用の説明文も自動の匿名公開を伝える', () => {
     const share = read('src/ui/share.ts');
-    expect(share).toMatch(/SITE_DESCRIPTION =\s*'[^']*匿名[^']*最大7日間公開/);
+    expect(share).toMatch(/SITE_DESCRIPTION =\s*'[^']*匿名[^']*公開/);
   });
 });
 

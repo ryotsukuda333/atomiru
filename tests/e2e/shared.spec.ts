@@ -356,7 +356,8 @@ test('shared: ジャンルのみ・種類との積・解除で件数と札が一
     const notice = page.locator('section.discover [data-fid="timeline-notice"]');
     await expect(notice).toBeVisible();
     await expect(notice).toContainText('匿名');
-    await expect(notice).toContainText('最大7日間公開');
+    await expect(notice).toContainText('タイムラインに公開');
+    await expect(notice).not.toContainText('7日');
     const nb = (await notice.boundingBox())!;
     expect(nb.height, '告知は1行').toBeLessThanOrEqual(20);
     expect(nb.y + nb.height, '告知はカードより上').toBeLessThanOrEqual(card!.y);

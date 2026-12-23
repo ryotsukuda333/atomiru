@@ -8,7 +8,6 @@ import {
   TIMELINE_BEFORE_HEADER,
   TIMELINE_PAGE_PATH,
   TIMELINE_POST_PATH,
-  TIMELINE_WINDOW_MS,
   parseTimelineBody,
   parseTimelineQuery,
 } from '../worker/timeline';
@@ -124,7 +123,7 @@ describe('SqliteTimeline（実SQLite）', () => {
     const now = T0 + DAY;
     const p1 = tl.readPage(null, now);
     expect(p1.items).toHaveLength(20);
-    expect(p1.items[0]).toEqual({ key: 'movie:30', title: '作品30', posterPath: null, mediaType: 'movie', year: 2020, overview: '概要30', at: T0 + 30000 });
+    expect(p1.items[0]).toEqual({ key: 'movie:30', title: '作品30', posterPath: null, mediaType: 'movie', year: 2020, overview: '概要30', isJapaneseAnime: false, sourceFetchedAt: new Date(T0).toISOString(), at: T0 + 30000 });
     expect(p1.items.map((x) => x.key)).not.toContain('movie:9999');
     expect(p1.nextBefore).toBe(T0 + 11000);
     // 間に新規が入ってもカーソル以降は変わらない
@@ -134,19 +133,31 @@ describe('SqliteTimeline（実SQLite）', () => {
     expect(p2.nextBefore).toBeNull();
   });
 
-  it('7日より古い行は返さず、Cron掃除でバッチ削除する', () => {
+  it('7日より古い行も時刻で切らずに返し、削除しない', () => {
     const { tl, db, rows } = setup();
     tl.readPage(null, T0);
     const ins = db.prepare('INSERT INTO timeline (at, wkey) VALUES (?, ?)');
     for (let i = 1; i <= 5; i++) ins.run(T0 + i, `movie:${i}`);
     ins.run(T0 + 2 * DAY, 'movie:6');
-    const now = T0 + TIMELINE_WINDOW_MS + 3;
-    expect(tl.readPage(null, now).items.map((x) => x.key)).toEqual(['movie:6', 'movie:5', 'movie:4']);
-    expect(tl.purge(now, 2)).toBe(2);
-    expect(rows().map((r) => r.wkey)).toEqual(['movie:3', 'movie:4', 'movie:5', 'movie:6']);
-    expect(tl.purge(now)).toBe(1);
-    expect(tl.purge(now)).toBe(0);
-    expect(rows().map((r) => r.wkey)).toEqual(['movie:4', 'movie:5', 'movie:6']);
+    const now = T0 + 30 * DAY;
+    expect(tl.readPage(null, now).items.map((x) => x.key)).toEqual(['movie:6', 'movie:5', 'movie:4', 'movie:3', 'movie:2', 'movie:1']);
+    expect(tl.readPage(null, now).nextBefore).toBeNull();
+    expect(rows()).toHaveLength(6);
+    expect('purge' in tl).toBe(false);
+  });
+
+  it('古い行もカーソルでページ送りできる', () => {
+    const { tl, db } = setup();
+    tl.readPage(null, T0);
+    const ins = db.prepare('INSERT INTO timeline (at, wkey) VALUES (?, ?)');
+    for (let i = 1; i <= 25; i++) ins.run(T0 + i * 1000, `movie:${i}`);
+    const now = T0 + 60 * DAY;
+    const p1 = tl.readPage(null, now);
+    expect(p1.items).toHaveLength(20);
+    expect(p1.nextBefore).toBe(T0 + 6000);
+    const p2 = tl.readPage(p1.nextBefore, now);
+    expect(p2.items.map((x) => x.key)).toEqual(['movie:5', 'movie:4', 'movie:3', 'movie:2', 'movie:1']);
+    expect(p2.nextBefore).toBeNull();
   });
 
   it('作品DBの期限が切れた作品はページから省く', () => {

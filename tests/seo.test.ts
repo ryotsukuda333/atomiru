@@ -49,6 +49,36 @@ describe('index.html のtitle・description・OGP・X', () => {
   });
 });
 
+describe('favicon・application-name', () => {
+  const brand = read('../public/brand/atomiru.svg');
+  const favicon = read('../public/favicon.svg');
+  const timelineSrc = read('../pages/lib/timeline.js');
+  const shareSrc = read('../worker/share-page.ts');
+
+  it('index.html・timeline・共有ページが同じアイコン群とapplication-nameを1組ずつ持つ', () => {
+    for (const src of [indexHtml, timelineSrc, shareSrc]) {
+      expect(src).toMatch(/<meta name="application-name" content="アトミル"/);
+      expect(src).toMatch(/<link rel="icon" href="\/favicon\.ico" sizes="any"/);
+      expect(src).toMatch(/<link rel="icon" href="\/favicon\.svg" type="image\/svg\+xml"/);
+      expect(src).toMatch(/<link rel="icon" href="\/favicon-96\.png" type="image\/png" sizes="96x96"/);
+      expect(src).toMatch(/<link rel="apple-touch-icon" href="\/apple-touch-icon\.png" sizes="180x180"/);
+      expect(src.match(/rel="icon"/g)).toHaveLength(3);
+      expect(src.match(/rel="apple-touch-icon"/g)).toHaveLength(1);
+      expect(src).not.toMatch(/rel="icon" href="[^"]*brand\/atomiru\.svg/);
+    }
+  });
+
+  it('favicon.svgは正方形・クリーム背景で、ロゴの猫の頭と目をそのまま使い文字を含まない', () => {
+    const vb = favicon.match(/viewBox="([^"]+)"/)![1]!.split(/\s+/).map(Number);
+    expect(vb[2]).toBe(vb[3]);
+    expect(favicon).toMatch(/<rect [^>]*fill="#fff7e8"/i);
+    const head = brand.match(/<path d="M44 110[^"]*"\/>/)![0];
+    expect(favicon).toContain(head);
+    for (const c of brand.match(/<circle [^>]*\/>/g)!) expect(favicon).toContain(c);
+    expect(favicon).not.toMatch(/<text|<title|stroke=|#c72b18/);
+  });
+});
+
 describe('ビルド時head（applySiteHead）', () => {
   it('本番（shared＋公開URL）: canonical・og:url・絶対画像に加え、WebSite JSON-LD（アトミル）を1つ', () => {
     const out = applySiteHead(indexHtml, 'shared', PROD);
@@ -57,7 +87,7 @@ describe('ビルド時head（applySiteHead）', () => {
     expect(out).toContain(`<meta property="og:image" content="${PROD}brand/atomiru-share.png"`);
     expect(out).not.toContain('name="robots"');
     const ld = jsonLd(out);
-    expect(ld).toEqual([{ '@context': 'https://schema.org', '@type': 'WebSite', name: 'アトミル', url: PROD, inLanguage: 'ja' }]);
+    expect(ld).toEqual([{ '@context': 'https://schema.org', '@type': 'WebSite', name: 'アトミル', alternateName: 'Atomiru', url: PROD, inLanguage: 'ja' }]);
     expect(out.indexOf('application/ld+json')).toBeLessThan(out.indexOf('</head>'));
   });
 

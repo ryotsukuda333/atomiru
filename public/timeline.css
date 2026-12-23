@@ -38,6 +38,14 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-
 .tl-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
 .tl-btn { background: var(--accent); color: #fff; }
 .tl-btn-sub { background: transparent; color: var(--accent); }
+.tl-save-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 14px 0 4px; }
+.tl-save { min-height: 44px; padding: 10px 22px; border: 2px solid var(--accent); border-radius: 999px; background: var(--accent); color: #fff; font: inherit; font-weight: 500; cursor: pointer; }
+.tl-save:hover:not(:disabled) { background: #a3281a; border-color: #a3281a; }
+.tl-save:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.tl-save[aria-busy="true"] { opacity: .7; cursor: progress; }
+.tl-save:disabled, .tl-save.is-saved { background: transparent; color: var(--accent); cursor: default; }
+.tl-save-status { min-height: 1.7em; color: var(--muted); font-size: 13px; }
+.tl-save-note { margin: 0; color: var(--muted); font-size: 12px; }
 .tl-footer { margin-top: 40px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
 @media (max-width: 420px) {
   .tl-detail { flex-direction: column; }

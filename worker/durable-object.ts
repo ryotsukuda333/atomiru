@@ -235,7 +235,6 @@ export class CatalogCoordinatorObject implements DurableObject {
       // 枠時刻付きなら同じ直列チェーンで新規補充（最大2）→既存の予告付与（書込行の実測予算で0〜40）を毎回両方行う。
       // 枠時刻なし（旧Worker）は補充だけ。
       const startedAt = Date.now();
-      this.purgeTimeline(startedAt);
       const raw = request.headers.get(SCHEDULED_TIME_HEADER);
       if (raw !== null && !/^\d{1,16}$/.test(raw)) return new Response(null, { status: 400 });
       const st = raw === null ? undefined : Number(raw);
@@ -325,15 +324,6 @@ export class CatalogCoordinatorObject implements DurableObject {
       return new Response(JSON.stringify(page), { status: 200, headers });
     } catch {
       return new Response(JSON.stringify({ error: 'library_unavailable' }), { status: 503, headers: { ...headers, 'Retry-After': '60' } });
-    }
-  }
-
-  /** 既存Cronで期限切れの時刻行を1バッチだけ掃除（新しいalarmは置かない。失敗は無視）。 */
-  private purgeTimeline(now: number): void {
-    try {
-      this.timeline.purge(now);
-    } catch {
-      // 次回Cronで再試行
     }
   }
 
