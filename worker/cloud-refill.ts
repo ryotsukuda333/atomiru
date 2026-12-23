@@ -46,6 +46,7 @@ import { normalizeRefreshedWork } from './catalog-builder';
 import { jpServicesFromWatchProviders, soleJpServiceFromWatchProviders, type TmdbAdapter } from './tmdb-adapter';
 import { catalogKvKey, type CatalogKvMetadata, type KvReadPort } from './types';
 import type { LibraryEnrichTarget, LibraryPort } from './library';
+import { bMovieNextPage, isBMovieSlot, recordBMovies } from './b-movies';
 
 export const REFILL_PATH = '/internal/refill';
 /** Cron（scheduled）からDO binding経由でだけ呼ぶ内部ルート。公開ルートは無い。 */
@@ -346,6 +347,12 @@ export function nextRefillExpiry(store: CoordinatorStore): number | null {
   });
 }
 
+/** B映画枠の正規化結果から映画だけ（空ならundefined）。 */
+function bMovieWorks(works: readonly Work[] | undefined): Work[] | undefined {
+  const movies = (works ?? []).filter((w) => w.mediaType === 'movie');
+  return movies.length > 0 ? movies : undefined;
+}
+
 export class CloudRefill {
   private chain: Promise<unknown> = Promise.resolve();
   private readonly inflight = new Map<string, Promise<RefillReply>>();
@@ -583,6 +590,10 @@ export class CloudRefill {
     const libraryOnly =
       (base.items.length >= MAX_ITEMS || dbOnly) && cron && this.deps.library !== undefined && genre === undefined && filter === 'all';
     if (base.items.length >= MAX_ITEMS && !libraryOnly) return { status: 204 };
+    // DB専用Cronのうち4時間ごとの連続2枠（cronSlot%48が46・47 = JST 0/4/8/12/16/20時の50分・55分、1日12枠）は
+    // 通常補充の代わりに日本のB映画を1ページだけ取る。偶数枠ずつ置き換えるので通常の映画/TV交互は偏らない。
+    // 通常カーソル・refill:state・cursor:*・KVは動かさず、独立記録（b-movies.ts）だけを進める。
+    const bMode = libraryOnly && dbOnly && isBMovieSlot(cronSlot);
 
     const pre = store.transaction((tx): RefillReply | null => {
       const now = this.deps.now();
@@ -664,6 +675,7 @@ export class CloudRefill {
           page: r.page,
           ...(r.japaneseAnime ? { japaneseAnime: r.japaneseAnime } : {}),
           ...(r.withGenres ? { withGenres: r.withGenres } : {}),
+          ...(bMode && r.mediaType === 'movie' ? { bMovie: true } : {}),
         });
       } catch {
         return { ok: false, reason: 'upstream' };
@@ -678,6 +690,38 @@ export class CloudRefill {
 
     // 旧Cronの新規先頭1作品の複合照会は廃止（Discoverのみ、Cronは最大2回・手動は最大3回）。
     // 照会ロジックはcreateSoleLookupに保持（次の別処理用。ここでは渡さない）。
+
+    if (bMode) {
+      const page = store.transaction((tx) => bMovieNextPage(tx));
+      const done = { nextPage: 1, done: true } as const;
+      const bResult = await refillCatalog({
+        base: { ...base, items: [] },
+        filter: 'movie',
+        cursors: { movie: { nextPage: page, done: false }, tv: done, animeMovie: done, animeTv: done },
+        animationGenreId: latest.animationGenreId,
+        now: this.deps.now(),
+        discover,
+        maxDiscover: 1,
+      });
+      const bWorks = bMovieWorks(bResult.normalized);
+      this.saveDiscovered(bWorks, fetchedAt, base);
+      if (bResult.calls > 0) {
+        const keys = bWorks?.map((w) => w.key) ?? [];
+        store.transaction((tx) => recordBMovies(tx, this.deps.now(), keys, fetchedAt, bResult.cursors.movie));
+      }
+      if (bResult.kind !== 'error') return { status: 204 };
+      switch (bResult.reason) {
+        case 'budget':
+          if (expiringAt !== null) return expiringReply(latest.expiresAtMs, expiringAt);
+          return { status: 429, error: 'daily_limit', retryAfterSec: secs(untilNextJstMidnight(this.deps.now())) };
+        case 'rate_limited':
+          return { status: 429, error: 'rate_limited', retryAfterSec: secs((bResult.retryAt ?? this.deps.now() + 60_000) - this.deps.now()) };
+        case 'upstream':
+          return { status: 503, error: 'upstream_unavailable', retryAfterSec: 60 };
+        default:
+          return { status: 503, error: 'refill_unavailable', retryAfterSec: 60 };
+      }
+    }
 
     // ジャンル指定時は版系列+種類+genre別の永続カーソル（無ければ1ページ目から）。通常カーソルは使わない。
     const latestBase = parseRefillVersion(latest.version)?.base ?? '';

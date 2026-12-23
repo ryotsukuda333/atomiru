@@ -17,6 +17,7 @@ import {
 } from './cloud-refill';
 import { Coordinator, type AlarmPlan, type CoordinatorStore, type StoreTx, type UpstreamGate } from './coordinator';
 import { LIBRARY_BEFORE_HEADER, LIBRARY_PATH, LIBRARY_START_HEADER, SqliteLibrary, parseLibraryHeaders, type SqlValue } from './library';
+import { readBMovieKeys } from './b-movies';
 import { readCatalog } from './read-catalog';
 import { runMeteredCron } from './row-budget';
 import { isRefillFilter, parseRefillGenre } from './refill';
@@ -320,7 +321,15 @@ export class CatalogCoordinatorObject implements DurableObject {
     const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
     if (q === undefined) return new Response(JSON.stringify({ error: 'invalid_request' }), { status: 400, headers });
     try {
-      const page = this.library.readPage(q.before, Date.now(), q.start);
+      const now = Date.now();
+      // B映画の記録（読取りのみ）。読めなければ印なし（通常ページはそのまま）。
+      let bKeys: string[] = [];
+      try {
+        bKeys = this.store.transaction((tx) => readBMovieKeys(tx, now));
+      } catch {
+        bKeys = [];
+      }
+      const page = this.library.readPage(q.before, now, q.start, bKeys);
       return new Response(JSON.stringify(page), { status: 200, headers });
     } catch {
       return new Response(JSON.stringify({ error: 'library_unavailable' }), { status: 503, headers: { ...headers, 'Retry-After': '60' } });

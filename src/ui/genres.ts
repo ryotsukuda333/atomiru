@@ -2,6 +2,10 @@
 import { DEMO_GENRE_IDS } from '../demo/catalog';
 import type { Filter, Work } from '../domain/index';
 import { ANIMATION_GENRE_ID, matchesFilter } from '../domain/filter';
+import { B_MOVIE_GENRE_ID } from '../catalog-client/library';
+
+/** B級映画（端末専用の仮想ジャンル。映画・すべてでだけ選べる）。 */
+export const B_MOVIE_GENRE_LABEL = 'B級映画';
 
 /** ジャンル指定なし。 */
 export const NO_GENRE = '';
@@ -38,6 +42,8 @@ const GENRE_NAMES: ReadonlyMap<number, string> = new Map([
   [10764, 'リアリティ'],
   [10766, 'ソープ'],
   [10767, 'トーク'],
+  // 端末専用の仮想ID（長期DBのB映画印から付与。サーバーへは送らない）。
+  [B_MOVIE_GENRE_ID, B_MOVIE_GENRE_LABEL],
   // 架空デモ用ID（実IDと衝突しない範囲）。
   [DEMO_GENRE_IDS.drama, 'ドラマ'],
   [DEMO_GENRE_IDS.comedy, 'コメディ'],
@@ -76,13 +82,14 @@ const DEMO_IDS: ReadonlySet<number> = new Set(Object.values(DEMO_GENRE_IDS));
 /** 表示名に対応する実TMDBジャンルID（デモ・16を除く）。 */
 function realIdsOf(genre: string): number[] {
   const out: number[] = [];
-  for (const [id, name] of GENRE_NAMES) if (name === genre && !DEMO_IDS.has(id) && id !== ANIMATION_GENRE_ID) out.push(id);
+  for (const [id, name] of GENRE_NAMES) if (name === genre && !DEMO_IDS.has(id) && id !== ANIMATION_GENRE_ID && id !== B_MOVIE_GENRE_ID) out.push(id);
   return out;
 }
 
 /** その種類で成り立つジャンルか（映画にTV専用のリアリティ等を出さない）。all/アニメは映画・TVどちらでもよい。 */
 export function genreAllowedFor(genre: string, filter: Filter): boolean {
   if (genre === NO_GENRE) return true;
+  if (genre === B_MOVIE_GENRE_LABEL) return filter === 'movie' || filter === 'all';
   const ids = realIdsOf(genre);
   if (filter === 'movie') return ids.some((id) => MOVIE_GENRE_IDS.has(id));
   if (filter === 'tv') return ids.some((id) => TV_GENRE_IDS.has(id));
@@ -94,7 +101,7 @@ export function genreAllowedFor(genre: string, filter: Filter): boolean {
  * 指定なし・未知・不適合はnull（ヘッダを付けない）。
  */
 export function genreRefillId(genre: string, filter: Filter): number | null {
-  if (genre === NO_GENRE) return null;
+  if (genre === NO_GENRE || genre === B_MOVIE_GENRE_LABEL) return null; // 仮想IDは送らない
   const ids = realIdsOf(genre).filter((id) =>
     filter === 'movie' ? MOVIE_GENRE_IDS.has(id) : filter === 'tv' ? TV_GENRE_IDS.has(id) : true,
   );

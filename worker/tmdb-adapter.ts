@@ -6,6 +6,7 @@
 import { isMediaType, isWorkId } from '../src/domain/key';
 import { SOLE_JP_SERVICES, normalizeMovieInfo, type MediaType, type MovieInfo, type SoleJpService } from '../src/domain/types';
 import { isYoutubeTrailerId } from '../src/domain/validate';
+import { B_MOVIE_KEYWORD_ID } from './b-movies';
 import {
   NOOP_METER,
   type DiscoverItem,
@@ -62,6 +63,8 @@ export type TmdbRequest =
       readonly japaneseAnime?: JapaneseAnimeCondition;
       /** ジャンル指定の自動補充のみ。with_genresにAND（カンマ）で加える正の整数ID（1〜2個・重複なし）。 */
       readonly withGenres?: readonly number[];
+      /** 映画のみ。日本のB映画枠（with_keywords=11034を既存のJP定額provider条件に加える）。 */
+      readonly bMovie?: boolean;
     }
   | { readonly kind: 'details'; readonly mediaType: MediaType; readonly id: number }
   | { readonly kind: 'watchProviders'; readonly mediaType: MediaType; readonly id: number }
@@ -168,6 +171,10 @@ export function buildTmdbUrl(req: TmdbRequest): URL {
       }
       // カンマ区切り=AND。
       if (genres.length > 0) q.set('with_genres', genres.join(','));
+      if (req.bMovie !== undefined) {
+        if (req.bMovie !== true || req.mediaType !== 'movie') throw new TmdbRequestError('bMovie is movie-only');
+        q.set('with_keywords', String(B_MOVIE_KEYWORD_ID));
+      }
       break;
     }
     case 'details':

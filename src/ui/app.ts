@@ -71,6 +71,7 @@ import {
   type RatingView,
 } from './format';
 import {
+  B_MOVIE_GENRE_LABEL,
   NO_GENRE,
   NO_GENRE_LABEL,
   genreKeptAfterKindChange,
@@ -166,6 +167,9 @@ export class App {
   private shelfScrollY = 0;
   private detailReturnFid: string | null = null;
   private ignorePop = false;
+  /** /timeline 等から来た #notices / #menu（起動完了後に1回だけ対応するダイアログを開く）。 */
+  private pendingHash: 'notices' | 'menu' | null =
+    location.hash === '#notices' ? 'notices' : location.hash === '#menu' ? 'menu' : null;
   private undo: UndoState | null = null;
   private busy = false;
   private pendingFocus: string | null = null;
@@ -500,6 +504,8 @@ export class App {
       return true;
     }
     this.renderLibraryStatus();
+    // B級映画は長期DBだけが出どころ。最後まで読んだら短期版・汎用追加取得へ進まない。
+    if (this.genre === B_MOVIE_GENRE_LABEL) return true;
     if (remaining > REFILL_THRESHOLD || !this.sync) return true;
     if (!this.legacyChecked) {
       // 最後まで見たときだけ従来の短期版を1回読み、そのジャンル追加取得を使えるようにする。
@@ -608,6 +614,7 @@ export class App {
     if (this.isDemo || !this.canExplore() || this.limitReached) return;
     // 長期DB表示中は続きのページを優先し、最後まで読んだ後だけ従来の追加取得（端末の短期版が対象）へ進む。
     if (this.library && (await this.runLibraryPage())) return;
+    if (this.genre === B_MOVIE_GENRE_LABEL) return;
     const snap = this.library ? this.baseSnap : this.snap;
     if (!snap?.catalog || !snap.order) return;
     if (this.library && !['fresh', 'waiting', 'stale'].includes(snap.freshness?.status ?? '')) return;
@@ -1324,13 +1331,19 @@ export class App {
     // 取消の対象が消えるので、その判断の結果文（取消用に静かに出していたもの）だけを消す。エラー文は残す。
     if (this.undo && this.notice === this.undo.label) this.notice = '';
     this.undo = null;
+    const hadDetail = this.detailKey !== null;
     if (this.detailKey) this.closeDetail(false);
     const screenChanged = this.screen !== 'discover';
     this.screen = 'discover';
+    const expandedChanged = this.expandedKey !== null;
     this.expandedKey = null;
     const genreChanged = this.genre !== NO_GENRE;
     this.genre = NO_GENRE;
-    if (this.filter !== 'all') void this.changeFilter('all');
+    if (!hadDetail && !screenChanged && !expandedChanged && !genreChanged && this.filter === 'all') {
+      // 既に探すTOP（既定の状態）なら、カードを作り直さない（予告編・ポスターの演出を保つ）。取消表示だけ更新する。
+      this.renderActions();
+      this.setLive(this.notice);
+    } else if (this.filter !== 'all') void this.changeFilter('all');
     else {
       if (genreChanged) this.reshuffleDeck();
       this.render();
@@ -1558,7 +1571,21 @@ export class App {
   private get booting(): boolean {
     if (this.dbProblem) return false;
     if (this.loading) return true;
-    return this.mode === 'shared' && !this.initialSyncSettled && !(this.snap?.catalog && this.snap.order);
+    if (this.mode !== 'shared' || this.initialSyncSettled) return false;
+    // 手元の候補が無い、または見終わった（端末の古いキュー）だけなら、サーバー確認が終わるまで空表示を出さない。
+    return !(this.snap?.catalog && this.snap.order) || this.visibleQueue().length === 0;
+  }
+
+  /** #notices / #menu を1回だけ実ダイアログで開き、URLからハッシュを消す（他のハッシュは触らない）。 */
+  private dispatchHash(): void {
+    const target = this.pendingHash;
+    if (!target || this.booting || this.busy) return;
+    if (target === 'menu' && !this.dbProblem && (!this.storage || !this.snap)) return;
+    this.pendingHash = null;
+    if (location.hash === `#${target}`) history.replaceState(history.state, '', location.pathname + location.search);
+    if (document.querySelector('dialog[open]')) return;
+    if (target === 'notices') this.openInfo('notices', this.noticesButton);
+    else this.openSettings();
   }
 
   private render(): void {
@@ -1615,6 +1642,7 @@ export class App {
     this.renderNav();
     this.setLive(this.busy ? (this.live.textContent ?? '') : this.undo ? this.undo.label : this.notice);
     this.settingsButton.disabled = this.busy;
+    if (this.pendingHash && !booting) setTimeout(() => this.dispatchHash(), 0);
 
     if (fid) {
       const again = this.root.querySelector<HTMLElement>(`[data-fid="${CSS.escape(fid)}"]`);
@@ -2083,10 +2111,10 @@ export class App {
     const poster = this.posterEl(work.id, work.posterPath, work.title, 'card-poster');
     this.posterPush(work.key, poster);
     // 選択中のジャンルは3つ以上あっても必ず表示する2つに含める（先頭）。
+    // B級映画タグはジャンルが多くても必ず含める（選択中ジャンルの次）。
     const allGenres = genreLabels(work.genreIds);
-    const genres = (
-      this.genre !== NO_GENRE && allGenres.includes(this.genre) ? [this.genre, ...allGenres.filter((g) => g !== this.genre)] : allGenres
-    ).slice(0, 2);
+    const first = [this.genre, B_MOVIE_GENRE_LABEL].filter((g, i, a) => g !== NO_GENRE && allGenres.includes(g) && a.indexOf(g) === i);
+    const genres = [...first, ...allGenres.filter((g) => !first.includes(g))].slice(0, 2);
     if (genres.length) {
       poster.append(h('ul', { class: 'poster-genres', 'aria-label': 'ジャンル' }, ...genres.map((g) => h('li', { class: 'poster-genre' }, g))));
     }

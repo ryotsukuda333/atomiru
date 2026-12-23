@@ -1,13 +1,25 @@
 @font-face { font-family: 'Atomiru Sans'; src: url('/fonts/noto-sans-jp/500.woff2') format('woff2'); font-weight: 500; font-display: swap; }
 @font-face { font-family: 'Atomiru Serif'; src: url('/fonts/noto-serif-jp/700.woff2') format('woff2'); font-weight: 700; font-display: swap; }
-:root { --paper: #fff7e8; --ink: #231f1b; --muted: #6f655b; --line: #e6dac4; --accent: #bd301c; }
+:root { --paper: #fff7e8; --ink: #231f1b; --muted: #6f655b; --line: #e6dac4; --accent: #bd301c;
+  --grain:
+    radial-gradient(circle, rgb(35 31 27 / 0.05) 0.55px, transparent 0.75px) 0 0 / 5px 5px,
+    radial-gradient(circle, rgb(35 31 27 / 0.035) 0.55px, transparent 0.75px) 2px 3px / 7px 7px; }
 * { box-sizing: border-box; }
 html { background: var(--paper); color: var(--ink); -webkit-text-size-adjust: 100%; }
-body { margin: 0 auto; max-width: 640px; min-width: 320px; padding: 0 16px 40px; font: 500 15px/1.7 'Atomiru Sans', system-ui, sans-serif; }
+body { margin: 0 auto; max-width: 480px; min-width: 320px; padding: 0 16px 40px; font: 500 15px/1.7 'Atomiru Sans', system-ui, sans-serif; }
 a { color: var(--accent); }
 a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
-.tl-header { padding: 20px 0 12px; border-bottom: 1px solid var(--line); }
-.tl-logo img { display: block; height: 32px; width: auto; }
+/* TOP（src/styles.css .top 等）と同じヘッダー。 */
+.top { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 56px; margin: 0 -16px; padding: 4px 4px 4px 14px; background: var(--grain), var(--paper); background-attachment: fixed; border-bottom: 1px solid var(--accent); }
+.brand { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+.logo { margin: 0; line-height: 0; }
+.logo img { display: block; width: 140px; max-width: 100%; height: auto; aspect-ratio: 1040 / 256; }
+.logo-button { display: block; max-width: 100%; border-radius: 4px; }
+.logo-button:focus-visible, .header-button:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+.header-actions { position: relative; display: flex; flex: 0 0 auto; }
+.header-button { display: inline-grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; color: var(--ink); }
+.header-button .icon { width: 22px; height: 22px; }
+.tl-top-back { margin: 12px 0 0; }
 .tl-intro h1, .tl-detail-title { font-family: 'Atomiru Serif', serif; font-weight: 700; line-height: 1.4; }
 .tl-intro h1 { font-size: 26px; margin: 24px 0 8px; }
 .tl-intro p { margin: 0 0 6px; }

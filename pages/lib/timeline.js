@@ -100,6 +100,16 @@ export function cardHtml(item) {
   return `<li class="tl-item"><a class="tl-card" href="/timeline/${item.at}">${poster(item, 'tl-poster')}<span class="tl-body"><time class="tl-time" datetime="${esc(new Date(item.at).toISOString())}">${esc(formatJst(item.at))}</time><span class="tl-title">${esc(item.title)}</span><span class="tl-meta">${esc(meta)}</span>${item.overview ? `<span class="tl-overview">${esc(item.overview)}</span>` : ''}</span><span class="tl-arrow" aria-hidden="true">›</span></a></li>`;
 }
 
+// TOP（src/ui/icons.ts）と同じ線画アイコン。装飾なのでaria-hidden、名前はリンクのaria-label。
+const SVG_OPEN = '<svg class="icon icon-%" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">';
+const svgIcon = (name, inner) => `${SVG_OPEN.replace('%', name)}${inner}</svg>`;
+export const ICON_TIMELINE = svgIcon('timeline', '<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6L3.5 8" stroke-width="2.4"></path><path d="M3.5 3.5V8H8" stroke-width="2.4"></path><path d="M12 7.5V12l3 2" stroke-width="2.4"></path>');
+export const ICON_BELL = svgIcon('bell', '<path d="M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.75H5z"></path><path d="M10.2 20.6a1.9 1.9 0 0 0 3.6 0"></path><path d="M12 3.6v1.9"></path>');
+export const ICON_MENU = svgIcon('menu', '<path d="M4 6h16M4 12h16M4 18h16"></path>');
+
+/** TOPと同じヘッダー（ロゴ幅140・高さ56・時計/ベル/メニューの44pxリンク）。 */
+export const HEADER = `<header class="top"><div class="brand"><p class="logo"><a class="logo-button" href="/" title="探すのトップへ"><img src="/brand/atomiru.svg" alt="アトミル" width="140" height="34" decoding="async"></a></p></div><div class="header-actions"><a class="header-button" href="/timeline" aria-label="みんなのタイムライン" title="みんなのタイムライン">${ICON_TIMELINE}</a><a class="header-button" href="/#notices" aria-label="お知らせ" title="お知らせ">${ICON_BELL}</a><a class="header-button" href="/#menu" aria-label="メニュー" title="メニュー">${ICON_MENU}</a></div></header>`;
+
 function layout({ title, description, canonical, robots, body, script, saveScript }) {
   return `<!doctype html>
 <html lang="ja">
@@ -118,8 +128,9 @@ ${robots ? `<meta name="robots" content="${esc(robots)}">\n` : ''}${canonical ? 
 <link rel="stylesheet" href="/timeline.css">
 ${script ? '<script src="/timeline.js" defer></script>\n' : ''}${saveScript ? '<script type="module" src="/timeline-save.js"></script>\n' : ''}</head>
 <body>
-<header class="tl-header"><a class="tl-logo" href="/"><img src="/brand/atomiru.svg" alt="アトミル" width="120" height="32"></a></header>
+${HEADER}
 <main class="tl-main" id="main">
+<p class="tl-top-back"><a href="/">← TOPに戻る</a></p>
 ${body}
 </main>
 <footer class="tl-footer"><p>作品情報・画像: <a href="https://www.themoviedb.org/" rel="noopener">TMDB</a>。This product uses the TMDB API but is not endorsed or certified by TMDB.</p></footer>

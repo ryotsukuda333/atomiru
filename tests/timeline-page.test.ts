@@ -201,4 +201,21 @@ describe('timeline SSR', () => {
     expect(stuck).not.toContain('timeline.js');
     expect(stuck).not.toContain('tl-next');
   });
+
+  it('一覧・詳細: TOPと同じヘッダー（ロゴ140・時計/ベル/メニュー）と「TOPに戻る」', async () => {
+    const onRequest = await loadOnRequest();
+    const { env: e } = env({ items: [item()], nextBefore: null });
+    for (const path of ['/timeline', `/timeline/${AT}`]) {
+      const html = await (await onRequest({ request: req(path), env: e })).text();
+      expect(html).toContain('<header class="top">');
+      expect(html).toContain('width="140" height="34"');
+      expect(html).toContain('href="/timeline" aria-label="みんなのタイムライン"');
+      expect(html).toContain('href="/#notices" aria-label="お知らせ"');
+      expect(html).toContain('href="/#menu" aria-label="メニュー"');
+      expect(html).toContain('M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.75H5z');
+      expect(html).toContain('<a href="/">← TOPに戻る</a>');
+    }
+    const css = read('public/timeline.css');
+    expect(css).toMatch(/\.top \{ position: sticky;[^}]*min-height: 56px;[^}]*background: var\(--grain\), var\(--paper\)/); expect(css).toMatch(/body \{[^}]*max-width: 480px;/);
+  });
 });

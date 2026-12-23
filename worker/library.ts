@@ -83,6 +83,8 @@ export interface LibraryEntry {
   readonly jpServices?: readonly SoleJpService[];
   /** 映画の上映時間・監督（互換のためworkの外の兄弟）。映画以外・未確認は省略。期限は作品と同じ。 */
   readonly movieInfo?: MovieInfo;
+  /** B映画の記録にある映画だけtrue（互換のためworkの外の兄弟）。それ以外は省略。 */
+  readonly bMovie?: true;
 }
 
 /** movie_info列を追加済みかの印（schema版とは独立）。 */
@@ -139,6 +141,30 @@ export interface LibraryPage {
   readonly total: number;
   readonly items: LibraryEntry[];
   readonly nextBefore: number | null;
+  /** ランダム巡回だけ。B映画の別枠（最大LIBRARY_B_MOVIE_PAGE件・itemsと重複なし）。無ければ省略。 */
+  readonly bMovieItems?: LibraryEntry[];
+}
+
+/** 1ページに添えるB映画の最大件数。 */
+export const LIBRARY_B_MOVIE_PAGE = 8;
+
+/**
+ * B映画の記録から開始点・続き位置で決まる小さな回転窓（最大8件・itemsと重複なし）。
+ * 同じ(start, before)は同じ結果（キャッシュ共有）。不正なkeyは除く。
+ */
+export function pickBMovieKeys(keys: readonly string[], start: number, before: number | null, exclude: ReadonlySet<string>): string[] {
+  const list = [...new Set(keys.filter((k) => typeof k === 'string' && /^movie:[1-9]\d{0,15}$/.test(k)))];
+  const n = list.length;
+  if (n === 0) return [];
+  const bucket = Math.floor((start - 1) / LIBRARY_START_STEP);
+  const b = before === null ? 0 : (before % 1000003) + 1;
+  const offset = (bucket * 7919 + b * 104729) % n;
+  const out: string[] = [];
+  for (let i = 0; i < n && out.length < LIBRARY_B_MOVIE_PAGE; i++) {
+    const k = list[(offset + i) % n]!;
+    if (!exclude.has(k)) out.push(k);
+  }
+  return out;
 }
 
 export interface LibraryWriteResult {
@@ -1118,7 +1144,7 @@ export class SqliteLibrary implements LibraryPort {
    * startなし: 新しいseqから降順（試験・検証用）。startあり: rkeyの論理座標で降順に巡回
    * （rkey<startを先に、続けてrkey>=startを。全件に当たるまで重複なし）。beforeは前ページのnextBefore。
    */
-  readPage(before: number | null, now: number, start: number | null = null): LibraryPage {
+  readPage(before: number | null, now: number, start: number | null = null, bMovieKeys: readonly string[] = []): LibraryPage {
     this.init();
     const cutoff = now - LIBRARY_RETENTION_MS;
     return this.transact(() => {
@@ -1179,45 +1205,14 @@ export class SqliteLibrary implements LibraryPort {
           );
         }
       }
+      const bSet = new Set(bMovieKeys);
       const items: LibraryEntry[] = [];
       // 末尾の `"nextBefore":<最大桁>` 分も見込む。
       let bytes = utf8ByteLength(JSON.stringify({ ...head, total, items: [], nextBefore: Number.MAX_SAFE_INTEGER }));
       let lastSeq: number | null = null;
       let more = rows.length > limit;
       for (const { cur, r } of rows.slice(0, limit)) {
-        let entry: LibraryEntry | null = null;
-        try {
-          const raw = typeof r['work'] === 'string' ? (JSON.parse(r['work']) as Record<string, unknown>) : null;
-          const at = r['fetched_at'];
-          const ms = int(r['fetched_ms']);
-          if (raw !== null && typeof raw === 'object' && typeof at === 'string' && parseIsoDateTime(at) !== null && ms !== null) {
-            const { soleJpService: _s, youtubeTrailerId: legacyTrailer, ...rest } = raw;
-            const trailer = str(r['trailer']) ?? (isYoutubeTrailerId(legacyTrailer) ? legacyTrailer : null);
-            // 単社は元取得・確認とも72時間以内の確認済みだけ（古い作品は省略）。
-            const sole = str(r['sole']);
-            const soleMs = int(r['sole_ms']);
-            const fresh = sole !== null && soleMs !== null && now - ms < LIBRARY_SOLE_TTL_MS && now - soleMs < LIBRARY_SOLE_TTL_MS;
-            const dec = fresh ? decodeSoleColumn(sole) : null;
-            const w = validateLibraryWork({
-              ...rest,
-              ...(trailer !== null ? { youtubeTrailerId: trailer } : {}),
-              ...(dec?.sole != null ? { soleJpService: dec.sole } : {}),
-            });
-            // jpServicesは互換のためworkの外（兄弟）に載せる。
-            // 映画の上映時間・監督も兄弟に（期限は作品と同じ。不正・空・映画以外は省略）。
-            const mi = w !== null && w.mediaType === 'movie' ? decodeMovieInfoColumn(r['movie_info']) : null;
-            if (w !== null) {
-              entry = {
-                work: w,
-                sourceFetchedAt: at,
-                ...(dec?.services ? { jpServices: dec.services } : {}),
-                ...(mi !== null ? { movieInfo: mi } : {}),
-              };
-            }
-          }
-        } catch {
-          entry = null;
-        }
+        const entry = this.rowEntry(r, now, bSet);
         if (entry !== null) {
           const add = utf8ByteLength(JSON.stringify(entry)) + 1;
           if (bytes + add > LIBRARY_MAX_PAGE_BYTES || bytes + add > MAX_CATALOG_BYTES) {
@@ -1229,8 +1224,70 @@ export class SqliteLibrary implements LibraryPort {
         }
         lastSeq = cur; // 壊れた行も飛ばして続きへ進む
       }
-      return { ...head, total, items, nextBefore: more && lastSeq !== null ? lastSeq : null };
+      const page: LibraryPage = { ...head, total, items, nextBefore: more && lastSeq !== null ? lastSeq : null };
+      // ランダム巡回だけ、B映画を最大8件まで別枠で添える（通常の続き位置・件数は変えない）。
+      if (start === null || bMovieKeys.length === 0) return page;
+      const pick = pickBMovieKeys(bMovieKeys, start, before, new Set(items.map((e) => e.work.key)));
+      if (pick.length === 0) return page;
+      // wkeyの一意索引でIN 1回だけ（全走査しない）。期限切れは除く。
+      const found = new Map<string, Record<string, unknown>>();
+      for (const r of this.sql
+        .exec(`SELECT wkey, ${cols} FROM ${LIBRARY_TABLE} WHERE wkey IN (${pick.map(() => '?').join(', ')}) AND fetched_ms > ?`, ...pick, cutoff)
+        .toArray()) {
+        const k = str(r['wkey']);
+        if (k !== null) found.set(k, r);
+      }
+      const extra: LibraryEntry[] = [];
+      // `,"bMovieItems":[]` の分を見込む。
+      bytes += utf8ByteLength(',"bMovieItems":[]');
+      const seen = new Set(items.map((e) => e.work.key));
+      for (const k of pick) {
+        const r = found.get(k);
+        const e = r === undefined ? null : this.rowEntry(r, now, bSet);
+        if (e === null || e.work.key !== k || seen.has(e.work.key)) continue;
+        const add = utf8ByteLength(JSON.stringify(e)) + 1;
+        if (bytes + add > LIBRARY_MAX_PAGE_BYTES || bytes + add > MAX_CATALOG_BYTES) break;
+        bytes += add;
+        seen.add(e.work.key);
+        extra.push(e);
+      }
+      return extra.length > 0 ? { ...page, bMovieItems: extra } : page;
     });
+  }
+
+  /** 1行を検証済みの項目へ（壊れた行はnull）。B映画の記録にある映画は兄弟にbMovie:true。 */
+  private rowEntry(r: Record<string, unknown>, now: number, bSet: ReadonlySet<string>): LibraryEntry | null {
+    try {
+      const raw = typeof r['work'] === 'string' ? (JSON.parse(r['work']) as Record<string, unknown>) : null;
+      const at = r['fetched_at'];
+      const ms = int(r['fetched_ms']);
+      if (raw === null || typeof raw !== 'object' || typeof at !== 'string' || parseIsoDateTime(at) === null || ms === null) return null;
+      const { soleJpService: _s, youtubeTrailerId: legacyTrailer, ...rest } = raw;
+      const trailer = str(r['trailer']) ?? (isYoutubeTrailerId(legacyTrailer) ? legacyTrailer : null);
+      // 単社は元取得・確認とも72時間以内の確認済みだけ（古い作品は省略）。
+      const sole = str(r['sole']);
+      const soleMs = int(r['sole_ms']);
+      const fresh = sole !== null && soleMs !== null && now - ms < LIBRARY_SOLE_TTL_MS && now - soleMs < LIBRARY_SOLE_TTL_MS;
+      const dec = fresh ? decodeSoleColumn(sole) : null;
+      const w = validateLibraryWork({
+        ...rest,
+        ...(trailer !== null ? { youtubeTrailerId: trailer } : {}),
+        ...(dec?.sole != null ? { soleJpService: dec.sole } : {}),
+      });
+      if (w === null) return null;
+      // jpServicesは互換のためworkの外（兄弟）に載せる。
+      // 映画の上映時間・監督も兄弟に（期限は作品と同じ。不正・空・映画以外は省略）。
+      const mi = w.mediaType === 'movie' ? decodeMovieInfoColumn(r['movie_info']) : null;
+      return {
+        work: w,
+        sourceFetchedAt: at,
+        ...(dec?.services ? { jpServices: dec.services } : {}),
+        ...(mi !== null ? { movieInfo: mi } : {}),
+        ...(w.mediaType === 'movie' && bSet.has(w.key) ? { bMovie: true as const } : {}),
+      };
+    } catch {
+      return null;
+    }
   }
 }
 
