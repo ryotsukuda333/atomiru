@@ -2077,43 +2077,6 @@ dialog.remove-confirm {
   text-overflow: ellipsis;
 }
 
-/* みんなのタイムラインへの自動公開の告知（sharedの探すだけ）。カード上の小さな1行で、カードやボタンに重ねない。
-   1行分（1rem）をチケットの高さ計算から差し引き、自動追加の状態と並ぶ時は両方分を引く。 */
-.discover:has(.timeline-notice) {
-  --chrome-extra: 1rem;
-}
-.discover:has(.timeline-notice):has(.refill-status:not(:empty)) {
-  --chrome-extra: 2.25rem;
-}
-.timeline-notice {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0 6px;
-  margin: -4px 0 4px;
-  min-width: 0;
-  font-size: 0.6875rem;
-  line-height: 1rem;
-  color: var(--ink-2);
-}
-.timeline-notice-more {
-  /* 見た目は文字リンク程度、押せる範囲は上下左右に広げる（行の高さは変えない）。 */
-  position: relative;
-  padding: 0;
-  border: 0;
-  background: none;
-  font: inherit;
-  color: inherit;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  cursor: pointer;
-}
-.timeline-notice-more::after {
-  content: '';
-  position: absolute;
-  inset: -6px -8px;
-}
-
 /* ---------- 下部ナビ（フィルム＝探す、しおり＝あとで観る。選択中は朱の下線） ---------- */
 .tabs {
   display: grid;
@@ -3168,10 +3131,6 @@ dialog.draw::backdrop {
 
   /* 縦flexでは自動追加の状態（1 0 100%）が余白を食い、予告前後でカード上端が跳ねる。必要な高さだけにし、残りはカードへ。 */
   #app.discover-fit .discover > .refill-status {
-    flex: 0 0 auto;
-  }
-
-  #app.discover-fit .discover > .timeline-notice {
     flex: 0 0 auto;
   }
 

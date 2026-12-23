@@ -162,6 +162,7 @@ describe('JavaScript実行前の本文', () => {
   it('#app内の通常の段落に、対象・使い方・保存・配信確認の説明があり、案内の「アトミルとは」と同じ文', () => {
     expect(about).toMatch(/<h2 id="boot-about-title">アトミルとは<\/h2>/);
     expect([...about.matchAll(/<p>([^<]+)<\/p>/g)].map((m) => m[1])).toEqual([...ABOUT_PARAGRAPHS]);
+    expect(about).not.toContain('タイムライン');
     for (const w of [
       'Netflix・Prime Video・U-NEXT・Hulu・ABEMAのいずれか', '映画・ドラマ・アニメ', '画像', '1作ずつ', '右へスワイプ', '左へスワイプ',
       'あとで観る', 'ログインは不要', 'この端末のブラウザー内だけに保存', '各配信サービスで確認', '非公式',

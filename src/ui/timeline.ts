@@ -40,16 +40,6 @@ export function timelineLink(): HTMLAnchorElement {
   ) as HTMLAnchorElement;
 }
 
-/** 探す画面のカード上に常に出す短い告知（保存の前に目に入る位置。操作は妨げない）。幅320pxでも1行に収まる長さ。 */
-export const TIMELINE_NOTICE = '保存した作品は匿名でタイムラインに公開';
-
 /** 設定・データ管理などで使う詳しい説明。 */
 export const TIMELINE_NOTE =
   '探すで新しく「あとで観る」に保存した作品の作品IDとサーバーの受信時刻は、自動で匿名のまま「みんなのタイムライン」に公開されます（参加・不参加の設定はありません）。名前やアカウント、スキップ、履歴、バックアップからの取り込みは送らず、端末間の同期もしません。リストから外したり端末の記録を消したりしても、すでに公開された匿名の記録は消えません。';
-
-/** 探す画面の告知行。小さな1行で、詳細はプライバシーポリシーを開く。スワイプやボタン操作は遮らない。 */
-export function timelineNotice(openDetails: (opener: HTMLElement) => void): HTMLElement {
-  const more = h('button', { type: 'button', class: 'timeline-notice-more', 'data-fid': 'timeline-notice-more' }, '詳しく') as HTMLButtonElement;
-  more.addEventListener('click', () => openDetails(more));
-  return h('p', { class: 'timeline-notice', 'data-fid': 'timeline-notice' }, h('span', { class: 'timeline-notice-text' }, TIMELINE_NOTICE), more);
-}

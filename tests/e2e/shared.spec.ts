@@ -352,15 +352,10 @@ test('shared: ジャンルのみ・種類との積・解除で件数と札が一
     const dock = await page.locator('.dock').boundingBox();
     expect(card!.y + card!.height, 'チケット下端<=操作帯上端').toBeLessThanOrEqual(dock!.y);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), '横はみ出し').toBe(true);
-    // 自動の匿名公開の告知: カードの上に1行（約1rem）で見え、カードに重ならない（操作ボタンが隠れるスマホでも見える）。
-    const notice = page.locator('section.discover [data-fid="timeline-notice"]');
-    await expect(notice).toBeVisible();
-    await expect(notice).toContainText('匿名');
-    await expect(notice).toContainText('タイムラインに公開');
-    await expect(notice).not.toContainText('7日');
-    const nb = (await notice.boundingBox())!;
-    expect(nb.height, '告知は1行').toBeLessThanOrEqual(20);
-    expect(nb.y + nb.height, '告知はカードより上').toBeLessThanOrEqual(card!.y);
+    // 探す画面のタイムライン告知・「詳しく」は撤去済み（再発防止）。
+    await expect(page.locator('section.discover [data-fid="timeline-notice"]')).toHaveCount(0);
+    await expect(page.locator('section.discover [data-fid="timeline-notice-more"]')).toHaveCount(0);
+    await expect(page.locator('section.discover .timeline-notice')).toHaveCount(0);
   }
 
   // 種類との積。

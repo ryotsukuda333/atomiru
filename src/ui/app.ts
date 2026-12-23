@@ -21,7 +21,7 @@ import {
   type WorkKey,
 } from '../domain/index';
 import { makeDemoCatalog } from '../demo/catalog';
-import { postTimelineEvent, shouldPostTimeline, timelineLink, timelineNotice } from './timeline';
+import { postTimelineEvent, shouldPostTimeline, timelineLink } from './timeline';
 import {
   MAX_DECISIONS,
   isStorageError,
@@ -1709,8 +1709,6 @@ export class App {
       return sec;
     }
     sec.append(this.filterGroup('discover-filter'));
-    // sharedでは保存前に必ず目に入るよう、カードの上に小さな1行で自動公開を告知する（操作は遮らない）。
-    if (this.mode === 'shared') sec.append(timelineNotice((opener) => this.openInfo('privacy', opener)));
     if (refill) sec.append(refill);
     if (this.library) {
       this.renderLibraryStatus();

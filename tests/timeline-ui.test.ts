@@ -4,7 +4,6 @@ import * as timeline from '../src/ui/timeline';
 import {
   TIMELINE_API,
   TIMELINE_NOTE,
-  TIMELINE_NOTICE,
   postTimelineEvent,
   shouldPostTimeline,
   timelineLink,
@@ -42,41 +41,29 @@ describe('参加設定はない（全員自動・匿名）', () => {
   });
 });
 
-describe('探す画面の告知', () => {
-  it('短い1行で匿名の公開を伝える（期限は書かない）', () => {
-    for (const w of ['保存した作品', '匿名', 'タイムライン', '公開']) expect(TIMELINE_NOTICE).toContain(w);
-    expect(TIMELINE_NOTICE).not.toMatch(/7日/);
-    // 幅320pxの画面でも「詳しく」と並んで1行に収まる長さ。
-    expect([...TIMELINE_NOTICE].length).toBeLessThanOrEqual(25);
-  });
-
-  it('sharedだけ、フィルターの直後・カードより前に毎回描く（初回だけ・閉じるボタンなし）', () => {
-    const src = read('src/ui/app.ts');
-    const start = src.indexOf('private renderDiscover(');
-    const end = src.indexOf('\n  }\n', start);
-    const fn = src.slice(start, end);
-    const filter = fn.indexOf("sec.append(this.filterGroup('discover-filter'));");
-    const notice = fn.indexOf("if (this.mode === 'shared') sec.append(timelineNotice(");
-    const card = fn.indexOf('sec.append(this.renderCard(work));');
-    const actions = fn.indexOf('sec.append(this.actions);');
-    expect(filter).toBeGreaterThan(-1);
-    expect(notice).toBeGreaterThan(filter);
-    expect(card).toBeGreaterThan(notice);
-    // 操作ボタン（スマホで隠れることがある）の中には置かない。
-    expect(actions).toBeGreaterThan(card);
+describe('探す画面の告知は出さない（恒久的に撤去）', () => {
+  it('告知・「詳しく」の部品と定数を持たない', () => {
+    const names = Object.keys(timeline);
+    for (const gone of ['TIMELINE_NOTICE', 'timelineNotice']) expect(names).not.toContain(gone);
     const tl = read('src/ui/timeline.ts');
-    expect(tl).not.toMatch(/dismiss|閉じる|localStorage/);
+    expect(tl).not.toMatch(/timeline-notice|詳しく/);
   });
 
-  it('CSSは小さな1行で、操作を遮らずカード高さの計算に含める', () => {
-    const css = read('src/styles.css');
-    expect(css).toMatch(/\.timeline-notice \{[^}]*font-size: 0\.6875rem;/s);
-    // 省略（…）で肝心の「公開」が隠れないようにする（極端に狭い時は折り返す）。
-    expect(css).not.toMatch(/\.timeline-notice[^{]*\{[^}]*text-overflow/);
-    expect(css).toMatch(/\.discover:has\(\.timeline-notice\) \{\s*--chrome-extra: 1rem;/);
-    expect(css).toMatch(/\.discover:has\(\.timeline-notice\):has\(\.refill-status:not\(:empty\)\) \{\s*--chrome-extra: 2\.25rem;/);
-    // 告知の行そのものは通常フロー（カードに重ねない）。
-    expect(css).not.toMatch(/\.timeline-notice \{[^}]*position:/);
+  it('探す画面に告知を描かない', () => {
+    const src = read('src/ui/app.ts');
+    expect(src).not.toMatch(/timelineNotice|timeline-notice/);
+    const start = src.indexOf('private renderDiscover(');
+    const fn = src.slice(start, src.indexOf('\n  }\n', start));
+    expect(fn).toContain("sec.append(this.filterGroup('discover-filter'));");
+    expect(fn).not.toMatch(/timeline/i);
+  });
+
+  it('CSSに告知のスタイルや高さ補正（--chrome-extra）を残さない', () => {
+    expect(read('src/styles.css')).not.toMatch(/timeline-notice/);
+  });
+
+  it('ポリシーは探す画面の表示に言及しない', () => {
+    expect(read('src/ui/info.ts')).not.toMatch(/カードの上にもこのことを表示/);
   });
 });
 
