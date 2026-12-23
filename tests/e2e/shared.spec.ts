@@ -352,6 +352,14 @@ test('shared: ジャンルのみ・種類との積・解除で件数と札が一
     const dock = await page.locator('.dock').boundingBox();
     expect(card!.y + card!.height, 'チケット下端<=操作帯上端').toBeLessThanOrEqual(dock!.y);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), '横はみ出し').toBe(true);
+    // 自動の匿名公開の告知: カードの上に1行（約1rem）で見え、カードに重ならない（操作ボタンが隠れるスマホでも見える）。
+    const notice = page.locator('section.discover [data-fid="timeline-notice"]');
+    await expect(notice).toBeVisible();
+    await expect(notice).toContainText('匿名');
+    await expect(notice).toContainText('最大7日間公開');
+    const nb = (await notice.boundingBox())!;
+    expect(nb.height, '告知は1行').toBeLessThanOrEqual(20);
+    expect(nb.y + nb.height, '告知はカードより上').toBeLessThanOrEqual(card!.y);
   }
 
   // 種類との積。
@@ -471,7 +479,8 @@ test('shared: ヘッダーはアトミル＋お知らせ＋メニューの1行�
   await expect(settingsBtn.locator('svg.icon-menu')).toHaveCount(1);
   await expect(header.locator('.icon-gear')).toHaveCount(0);
   // 見出しはテキストの無いロゴ画像（名称はalt）。読み上げ名で確認する。
-  await expect(header.getByRole('heading', { level: 1 })).toHaveAccessibleName('アトミル');
+  await expect(header.getByRole('heading', { level: 1 })).toHaveAccessibleName('アトミル ｜映画・ドラマ・アニメを画像で探す');
+  await expect(header.locator('[data-fid="timeline"]')).toHaveAttribute('href', '/timeline');
   await expect(noticesBtn).toBeVisible();
   await expect(settingsBtn).toBeVisible();
   await expect(header).not.toContainText('開発用');
@@ -505,15 +514,16 @@ test('shared: ヘッダーはアトミル＋お知らせ＋メニューの1行�
   await expect(notices).toBeVisible();
   await expect(infoTitle(page)).toBeFocused();
   const items = notices.locator('.notice');
-  // お知らせは「アクセス解析」「予告編の自動再生」「リリースしました」の3件（新しい順、同日は予告編が先）。
-  await expect(items).toHaveCount(3);
-  await expect(items.locator('.notice-title')).toHaveText(['アクセス解析（Google Analytics）を追加しました', '予告編の自動再生を追加しました', 'アトミルをリリースしました']);
-  await expect(items.nth(0).locator('time')).toHaveAttribute('datetime', '2026-12-21');
-  for (let i = 1; i < 3; i++) {
+  // お知らせは「タイムライン」「アクセス解析」「予告編の自動再生」「リリースしました」の4件（新しい順、同日は予告編が先）。
+  await expect(items).toHaveCount(4);
+  await expect(items.locator('.notice-title')).toHaveText(['「みんなのタイムライン」を始めました', 'アクセス解析（Google Analytics）を追加しました', '予告編の自動再生を追加しました', 'アトミルをリリースしました']);
+  await expect(items.nth(0).locator('time')).toHaveAttribute('datetime', '2026-12-23');
+  await expect(items.nth(1).locator('time')).toHaveAttribute('datetime', '2026-12-21');
+  for (let i = 2; i < 4; i++) {
     await expect(items.nth(i).locator('time')).toHaveAttribute('datetime', '2026-12-20');
     await expect(items.nth(i).locator('.notice-date')).toHaveText('2026/12/20');
   }
-  const trailerNotice = items.nth(1);
+  const trailerNotice = items.nth(2);
   for (const t of [
     '一部の作品では、カードを表示して3秒後にYouTubeの予告編を音声なしで自動再生します。',
     '初期設定ではオン',
@@ -525,8 +535,8 @@ test('shared: ヘッダーはアトミル＋お知らせ＋メニューの1行�
   ]) {
     await expect(trailerNotice).toContainText(t);
   }
-  await expect(items.nth(2)).toContainText('スワイプ');
-  await expect(items.nth(2)).toContainText('ブラウザー内だけに保存');
+  await expect(items.nth(3)).toContainText('スワイプ');
+  await expect(items.nth(3)).toContainText('ブラウザー内だけに保存');
   // 最初のページには「戻る」を出さない（閉じるだけ）。
   await expect(notices.getByRole('button', { name: /戻る$/ })).toBeHidden();
   await expectDialogScrollable(notices, 'お知らせ');

@@ -24,9 +24,11 @@ function zIndex(body: string): number {
 }
 
 describe('お知らせ（本番公開）', () => {
-  it('お知らせは2026-12-21のアクセス解析と、2026-12-20の予告編設定・リリースの3件だけ（予告編がリリースより先）', () => {
+  it('お知らせは2026-12-23のタイムライン、2026-12-21のアクセス解析と、2026-12-20の予告編設定・リリースの4件だけ（予告編がリリースより先）', () => {
     const block = infoSource.match(/export const NOTICES: readonly Notice\[\] = \[([\s\S]*?)\n\];/)![1]!;
-    expect(block.match(/\bdate:/g)).toHaveLength(3);
+    expect(block.match(/\bdate:/g)).toHaveLength(4);
+    expect(block).toMatch(/date: '2026-12-23',\n\s*title: '「みんなのタイムライン」を始めました'/);
+    expect(block).toMatch(/自動で名前を付けずに「みんなのタイムライン」に最大7日間公開されます。参加・不参加を選ぶ設定はありません。/);
     expect(block).toMatch(/date: '2026-12-21',\n\s*title: 'アクセス解析（Google Analytics）を追加しました'/);
     expect(block.match(/date: '2026-12-20'/g)).toHaveLength(2);
     expect(block).toContain("title: 'アトミルをリリースしました'");

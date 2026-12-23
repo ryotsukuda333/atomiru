@@ -14,7 +14,7 @@ import { MAX_DECISIONS, isStorageError, type MiruStorage, type Snapshot } from '
 import { isTrailerMode, type TrailerMode } from './action-pref';
 import { h } from './dom';
 import { INFO_PAGE_TITLES, type InfoPage } from './info';
-import { TIMELINE_PREF_NOTE } from './timeline';
+import { TIMELINE_NOTE } from './timeline';
 
 export interface SettingsContext {
   readonly opener: HTMLElement;
@@ -37,8 +37,8 @@ export interface SettingsContext {
   readonly posterZoom?: { readonly get: () => boolean; readonly set: (on: boolean) => void };
   /** YouTube予告編の自動再生モード（未指定なら項目を出さない）。拡大設定とは独立。 */
   readonly trailerMode?: { readonly get: () => TrailerMode; readonly set: (mode: TrailerMode) => void };
-  /** みんなのタイムラインへの参加（sharedだけ。既定オフ）。setは端末に保存できたらtrue。 */
-  readonly timeline?: { readonly get: () => boolean; readonly set: (on: boolean) => boolean } | undefined;
+  /** みんなのタイムラインの自動公開の説明を出すか（sharedだけ。切替はない）。 */
+  readonly timeline?: boolean;
 }
 
 /** 設定画面に出す作品数。探すTOPから移した件数表示の元データ。 */
@@ -161,29 +161,12 @@ function trailerModePref(ctx: SettingsContext): HTMLElement | null {
   );
 }
 
-/** みんなのタイムラインへの参加（任意・既定オフ）。オンは端末に保存できた時だけ有効。 */
-function timelinePref(ctx: SettingsContext): HTMLElement | null {
-  const pref = ctx.timeline;
-  if (!pref) return null;
-  const input = h('input', { type: 'checkbox', id: 'timeline-optin', 'aria-describedby': 'timeline-optin-note' }) as HTMLInputElement;
-  input.checked = pref.get();
-  const result = h('p', { class: 'note', role: 'status', 'data-fid': 'timeline-optin-status' });
-  input.addEventListener('change', () => {
-    const on = input.checked;
-    const saved = pref.set(on);
-    if (on && !saved) {
-      input.checked = false;
-      result.textContent = 'この端末に設定を保存できなかったため、参加しませんでした。作品IDは送りません。';
-    } else if (!on && !saved) {
-      result.textContent = 'このページでは送るのを止めました。ただし端末に保存できなかったため、次回開いた時に参加中に戻る場合があります。';
-    } else {
-      result.textContent = on ? '参加しました。これから「あとで観る」に保存した作品だけを送ります。' : '参加をやめました。これからは送りません。';
-    }
-  });
-  return h('div', { class: 'settings-pref', 'data-fid': 'timeline-pref' },
-    h('label', { for: 'timeline-optin', class: 'settings-check' }, input, h('span', {}, 'みんなのタイムラインに参加する')),
-    h('p', { class: 'note', id: 'timeline-optin-note' }, TIMELINE_PREF_NOTE),
-    result,
+/** みんなのタイムラインの説明（sharedだけ。全員自動の匿名公開で、切替・同意の項目はない）。 */
+function timelineInfo(ctx: SettingsContext): HTMLElement | null {
+  if (!ctx.timeline) return null;
+  return h('div', { class: 'settings-pref', 'data-fid': 'timeline-info' },
+    h('h4', { class: 'prefs-sub' }, 'みんなのタイムライン'),
+    h('p', { class: 'note' }, TIMELINE_NOTE),
   );
 }
 
@@ -454,7 +437,7 @@ export function openSettings(ctx: SettingsContext): void {
     posterZoomPref(ctx),
     trailerModePref(ctx),
     h('p', { class: 'note prefs-saved' }, '表示の設定はこの端末のブラウザーに保存します。'),
-    timelinePref(ctx),
+    timelineInfo(ctx),
     analyticsPref(),
   );
   const backBtn = h('button', { type: 'button', class: 'btn data-back', 'data-dlock': true }, '← メニューに戻る');
@@ -462,7 +445,8 @@ export function openSettings(ctx: SettingsContext): void {
   const dataScreen = h('section', { class: 'data-screen', 'data-screen': 'data', 'aria-labelledby': 'data-title', hidden: true },
     backBtn,
     dataTitle,
-    h('p', {}, 'ここで管理する記録（あなたのリスト）はこのブラウザー内だけに保存されます。ログイン・同期はありません。ブラウザーのデータを消すとこの記録も消えます。「みんなのタイムライン」に公開した匿名の記録はこれとは別に保存され、ブラウザーのデータを消しても消えません。'),
+    h('p', {}, 'ここで管理する記録（あなたのリスト）はこのブラウザー内だけに保存されます。ログイン・同期はありません。ブラウザーのデータを消すとこの記録も消えます。'
+      + (ctx.timeline ? '探すで新しく「あとで観る」に保存した作品は自動で匿名のまま「みんなのタイムライン」に最大7日間公開され、その記録はこれとは別に保存されるため、リストから外したりブラウザーのデータを消したりしても消えません。' : '')),
     countsLine,
     h('div', { class: 'stack' },
       exportBtn,

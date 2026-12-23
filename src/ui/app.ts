@@ -21,7 +21,7 @@ import {
   type WorkKey,
 } from '../domain/index';
 import { makeDemoCatalog } from '../demo/catalog';
-import { postTimelineEvent, readTimelinePref, shouldPostTimeline, timelineLink, writeTimelinePref } from './timeline';
+import { postTimelineEvent, shouldPostTimeline, timelineLink, timelineNotice } from './timeline';
 import {
   MAX_DECISIONS,
   isStorageError,
@@ -182,8 +182,6 @@ export class App {
   private sync: CatalogSync | null = null;
   /** sharedモード: 直近の確認が失敗したか（有効な旧版は維持して表示する）。 */
   private sharedFailed = false;
-  /** みんなのタイムラインへの参加（既定オフ。この端末に'1'を保存できた時だけ）。 */
-  private timelineOn = false;
   /** sharedモード: 有効な候補が無く/api/catalogが503（準備中の可能性）。自動再確認はしない。 */
   private sharedPreparing = false;
   /** 起動時の共通キャッシュ確認が終わったか（終わるまで自動追加しない）。 */
@@ -235,7 +233,6 @@ export class App {
   ) {
     this.mode = options.mode ?? 'demo';
     this.fetchPort = options.fetch ?? ((input, init) => fetch(input, init));
-    this.timelineOn = this.mode === 'shared' && readTimelinePref(defaultPrefStorage());
     this.localNotesEnabled = options.localNotes === true;
     // 初回案内の終了（時間切れ・入力）で予告編の3秒待機を自動で始める。
     this.firstHint = new FirstSwipeHint({ mode: this.mode, onDone: () => this.trailer.evaluate() });
@@ -1118,8 +1115,8 @@ export class App {
       // 下敷きで既に次のカードを見せた場合は入場アニメーションを重ねない（ちらつき防止）。
       this.enterNext = peek === null;
       this.announce(label);
-      // 参加中（この端末に保存済みの同意）で、sharedの新しい「あとで観る」だけを送りっぱなしで記録する。
-      if (shouldPostTimeline({ mode: this.mode, status, enabled: this.timelineOn && readTimelinePref(defaultPrefStorage()) })) {
+      // sharedの探すで新しく「あとで観る」に保存できた時だけ、匿名で送りっぱなしにする（全員自動・設定なし）。
+      if (shouldPostTimeline({ mode: this.mode, status })) {
         postTimelineEvent(this.fetchPort, key);
       }
       this.refill?.noteUserProgress();
@@ -1485,17 +1482,7 @@ export class App {
         get: () => this.trailerMode,
         set: (mode) => this.setTrailerMode(mode),
       },
-      timeline: this.mode === 'shared'
-        ? {
-            get: () => this.timelineOn && readTimelinePref(defaultPrefStorage()),
-            set: (on) => {
-              // オンは保存できた時だけ有効。オフはこのページでは保存の成否に関わらず止める。
-              const saved = writeTimelinePref(defaultPrefStorage(), on);
-              this.timelineOn = on && saved;
-              return saved;
-            },
-          }
-        : undefined,
+      timeline: this.mode === 'shared',
     });
     this.addSettingsContact();
   }
@@ -1722,6 +1709,8 @@ export class App {
       return sec;
     }
     sec.append(this.filterGroup('discover-filter'));
+    // sharedでは保存前に必ず目に入るよう、カードの上に小さな1行で自動公開を告知する（操作は遮らない）。
+    if (this.mode === 'shared') sec.append(timelineNotice((opener) => this.openInfo('privacy', opener)));
     if (refill) sec.append(refill);
     if (this.library) {
       this.renderLibraryStatus();

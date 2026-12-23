@@ -103,7 +103,7 @@ ${body}
 </html>`;
 }
 
-const INTRO = `<section class="tl-intro" aria-labelledby="tl-h1"><h1 id="tl-h1">みんなのタイムライン</h1><p>みんなが「あとで観る」に加えた作品を、新しい順に紹介します。</p><p class="tl-note">直近7日間の記録です。参加はトップのメニュー → 設定から。</p></section>`;
+const INTRO = `<section class="tl-intro" aria-labelledby="tl-h1"><h1 id="tl-h1">みんなのタイムライン</h1><p>みんなが「あとで観る」に加えた作品を、新しい順に紹介します。</p><p class="tl-note">アトミルの探すで新しく「あとで観る」に保存された作品が、自動で匿名のまま最大7日間ここに公開されます（参加・不参加の設定はありません）。名前やアカウントは表示しません。リストから外しても公開は取り消されません。</p></section>`;
 
 function html(body, status, extra = {}) {
   return { body, status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...extra } };
@@ -136,7 +136,7 @@ async function listPage(env, origin, url) {
   return html(
     layout({
       title: 'みんなのタイムライン | アトミル',
-      description: '誰かが「あとで観る」に加えた映画・ドラマを新しい順に。直近7日間のみんなのタイムライン。',
+      description: 'アトミルで誰かが「あとで観る」に加えた映画・ドラマ・アニメを新しい順に匿名で紹介。直近7日間のみんなのタイムライン。',
       canonical,
       robots,
       body: INTRO + list,

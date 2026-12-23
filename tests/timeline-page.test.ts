@@ -41,7 +41,10 @@ describe('timeline SSR', () => {
     const html = await res.text();
     expect(html).toContain('みんなのタイムライン');
     expect(html).toContain('みんなが「あとで観る」に加えた作品を、新しい順に紹介します。');
-    expect(html).toContain('直近7日間の記録です。参加はトップのメニュー → 設定から。');
+    // 参加は全員自動（設定はない）。匿名・最大7日・リストから外しても取り消されないことを明記する。
+    expect(html).not.toContain('設定から');
+    expect(html).toMatch(/自動で匿名のまま最大7日間ここに公開されます（参加・不参加の設定はありません）/);
+    expect(html).toContain('リストから外しても公開は取り消されません');
     expect(html).toContain('2026年12月23日 14:07');
     expect(html).toContain('https://image.tmdb.org/t/p/w342/abc123.jpg');
     expect(html).toContain('tl-noposter');
