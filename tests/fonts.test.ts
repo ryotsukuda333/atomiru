@@ -72,7 +72,7 @@ describe('固定書体', () => {
 
   it('ヘッダーのAaと設定の書体選択は無い。ロゴはSVG画像のまま', () => {
     expect(appSource).not.toMatch(/fontTrial|font-trial|書体を試す|'Aa'/);
-    expect(appSource).toContain("h('div', { class: 'header-actions' }, this.noticesButton, this.settingsButton)");
+    expect(appSource).toContain("h('div', { class: 'header-actions' }, this.mode === 'shared' ? timelineLink() : null, this.noticesButton, this.settingsButton)");
     expect(appSource).toContain("h('img', { src: '/brand/atomiru.svg', alt: 'アトミル'");
     expect(settingsSource).not.toMatch(/fontPicker|display-title|書体/);
   });

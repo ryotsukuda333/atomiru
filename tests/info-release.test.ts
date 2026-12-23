@@ -142,11 +142,11 @@ describe('ナビゲーション: ロゴで探すTOP・メニュー・データ�
 });
 
 describe('「アトミルとは」はメニューから既存の案内dialogで開く（T117）', () => {
-  it('メニューの案内項目の先頭に「アトミルとは」。上部のアイコンは増やさない', () => {
+  it('メニューの案内項目の先頭に「アトミルとは」。上部はsharedのタイムラインリンク・お知らせ・設定だけ', () => {
     expect(settingsSource).toContain("const INFO_PAGES: readonly InfoPage[] = ['about', 'notices', 'credits', 'terms', 'privacy'];");
     expect(infoSource).toContain("about: 'アトミルとは',");
     const header = appSource.slice(appSource.indexOf("'header',"), appSource.indexOf('this.view,'));
-    expect(header).toContain("h('div', { class: 'header-actions' }, this.noticesButton, this.settingsButton)");
+    expect(header).toContain("h('div', { class: 'header-actions' }, this.mode === 'shared' ? timelineLink() : null, this.noticesButton, this.settingsButton)");
     expect(header.match(/'header-button'/g) ?? []).toHaveLength(0);
     expect(appSource.match(/class: 'header-button'/g)).toHaveLength(2);
   });

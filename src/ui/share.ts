@@ -12,7 +12,7 @@ export const SHARE_TITLE_MAX = 60;
 
 export const SITE_TITLE = 'アトミル｜次に観る一本を、スワイプで。';
 export const SITE_DESCRIPTION =
-  '日本のNetflix・Prime Video・U-NEXT・Hulu・ABEMAのいずれかで観られるかもしれない作品をカードで表示。右へスワイプで「あとで観る」、左でスキップ。記録は端末内だけに保存する非公式サービスです。';
+  '日本のNetflix・Prime Video・U-NEXT・Hulu・ABEMAのいずれかで観られるかもしれない作品をカードで表示。右へスワイプで「あとで観る」、左でスキップ。記録は初期設定では端末内だけに保存する非公式サービスです。';
 export const SHARE_IMAGE_PATH = '/brand/atomiru-share.png';
 export const SHARE_IMAGE_WIDTH = 1774;
 export const SHARE_IMAGE_HEIGHT = 887;

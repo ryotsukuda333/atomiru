@@ -159,10 +159,10 @@ describe('robots.txt・sitemap.xml', () => {
     expect(robots).not.toMatch(/^\s*Disallow:/im);
   });
 
-  it('sitemap.xmlはトップ https://atomiru.pages.dev/ だけ', () => {
+  it('sitemap.xmlはトップと /timeline だけ（個別の記録ページは含めない）', () => {
     expect(sitemap.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
     expect(sitemap).toContain('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">');
     const locs = [...sitemap.matchAll(/<loc>([^<]*)<\/loc>/g)].map((m) => m[1]);
-    expect(locs).toEqual([PROD]);
+    expect(locs).toEqual([PROD, `${PROD}timeline`]);
   });
 });

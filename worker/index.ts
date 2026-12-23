@@ -19,6 +19,15 @@ import { readCatalog } from './read-catalog';
 import { handleSharePage } from './share-page';
 import { toJstDate } from '../src/domain/time';
 import { isRefillFilter, parseRefillGenre } from './refill';
+import {
+  TIMELINE_BEFORE_HEADER,
+  TIMELINE_KEY_HEADER,
+  TIMELINE_PAGE_PATH,
+  TIMELINE_POST_MAX_BYTES,
+  TIMELINE_POST_PATH,
+  parseTimelineBody,
+  parseTimelineQuery,
+} from './timeline';
 
 export { CatalogCoordinatorObject } from './durable-object';
 
@@ -160,13 +169,13 @@ export function libraryCacheKey(origin: string, version: string, start: number, 
 }
 
 /** 正常200・TTL内のキャッシュ本文だけ返す。例外・不正・期限切れはnull（DO経由へ）。 */
-async function readLibraryCache(cache: CachePort, key: Request, now: number): Promise<string | null> {
+async function readLibraryCache(cache: CachePort, key: Request, now: number, ttlSec: number = LIBRARY_CACHE_TTL_SEC): Promise<string | null> {
   try {
     const hit = await cache.match(key);
     if (hit === undefined) return null;
     const at = Number(hit.headers.get(LIBRARY_CACHED_AT_HEADER));
     const age = now - at;
-    if (hit.status !== 200 || !Number.isSafeInteger(at) || !(age >= 0 && age < LIBRARY_CACHE_TTL_SEC * 1000)) {
+    if (hit.status !== 200 || !Number.isSafeInteger(at) || !(age >= 0 && age < ttlSec * 1000)) {
       await hit.body?.cancel().catch(() => {});
       return null;
     }
@@ -236,8 +245,148 @@ async function handleLibrary(request: Request, env: FetchEnv, ctx: WaitCtx | und
   return new Response(text, { status: 200, headers: LIBRARY_OK_HEADERS });
 }
 
+/** タイムライン先頭ページの共有キャッシュ秒数（Worker側 caches.default）。 */
+export const TIMELINE_CACHE_TTL_SEC = 60;
+export const TIMELINE_CACHE_PATH = '/__atomiru-internal/timeline-page';
+const TIMELINE_CACHE_FORMAT = 'f1';
+
+export function timelineCacheKey(origin: string, version: string): string {
+  return `${origin}${TIMELINE_CACHE_PATH}/${TIMELINE_CACHE_FORMAT}/${version}`;
+}
+
+/** GET /api/timeline[?before=エポックms]。検証済みbeforeだけを固定DOへ渡す。先頭ページは60秒共有キャッシュ。 */
+async function handleTimelineGet(request: Request, env: FetchEnv, ctx: WaitCtx | undefined): Promise<Response> {
+  const url = new URL(request.url);
+  const before = parseTimelineQuery(url.search);
+  if (before === undefined) return json(400, { error: 'invalid_request' });
+  const cache = before === null ? libraryCache() : null;
+  const key = cache !== null ? new Request(timelineCacheKey(url.origin, deployVersion(env)), { method: 'GET' }) : null;
+  if (cache !== null && key !== null) {
+    const text = await readLibraryCache(cache, key, Date.now(), TIMELINE_CACHE_TTL_SEC);
+    if (text !== null) return new Response(text, { status: 200, headers: LIBRARY_OK_HEADERS });
+  }
+  const ns = env.CATALOG_COORDINATOR;
+  if (ns === undefined) return json(503, { error: 'timeline_unavailable' }, { 'Retry-After': '60' });
+  let res: Response;
+  try {
+    res = await stubOf(ns).fetch(`https://coordinator.internal${TIMELINE_PAGE_PATH}`, {
+      method: 'GET',
+      headers: before === null ? {} : { [TIMELINE_BEFORE_HEADER]: String(before) },
+    });
+  } catch {
+    return json(503, { error: 'timeline_unavailable' }, { 'Retry-After': '60' });
+  }
+  if (res.status !== 200) {
+    await res.body?.cancel().catch(() => {});
+    return json(503, { error: 'timeline_unavailable' }, { 'Retry-After': '60' });
+  }
+  let text: string;
+  try {
+    text = await res.text();
+  } catch {
+    return json(503, { error: 'timeline_unavailable' }, { 'Retry-After': '60' });
+  }
+  if (cache !== null && key !== null) {
+    try {
+      const put = cache
+        .put(
+          key,
+          new Response(text, {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': `public, max-age=${TIMELINE_CACHE_TTL_SEC}`,
+              [LIBRARY_CACHED_AT_HEADER]: String(Date.now()),
+            },
+          }),
+        )
+        .catch(() => {});
+      if (ctx !== undefined) ctx.waitUntil(put);
+      else await put;
+    } catch {
+      // キャッシュ不可でも応答は返す
+    }
+  }
+  return new Response(text, { status: 200, headers: LIBRARY_OK_HEADERS });
+}
+
+/** 本文を最大maxバイトまで読む（超過・読取り失敗はnull）。 */
+async function readBounded(request: Request, max: number): Promise<Uint8Array | null> {
+  if (request.body === null) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > max) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+/** POST /api/timeline。同一オリジンのブラウザーから {"key":"movie:1"} だけ（80バイト以下）。 */
+async function handleTimelinePost(request: Request, env: FetchEnv): Promise<Response> {
+  const url = new URL(request.url);
+  const origin = request.headers.get('Origin');
+  if (origin === null || origin !== url.origin) return json(403, { error: 'forbidden_origin' });
+  if (url.search !== '') return json(400, { error: 'invalid_request' });
+  const ct = request.headers.get('Content-Type');
+  if (ct === null || !/^application\/json(;\s*charset=utf-8)?$/i.test(ct.trim())) return json(415, { error: 'unsupported_media_type' });
+  const len = request.headers.get('Content-Length');
+  if (len !== null && (!/^\d{1,3}$/.test(len) || Number(len) > TIMELINE_POST_MAX_BYTES)) return json(413, { error: 'body_too_large' });
+  const bytes = await readBounded(request, TIMELINE_POST_MAX_BYTES);
+  if (bytes === null) return json(413, { error: 'body_too_large' });
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return json(400, { error: 'invalid_body' });
+  }
+  const key = parseTimelineBody(text);
+  if (key === null) return json(400, { error: 'invalid_body' });
+  const ns = env.CATALOG_COORDINATOR;
+  if (ns === undefined) return json(503, { error: 'timeline_unavailable' }, { 'Retry-After': '60' });
+  // 検証済みのキーだけを転送する（本文・query・利用者のヘッダーは渡さない）。
+  let res: Response;
+  try {
+    res = await stubOf(ns).fetch(`https://coordinator.internal${TIMELINE_POST_PATH}`, {
+      method: 'POST',
+      headers: { [TIMELINE_KEY_HEADER]: key },
+    });
+  } catch {
+    return json(503, { error: 'timeline_unavailable' }, { 'Retry-After': '60' });
+  }
+  await res.body?.cancel().catch(() => {});
+  if (res.status === 204) return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
+  if (res.status === 429) return json(429, { error: 'rate_limited' }, { 'Retry-After': '60' });
+  if (res.status === 404) return json(404, { error: 'unknown_work' });
+  return json(503, { error: 'timeline_unavailable' }, { 'Retry-After': '60' });
+}
+
+function handleTimeline(request: Request, env: FetchEnv, ctx: WaitCtx | undefined): Promise<Response> {
+  if (request.method === 'GET') return handleTimelineGet(request, env, ctx);
+  if (request.method === 'POST') return handleTimelinePost(request, env);
+  return Promise.resolve(json(405, { error: 'method_not_allowed' }, { Allow: 'GET, POST' }));
+}
+
 export async function handleFetch(request: Request, env: FetchEnv, ctx?: WaitCtx): Promise<Response> {
   const { pathname } = new URL(request.url);
+  if (pathname === '/api/timeline') return handleTimeline(request, env, ctx);
   if (pathname === '/api/catalog') return handleCatalog(request, env, ctx);
   if (pathname === '/api/refill') return handleRefill(request, env);
   if (pathname === '/api/library') return handleLibrary(request, env, ctx);

@@ -1,7 +1,7 @@
 // 自作の線画アイコン（インラインSVG・外部画像なし）。色はcurrentColor、装飾なのでaria-hidden。
 const NS = 'http://www.w3.org/2000/svg';
 
-export type IconName = 'bell' | 'menu' | 'cross' | 'heart' | 'film' | 'bookmark' | 'chevron' | 'dice' | 'arrow';
+export type IconName = 'bell' | 'menu' | 'cross' | 'heart' | 'film' | 'bookmark' | 'chevron' | 'dice' | 'arrow' | 'timeline';
 
 type Shape = readonly [tag: 'path' | 'circle' | 'rect', attrs: Readonly<Record<string, string | number>>];
 
@@ -26,6 +26,13 @@ const SHAPES: Record<IconName, readonly Shape[]> = {
   chevron: [['path', { d: 'M7 10l5 5 5-5' }]],
   // 右向き矢印（初回案内）。横3〜21で×・ハートと同じ24枠。
   arrow: [['path', { d: 'M3 12h17M14 5.5l6.5 6.5-6.5 6.5' }]],
+  // タイムライン（左に点・右に線の3行リスト）。横4〜20。
+  timeline: [
+    ['circle', { cx: 5, cy: 6, r: 1.2, fill: 'currentColor', stroke: 'none' }],
+    ['circle', { cx: 5, cy: 12, r: 1.2, fill: 'currentColor', stroke: 'none' }],
+    ['circle', { cx: 5, cy: 18, r: 1.2, fill: 'currentColor', stroke: 'none' }],
+    ['path', { d: 'M9 6h11M9 12h11M9 18h11' }],
+  ],
   dice: [
     ['rect', { x: 4, y: 4, width: 16, height: 16, rx: 3 }],
     ['circle', { cx: 8.6, cy: 8.6, r: 1.1, fill: 'currentColor', stroke: 'none' }],

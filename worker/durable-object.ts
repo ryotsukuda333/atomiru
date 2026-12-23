@@ -21,6 +21,15 @@ import { readCatalog } from './read-catalog';
 import { runMeteredCron } from './row-budget';
 import { isRefillFilter, parseRefillGenre } from './refill';
 import { createTmdbAdapter } from './tmdb-adapter';
+import {
+  SqliteTimeline,
+  TIMELINE_BEFORE_HEADER,
+  TIMELINE_KEY_HEADER,
+  TIMELINE_PAGE_PATH,
+  TIMELINE_POST_PATH,
+  isTimelineKey,
+  parseTimelineBefore,
+} from './timeline';
 import type { CatalogKvMetadata } from './types';
 
 export interface Env {
@@ -118,6 +127,8 @@ export class CatalogCoordinatorObject implements DurableObject {
   private readonly refill: CloudRefill;
   /** 長期作品DB（別テーブル。既存テーブル・KVとは独立）。 */
   private readonly library: SqliteLibrary;
+  /** 公開タイムライン（同じSQLite・別テーブル。作品キーとサーバー時刻だけ）。 */
+  private readonly timeline: SqliteTimeline;
   /** このDOインスタンスの実書込行の累計（Cron枠の予算計測用。再起動で0から数え直すが台帳はDO永続）。 */
   private readonly meter = new RowMeter();
 
@@ -130,15 +141,14 @@ export class CatalogCoordinatorObject implements DurableObject {
     const store = new SqliteCoordinatorStore(ctx.storage, meter);
     this.store = store;
     const sql = ctx.storage.sql;
-    this.library = new SqliteLibrary(
-      {
-        exec: (query: string, ...bindings: SqlValue[]) => {
-          const rows = meter.exec<Record<string, SqlStorageValue>>(sql, query, ...bindings);
-          return { toArray: () => rows };
-        },
+    const libSql = {
+      exec: (query: string, ...bindings: SqlValue[]) => {
+        const rows = meter.exec<Record<string, SqlStorageValue>>(sql, query, ...bindings);
+        return { toArray: () => rows };
       },
-      (fn) => ctx.storage.transactionSync(fn),
-    );
+    };
+    this.library = new SqliteLibrary(libSql, (fn) => ctx.storage.transactionSync(fn));
+    this.timeline = new SqliteTimeline(libSql, (fn) => ctx.storage.transactionSync(fn));
     const createAdapter = () => {
       if (!gate.enabled || env.TMDB_API_TOKEN === undefined) throw new Error('upstream disabled');
       return createTmdbAdapter({
@@ -213,7 +223,9 @@ export class CatalogCoordinatorObject implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === LIBRARY_PATH) return this.handleLibrary(request);
+    if (request.method === 'GET' && url.pathname === TIMELINE_PAGE_PATH) return this.handleTimelinePage(request);
     if (request.method !== 'POST') return new Response(null, { status: 404 });
+    if (url.pathname === TIMELINE_POST_PATH) return this.handleTimelinePost(request);
     if (url.pathname === REGISTER_PATH || url.pathname === LAZY_REGISTER_PATH) {
       await this.apply(this.coordinator.register({ allowVerify: url.pathname === REGISTER_PATH }));
       return new Response(null, { status: 204 });
@@ -223,6 +235,7 @@ export class CatalogCoordinatorObject implements DurableObject {
       // 枠時刻付きなら同じ直列チェーンで新規補充（最大2）→既存の予告付与（書込行の実測予算で0〜40）を毎回両方行う。
       // 枠時刻なし（旧Worker）は補充だけ。
       const startedAt = Date.now();
+      this.purgeTimeline(startedAt);
       const raw = request.headers.get(SCHEDULED_TIME_HEADER);
       if (raw !== null && !/^\d{1,16}$/.test(raw)) return new Response(null, { status: 400 });
       const st = raw === null ? undefined : Number(raw);
@@ -313,6 +326,42 @@ export class CatalogCoordinatorObject implements DurableObject {
     } catch {
       return new Response(JSON.stringify({ error: 'library_unavailable' }), { status: 503, headers: { ...headers, 'Retry-After': '60' } });
     }
+  }
+
+  /** 既存Cronで期限切れの時刻行を1バッチだけ掃除（新しいalarmは置かない。失敗は無視）。 */
+  private purgeTimeline(now: number): void {
+    try {
+      this.timeline.purge(now);
+    } catch {
+      // 次回Cronで再試行
+    }
+  }
+
+  /** タイムラインの読取り専用ページ（上流0・書込みなし）。 */
+  private handleTimelinePage(request: Request): Response {
+    const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+    const before = parseTimelineBefore(request.headers.get(TIMELINE_BEFORE_HEADER));
+    if (before === undefined) return new Response(JSON.stringify({ error: 'invalid_request' }), { status: 400, headers });
+    try {
+      return new Response(JSON.stringify(this.timeline.readPage(before, Date.now())), { status: 200, headers });
+    } catch {
+      return new Response(JSON.stringify({ error: 'timeline_unavailable' }), { status: 503, headers: { ...headers, 'Retry-After': '60' } });
+    }
+  }
+
+  /** 検証済みの作品キー1つだけを記録（時刻はDOのサーバー時刻）。 */
+  private handleTimelinePost(request: Request): Response {
+    const key = request.headers.get(TIMELINE_KEY_HEADER);
+    if (!isTimelineKey(key)) return new Response(null, { status: 400 });
+    let r: ReturnType<SqliteTimeline['add']>;
+    try {
+      r = this.timeline.add(key, Date.now());
+    } catch {
+      return new Response(null, { status: 503, headers: { 'Retry-After': '60' } });
+    }
+    if (r === 'ok' || r === 'duplicate') return new Response(null, { status: 204 });
+    if (r === 'rate_limited') return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+    return new Response(null, { status: 404 });
   }
 
   /** 進行はalarmのみ。再配信・自動再試行されても永続attemptで再送しない。 */
