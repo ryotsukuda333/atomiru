@@ -2,6 +2,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import {
+  LIBRARY_B_MOVIE_CONT_PAGE,
   LIBRARY_B_MOVIE_PAGE,
   LIBRARY_RETENTION_MS,
   SqliteLibrary,
@@ -10,7 +11,7 @@ import {
   type LibrarySql,
   type SqlValue,
 } from '../worker/library';
-import { B_MOVIE_GENRE_ID, parseLibraryPage } from '../src/catalog-client/library';
+import { B_MOVIE_CONT_PAGE_MAX, B_MOVIE_GENRE_ID, B_MOVIE_PAGE_MAX, parseLibraryPage } from '../src/catalog-client/library';
 import { B_MOVIE_GENRE_LABEL, genreAllowedFor, genreLabels, genreOptions, genreRefillId } from '../src/ui/genres';
 import type { Work } from '../src/domain/types';
 import appSource from '../src/ui/app.ts?raw';
@@ -137,14 +138,25 @@ describe('genres: B級映画', () => {
     expect(genreOptions([work(1, { genreIds: [18, B_MOVIE_GENRE_ID] })], '', 'movie')).toContain(B_MOVIE_GENRE_LABEL);
   });
 
-  it('探すカードのポスタータグにB級映画を出さない（選択中でも）。他2つは選択中ジャンルを先頭に', () => {
+  it('探すカードのポスタータグはB級映画を先頭（選択中でも1回）、次に選択中の通常ジャンル、最大2つ', () => {
     const card = appSource.slice(appSource.indexOf('private renderCard('), appSource.indexOf('const overviewId', appSource.indexOf('private renderCard(')));
-    expect(card).not.toContain('[this.genre, B_MOVIE_GENRE_LABEL]');
-    expect(card).toContain('labels.filter((g) => g !== B_MOVIE_GENRE_LABEL)');
+    expect(card).toContain('const allGenres = labels.filter((g) => g !== B_MOVIE_GENRE_LABEL);');
     expect(card).toContain('const first = [this.genre].filter((g) => g !== NO_GENRE && allGenres.includes(g));');
-    expect(card).toContain('...allGenres.filter((g) => !first.includes(g))].slice(0, 2)');
-    // ポスタータグはB除外後のgenresだけから作る。
-    expect(card).toMatch(/'poster-genres'[^\n]*\.\.\.genres\.map/);
+    expect(card).toContain(
+      'const genres = [...(isBMovie ? [B_MOVIE_GENRE_LABEL] : []), ...first, ...allGenres.filter((g) => !first.includes(g))].slice(0, 2);',
+    );
+    // B級映画の札だけ専用クラス。他は従来どおり。
+    expect(card).toContain("class: g === B_MOVIE_GENRE_LABEL ? 'poster-genre poster-genre-b' : 'poster-genre'");
+    expect(card).toMatch(/'poster-genres'[\s\S]*?\.\.\.genres\.map/);
+  });
+
+  it('B級映画の札CSS：黄#f6cf39に暗い文字、寸法系は変えない', () => {
+    const i = stylesCss.indexOf('.poster-genre.poster-genre-b {');
+    expect(i).toBeGreaterThan(-1);
+    const block = stylesCss.slice(i, stylesCss.indexOf('\n}', i));
+    expect(block).toContain('background: #f6cf39;');
+    expect(block).toContain('color: #111;');
+    expect(block).not.toMatch(/position|margin|padding|width|height|top|left/);
   });
 
   it('B級映画はB2枠、B以外の★★★はS5枠（B+★★★はB2＋通常の金星）', () => {
@@ -198,5 +210,87 @@ describe('genres: B級映画', () => {
     expect(after).toBeGreaterThan(-1);
     expect(bGuard).toBeGreaterThan(after);
     expect(bGuard).toBeLessThan(refill.indexOf('const req: RefillRequest'));
+  });
+});
+
+describe('B映画の別枠: 続きページは最大64件', () => {
+  // setupのrkeyはidの昇順で全てbucket3の開始点未満 → 初回はid 150..51、続きはid 50..1。
+  const start = libraryBucketStart(3);
+  const ids = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `movie:${from + i}`);
+
+  it('定数: 初回8件・続き64件（クライアントも同じ）', () => {
+    expect(LIBRARY_B_MOVIE_PAGE).toBe(8);
+    expect(LIBRARY_B_MOVIE_CONT_PAGE).toBe(64);
+    expect(B_MOVIE_PAGE_MAX).toBe(LIBRARY_B_MOVIE_PAGE);
+    expect(B_MOVIE_CONT_PAGE_MAX).toBe(LIBRARY_B_MOVIE_CONT_PAGE);
+  });
+
+  it('B映画65件以上: 初回は8件のまま、続きは64件・itemsと重複なし・IN 1回', () => {
+    const { lib, queries } = setup(150);
+    const keys = ids(1, 150);
+    const first = lib.readPage(null, T0 + 1000, start, keys);
+    expect(first.bMovieItems ?? []).toHaveLength(LIBRARY_B_MOVIE_PAGE);
+    expect(first.nextBefore).not.toBeNull();
+    const plain = lib.readPage(first.nextBefore, T0 + 1000, start);
+    queries.length = 0;
+    const p = lib.readPage(first.nextBefore, T0 + 1000, start, keys);
+    // 通常の続き（件数・位置）は変えない。
+    expect(p.items.map((e) => e.work.key)).toEqual(plain.items.map((e) => e.work.key));
+    expect(p.nextBefore).toBe(plain.nextBefore);
+    expect(p.items.map((e) => e.work.key)).toEqual(ids(1, 50).reverse());
+    const extra = p.bMovieItems ?? [];
+    expect(extra).toHaveLength(LIBRARY_B_MOVIE_CONT_PAGE);
+    const main = new Set(p.items.map((e) => e.work.key));
+    expect(extra.every((e) => !main.has(e.work.key) && e.bMovie === true)).toBe(true);
+    expect(new Set(extra.map((e) => e.work.key)).size).toBe(extra.length);
+    expect(queries.filter((q) => /WHERE wkey IN/.test(q))).toHaveLength(1);
+  });
+
+  it('B映画12件: 続きでは通常ページにない全件を別枠に、初回は8件以内', () => {
+    const { lib } = setup(150);
+    // 101..108は初回ページ側、1..4は続きページ側。
+    const keys = [...ids(101, 108), ...ids(1, 4)];
+    const first = lib.readPage(null, T0 + 1000, start, keys);
+    expect((first.bMovieItems ?? []).length).toBeLessThanOrEqual(LIBRARY_B_MOVIE_PAGE);
+    const p = lib.readPage(first.nextBefore, T0 + 1000, start, keys);
+    expect(new Set((p.bMovieItems ?? []).map((e) => e.work.key))).toEqual(new Set(ids(101, 108)));
+    const marked = p.items.filter((e) => e.bMovie === true).map((e) => e.work.key);
+    expect(new Set(marked)).toEqual(new Set(ids(1, 4)));
+  });
+
+  it('pickBMovieKeys: 記録12件は続きで除外以外を全件、並びはbucket/beforeで変わる', () => {
+    const keys = ids(1, 12);
+    expect(pickBMovieKeys(keys, libraryBucketStart(0), null, new Set())).toHaveLength(LIBRARY_B_MOVIE_PAGE);
+    const a = pickBMovieKeys(keys, libraryBucketStart(0), 1000, new Set());
+    const b = pickBMovieKeys(keys, libraryBucketStart(0), 2000, new Set());
+    expect(new Set(a)).toEqual(new Set(keys));
+    expect(new Set(b)).toEqual(new Set(keys));
+    expect(b).not.toEqual(a);
+    expect(pickBMovieKeys(keys, libraryBucketStart(0), 1000, new Set())).toEqual(a);
+    const ex = new Set(['movie:2', 'movie:7']);
+    const c = pickBMovieKeys(keys, libraryBucketStart(9), 1000, ex);
+    expect(new Set(c)).toEqual(new Set(keys.filter((k) => !ex.has(k))));
+    // 65件以上は続きでも64件まで。
+    expect(pickBMovieKeys(ids(1, 100), libraryBucketStart(0), 12345, new Set())).toHaveLength(LIBRARY_B_MOVIE_CONT_PAGE);
+  });
+
+  it('parseLibraryPage: 続き（before指定）は別枠64件まで、初回は8件まで、重複は除く', () => {
+    const entry = (id: number) => ({ work: work(id), sourceFetchedAt: AT, bMovie: true });
+    const bonus = [entry(1), ...Array.from({ length: 70 }, (_, i) => entry(100 + i))];
+    const raw = { total: 1, nextBefore: null, items: [entry(1)], bMovieItems: bonus };
+    const cont = parseLibraryPage(raw, 1_000_000, T0 + 1000, libraryBucketStart(0))!;
+    // 先頭64件のうち重複1件を除く63件 + 通常1件。
+    expect(cont.items).toHaveLength(1 + 63);
+    expect(new Set(cont.items.map((e) => e.work.key)).size).toBe(cont.items.length);
+    expect(cont.items.every((e) => e.work.genreIds?.includes(B_MOVIE_GENRE_ID))).toBe(true);
+    const head = parseLibraryPage(raw, null, T0 + 1000, libraryBucketStart(0))!;
+    expect(head.items).toHaveLength(1 + 7);
+  });
+
+  it('parseLibraryPage: 続きでB映画12件は全件受け取る', () => {
+    const entry = (id: number) => ({ work: work(id), sourceFetchedAt: AT, bMovie: true });
+    const raw = { total: 0, nextBefore: null, items: [], bMovieItems: Array.from({ length: 12 }, (_, i) => entry(200 + i)) };
+    const p = parseLibraryPage(raw, 1_000_000, T0 + 1000, libraryBucketStart(0))!;
+    expect(p.items.map((e) => e.work.key)).toEqual(Array.from({ length: 12 }, (_, i) => `movie:${200 + i}`));
   });
 });

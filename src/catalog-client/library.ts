@@ -28,8 +28,10 @@ export function parseJpServices(v: unknown): readonly SoleJpService[] | null {
 
 /** 端末専用のB級映画の仮想ジャンルID（TMDBの実ジャンルと衝突しない。サーバーへは送らない）。 */
 export const B_MOVIE_GENRE_ID = 9011034;
-/** 1ページで受け取るB映画の別枠の最大件数。 */
+/** 初回ページ（beforeなし）で受け取るB映画の別枠の最大件数。 */
 export const B_MOVIE_PAGE_MAX = 8;
+/** 続きページ（before指定）で受け取るB映画の別枠の最大件数（サーバーと同じ）。 */
+export const B_MOVIE_CONT_PAGE_MAX = 64;
 
 export const LIBRARY_URL = '/api/library';
 export const LIBRARY_PAGE_LIMIT = 100;
@@ -138,8 +140,9 @@ export function parseLibraryPage(raw: unknown, before: number | null, nowMs: num
   const seen = new Set<WorkKey>();
   const out: LibraryEntry[] = [];
   const bRaw = o['bMovieItems'];
-  // 別枠のB映画は最大8件まで（多すぎ・配列以外は無視。通常ページは使う）。
-  const bList = Array.isArray(bRaw) ? bRaw.slice(0, B_MOVIE_PAGE_MAX) : [];
+  // 別枠のB映画は初回最大8件・続き最大64件まで（多すぎ・配列以外は無視。通常ページは使う）。
+  const bMax = before === null ? B_MOVIE_PAGE_MAX : B_MOVIE_CONT_PAGE_MAX;
+  const bList = Array.isArray(bRaw) ? bRaw.slice(0, bMax) : [];
   for (const e of [...items, ...bList]) {
     if (typeof e !== 'object' || e === null) continue;
     const at = (e as Record<string, unknown>)['sourceFetchedAt'];

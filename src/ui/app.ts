@@ -1270,7 +1270,10 @@ export class App {
     this.expandedKey = null;
     this.library?.noteUserProgress();
     // 新しい種類に無い/合わないジャンル（例: 映画にTV専用のリアリティ）は解除する。
-    const dropped = !genreKeptAfterKindChange(this.works.values(), this.genre, filter) ? this.genre : null;
+    const kept =
+      genreKeptAfterKindChange(this.works.values(), this.genre, filter) ||
+      (this.genre === B_MOVIE_GENRE_LABEL && this.bMovieGenreReachable(filter));
+    const dropped = !kept ? this.genre : null;
     if (dropped !== null) this.genre = NO_GENRE;
     this.reshuffleDeck();
     this.announce(dropped !== null ? `この種類にないためジャンル「${dropped}」の指定を解除しました` : '');
@@ -1680,6 +1683,21 @@ export class App {
   }
 
   /**
+   * 長期DBの続きがあれば、読み込み済みに無くてもB級映画を選べる（初回分が判断済みで除かれても選んで続きを読める）。
+   * 共通モード・長期DBあり・続きあり・種類が「すべて」か「映画」の時だけ。
+   */
+  private bMovieGenreReachable(filter: Filter): boolean {
+    return this.mode === 'shared' && !!this.library?.hasMore && (filter === 'all' || filter === 'movie');
+  }
+
+  /** ジャンル選択肢（既存のgenreOptionsに、続きから読めるB級映画を重複なく加えて同じ順に並べる）。 */
+  private genreChoices(): string[] {
+    const options = genreOptions(this.works.values(), this.genre, this.filter);
+    if (!this.bMovieGenreReachable(this.filter) || options.includes(B_MOVIE_GENRE_LABEL)) return options;
+    return [...options, B_MOVIE_GENRE_LABEL].sort((a, b) => a.localeCompare(b, 'ja'));
+  }
+
+  /**
    * ネイティブselectを透明にして、見える「ジャンル⌄」（選択中はジャンル名）の上に重ねる。
    * タップ・キー操作・読み上げはselectそのまま（名前は視覚的に隠したlabel「ジャンル」）。
    */
@@ -1689,7 +1707,7 @@ export class App {
       'select',
       { id, class: 'genre-select', 'data-fid': id, 'data-lock': true, disabled: this.busy, onchange: () => this.changeGenre(select.value) },
       h('option', { value: NO_GENRE, selected: this.genre === NO_GENRE }, NO_GENRE_LABEL),
-      ...genreOptions(this.works.values(), this.genre, this.filter).map((g) => h('option', { value: g, selected: this.genre === g }, g)),
+      ...this.genreChoices().map((g) => h('option', { value: g, selected: this.genre === g }, g)),
     ) as HTMLSelectElement;
     const chosen = this.genre !== NO_GENRE;
     return h(
@@ -2111,14 +2129,20 @@ export class App {
     const poster = this.posterEl(work.id, work.posterPath, work.title, 'card-poster');
     this.posterPush(work.key, poster);
     // 選択中のジャンルは3つ以上あっても必ず表示する2つに含める（先頭）。
-    // B級映画はタグにせず（選択中でも出さない）、カードの黄黒枠（B2）で示す。
+    // B級映画は黄色の目立つ札で常に先頭（選択中でも1回だけ）、続いて選択中の通常ジャンル、残り。最大2つ。黄黒枠（B2）も併用。
     const labels = genreLabels(work.genreIds);
     const isBMovie = labels.includes(B_MOVIE_GENRE_LABEL);
     const allGenres = labels.filter((g) => g !== B_MOVIE_GENRE_LABEL);
     const first = [this.genre].filter((g) => g !== NO_GENRE && allGenres.includes(g));
-    const genres = [...first, ...allGenres.filter((g) => !first.includes(g))].slice(0, 2);
+    const genres = [...(isBMovie ? [B_MOVIE_GENRE_LABEL] : []), ...first, ...allGenres.filter((g) => !first.includes(g))].slice(0, 2);
     if (genres.length) {
-      poster.append(h('ul', { class: 'poster-genres', 'aria-label': 'ジャンル' }, ...genres.map((g) => h('li', { class: 'poster-genre' }, g))));
+      poster.append(
+        h(
+          'ul',
+          { class: 'poster-genres', 'aria-label': 'ジャンル' },
+          ...genres.map((g) => h('li', { class: g === B_MOVIE_GENRE_LABEL ? 'poster-genre poster-genre-b' : 'poster-genre' }, g)),
+        ),
+      );
     }
     const overviewId = 'card-overview';
     const expanded = this.expandedKey === work.key;

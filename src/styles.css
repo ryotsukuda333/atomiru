@@ -502,6 +502,12 @@ select:disabled {
   overflow-wrap: anywhere;
 }
 
+/* B級映画の札：B2帯と同じ黄に黒文字で目立たせる。寸法・余白は通常の札と同じ（配置を変えない）。 */
+.poster-genre.poster-genre-b {
+  background: #f6cf39;
+  color: #111;
+}
+
 .detail-genres {
   display: flex;
   flex-wrap: wrap;

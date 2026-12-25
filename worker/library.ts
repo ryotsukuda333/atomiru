@@ -141,26 +141,38 @@ export interface LibraryPage {
   readonly total: number;
   readonly items: LibraryEntry[];
   readonly nextBefore: number | null;
-  /** ランダム巡回だけ。B映画の別枠（最大LIBRARY_B_MOVIE_PAGE件・itemsと重複なし）。無ければ省略。 */
+  /**
+   * ランダム巡回だけ。B映画の別枠（初回は最大LIBRARY_B_MOVIE_PAGE件、続きは最大LIBRARY_B_MOVIE_CONT_PAGE件・
+   * itemsと重複なし）。無ければ省略。
+   */
   readonly bMovieItems?: LibraryEntry[];
 }
 
-/** 1ページに添えるB映画の最大件数。 */
+/** 初回ページ（beforeなし）に添えるB映画の最大件数（通常の探すをB映画で埋めない）。 */
 export const LIBRARY_B_MOVIE_PAGE = 8;
+/** 続きページ（before指定・通常最大500件）に添えるB映画の最大件数（IN句1回のバインド上限100未満）。 */
+export const LIBRARY_B_MOVIE_CONT_PAGE = 64;
+
+/** beforeに応じた別枠の上限（初回8件・続き64件）。 */
+export function bMovieLimit(before: number | null): number {
+  return before === null ? LIBRARY_B_MOVIE_PAGE : LIBRARY_B_MOVIE_CONT_PAGE;
+}
 
 /**
- * B映画の記録から開始点・続き位置で決まる小さな回転窓（最大8件・itemsと重複なし）。
- * 同じ(start, before)は同じ結果（キャッシュ共有）。不正なkeyは除く。
+ * B映画の記録から開始点・続き位置で決まる回転窓（初回最大8件・続き最大64件・itemsと重複なし）。
+ * 同じ(start, before)は同じ結果（キャッシュ共有）。不正なkeyは除く。記録が上限以下なら、
+ * excludeにない作品は全部返す（並び順だけが開始点・続き位置で変わる）。
  */
 export function pickBMovieKeys(keys: readonly string[], start: number, before: number | null, exclude: ReadonlySet<string>): string[] {
   const list = [...new Set(keys.filter((k) => typeof k === 'string' && /^movie:[1-9]\d{0,15}$/.test(k)))];
   const n = list.length;
   if (n === 0) return [];
+  const max = bMovieLimit(before);
   const bucket = Math.floor((start - 1) / LIBRARY_START_STEP);
   const b = before === null ? 0 : (before % 1000003) + 1;
   const offset = (bucket * 7919 + b * 104729) % n;
   const out: string[] = [];
-  for (let i = 0; i < n && out.length < LIBRARY_B_MOVIE_PAGE; i++) {
+  for (let i = 0; i < n && out.length < max; i++) {
     const k = list[(offset + i) % n]!;
     if (!exclude.has(k)) out.push(k);
   }
@@ -1225,11 +1237,11 @@ export class SqliteLibrary implements LibraryPort {
         lastSeq = cur; // 壊れた行も飛ばして続きへ進む
       }
       const page: LibraryPage = { ...head, total, items, nextBefore: more && lastSeq !== null ? lastSeq : null };
-      // ランダム巡回だけ、B映画を最大8件まで別枠で添える（通常の続き位置・件数は変えない）。
+      // ランダム巡回だけ、B映画を別枠で添える（初回は最大8件、続きは最大64件。通常の続き位置・件数は変えない）。
       if (start === null || bMovieKeys.length === 0) return page;
       const pick = pickBMovieKeys(bMovieKeys, start, before, new Set(items.map((e) => e.work.key)));
       if (pick.length === 0) return page;
-      // wkeyの一意索引でIN 1回だけ（全走査しない）。期限切れは除く。
+      // wkeyの一意索引でIN 1回だけ（全走査しない。最大64件+cutoffでバインド上限100未満）。期限切れは除く。
       const found = new Map<string, Record<string, unknown>>();
       for (const r of this.sql
         .exec(`SELECT wkey, ${cols} FROM ${LIBRARY_TABLE} WHERE wkey IN (${pick.map(() => '?').join(', ')}) AND fetched_ms > ?`, ...pick, cutoff)
