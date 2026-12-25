@@ -138,6 +138,8 @@ const MAX_TIMEOUT = 2_147_483_647;
 const REFILL_MAX_RETRIES = 3;
 /** 初回案内の表示中に「寄る」の開始を待つ間隔。 */
 const POSTER_PUSH_WAIT_MS = 150;
+/** S7枠の点灯演出の長さ（CSSの追いかけ520ms＋明るさの波500〜800ms）。 */
+const S7_PREMIERE_MS = 800;
 
 export class App {
   private storage: MiruStorage | null = null;
@@ -175,6 +177,9 @@ export class App {
   private pendingFocus: string | null = null;
   private notice = '';
   private enterNext = false;
+  // 直近に描画した先頭カードの作品キー（S7の点灯演出を新しい作品で1回だけ流すため）。
+  private frameTopKey: WorkKey | null = null;
+  private framePremiereAt: number | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private unbindGesture: (() => void) | null = null;
   private readonly mode: CatalogMode;
@@ -2165,9 +2170,21 @@ export class App {
     );
     const ribbon = this.ratingRibbon(rating);
     // 装飾枠（文字なし・aria-hidden・pointer-events none・寸法不変）。B級映画はB2（黄黒の注意帯）が★★★より優先、
-    // それ以外の★★★はS5（金のダイヤカット）。
-    const frameKind = isBMovie ? 'b2' : ribbon && rating?.stars === 3 ? 's5' : null;
-    const frame = frameKind ? h('div', { class: `ticket-frame frame-${frameKind}`, 'aria-hidden': 'true', 'data-frame': frameKind }) : null;
+    // それ以外の★★★はS7（映画館の赤枠と電球）。
+    const frameKind = isBMovie ? 'b2' : ribbon && rating?.stars === 3 ? 's7' : null;
+    // S7の点灯演出は先頭の作品キーが変わったときに1回だけ（約800ms）。同じ作品の再描画では最初からやり直さない：
+    // 演出中の再描画（判断直後の描画→busy解除など）は経過時間ぶん先へ進めて続きから、終了後は付けない（タイマーは使わない）。
+    const now = performance.now();
+    if (this.frameTopKey !== work.key) {
+      this.frameTopKey = work.key;
+      this.framePremiereAt = frameKind === 's7' && !prefersReducedMotion() ? now : null;
+    }
+    const premiereElapsed = this.framePremiereAt === null ? null : now - this.framePremiereAt;
+    const premiere = frameKind === 's7' && premiereElapsed !== null && premiereElapsed < S7_PREMIERE_MS;
+    const frame = frameKind
+      ? h('div', { class: `ticket-frame frame-${frameKind}${premiere ? ' frame-s7-premiere' : ''}`, 'aria-hidden': 'true', 'data-frame': frameKind })
+      : null;
+    if (frame && premiere && premiereElapsed) frame.style.setProperty('--s7-skip', `-${Math.round(premiereElapsed)}ms`);
     // 傾き中にカード上へ重ねる記号と短い文言（読み上げはボタン・通知が担うのでaria-hidden）。
     const badge = h(
       'div',

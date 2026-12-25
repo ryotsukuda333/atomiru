@@ -159,15 +159,27 @@ describe('genres: B級映画', () => {
     expect(block).not.toMatch(/position|margin|padding|width|height|top|left/);
   });
 
-  it('B級映画はB2枠、B以外の★★★はS5枠（B+★★★はB2＋通常の金星）', () => {
+  it('B級映画はB2枠、B以外の★★★はS7枠（B+★★★はB2＋通常の金星）', () => {
     const card = appSource.slice(appSource.indexOf('private renderCard('), appSource.indexOf('this.enterNext = false;', appSource.indexOf('private renderCard(')));
-    expect(card).toContain("const frameKind = isBMovie ? 'b2' : ribbon && rating?.stars === 3 ? 's5' : null;");
+    expect(card).toContain("const frameKind = isBMovie ? 'b2' : ribbon && rating?.stars === 3 ? 's7' : null;");
     expect(card).toContain("'aria-hidden': 'true', 'data-frame': frameKind");
+    expect(card).toContain('class: `ticket-frame frame-${frameKind}');
+    expect(appSource).not.toContain("'s5'");
+    // 点灯演出は先頭の作品キーが変わったときだけ開始。キーは枠の有無にかかわらず更新。
+    expect(card).toMatch(
+      /if \(this\.frameTopKey !== work\.key\) \{\s*this\.frameTopKey = work\.key;\s*this\.framePremiereAt = frameKind === 's7' && !prefersReducedMotion\(\) \? now : null;\s*\}/,
+    );
+    // 同じ作品の再描画：演出中（800ms未満）は経過時間ぶん先から続け、終了後はクラスを付けない（最初からの再生なし）。
+    expect(card).toContain("const premiere = frameKind === 's7' && premiereElapsed !== null && premiereElapsed < S7_PREMIERE_MS;");
+    expect(card).toContain("${premiere ? ' frame-s7-premiere' : ''}");
+    expect(card).toContain("frame.style.setProperty('--s7-skip', `-${Math.round(premiereElapsed)}ms`)");
+    expect(appSource).toContain('const S7_PREMIERE_MS = 800;');
+    expect(card).not.toMatch(/setTimeout|setInterval|requestAnimationFrame/);
     // 星（リボン）はB2でもそのまま出す。枠は最後の子（他要素の順序・配置を変えない）。
     expect(card).toMatch(/\.\.\.\(ribbon \? \[ribbon\] : \[\]\),\s*badge,\s*\.\.\.\(frame \? \[frame\] : \[\]\),\s*\);/);
   });
 
-  it('枠のCSS：操作不可・寸法不変・予告編中は非表示・B2は黄黒帯、S5は全周の金ファセット', () => {
+  it('枠のCSS：操作不可・寸法不変・予告編中は非表示・B2は黄黒帯、S7は赤枠＋電球の1回だけの点灯', () => {
     const block = (sel: string) => {
       const i = stylesCss.indexOf(`${sel} {`);
       expect(i).toBeGreaterThan(-1);
@@ -186,17 +198,49 @@ describe('genres: B級映画', () => {
     expect(b2).toContain('top / 100% 10px no-repeat');
     expect(b2).toContain('bottom / 100% 10px no-repeat');
     expect(b2).toContain('inset 0 0 0 2px #f6cf39');
-    const s5 = block('.ticket > .frame-s5');
-    expect(s5.match(/repeating-conic-gradient/g)).toHaveLength(4);
-    expect(s5).toContain('top left / 16px 7px repeat-x');
-    expect(s5).toContain('bottom left / 16px 7px repeat-x');
-    expect(s5).toContain('top left / 7px 16px repeat-y');
-    expect(s5).toContain('top right / 7px 16px repeat-y');
-    expect(s5).toMatch(/linear-gradient\(90deg/);
-    expect(s5).not.toContain('box-shadow');
-    const s5Inner = block('.ticket > .frame-s5::after');
-    expect(s5Inner).toContain('inset: 7px;');
-    expect(s5Inner).toContain('inset 0 0 0 1px #f3d98a');
+    expect(stylesCss).not.toMatch(/frame-s5|--s5-/);
+    // S7：8pxの赤#8d1818、外周の暗線#45100e、内側の金線#ffdf87。
+    const s7 = block('.ticket > .frame-s7');
+    expect(s7).toContain('inset 0 0 0 1px #45100e');
+    expect(s7).toContain('inset 0 0 0 7px #8d1818');
+    expect(s7).toContain('inset 0 0 0 8px #ffdf87');
+    expect(s7).toMatch(/--s7-bulb: radial-gradient\(circle,[^;]*#f6b733 2\.3px/);
+    expect(s7).not.toMatch(/animation|margin|padding|width|height/);
+    // 電球：上下は::before、左右は::after。静的なタイルを約12px間隔に丸めて並べ、角丸の弧は避ける。
+    const top = block('.ticket > .frame-s7::before');
+    expect(top).toContain('inset: 0 8px;');
+    expect(top).toContain('var(--s7-bulb) left top / 12px 8px round no-repeat');
+    expect(top).toContain('var(--s7-bulb) left bottom / 12px 8px round no-repeat');
+    // 「::after {」は共通ルール（::before,と併記）にも現れるので、左右の列の単独ルール（最後の出現）を取る。
+    const sideAt = stylesCss.lastIndexOf('.ticket > .frame-s7::after {');
+    expect(sideAt).toBeGreaterThan(stylesCss.indexOf('.ticket > .frame-s7::before,\n.ticket > .frame-s7::after {'));
+    const side = stylesCss.slice(sideAt, stylesCss.indexOf('\n}', sideAt));
+    expect(side).toContain('inset: 8px 0;');
+    expect(side).toContain('var(--s7-bulb) left top / 8px 12px no-repeat round');
+    expect(side).toContain('var(--s7-bulb) right top / 8px 12px no-repeat round');
+    const bulbs = block('.ticket > .frame-s7::before,\n.ticket > .frame-s7::after');
+    expect(bulbs).toContain('pointer-events: none;');
+    expect(bulbs).toMatch(/mask-image: conic-gradient\(from var\(--s7-chase\)/);
+    expect(bulbs).not.toContain('animation');
+    // 演出はクラスが付いたときだけ：520msの追いかけ＋500〜800msの明るさの波。
+    const play = block('.ticket > .frame-s7.frame-s7-premiere::before,\n.ticket > .frame-s7.frame-s7-premiere::after');
+    expect(play).toContain('s7-chase 520ms linear both');
+    expect(play).toContain('s7-pulse 300ms ease-out 500ms both');
+    expect(play).toContain('animation-delay: var(--s7-skip, 0ms), calc(500ms + var(--s7-skip, 0ms));');
+    expect(play).not.toMatch(/infinite/);
+    expect(stylesCss).toContain('@keyframes s7-chase {');
+    expect(stylesCss).toContain('@keyframes s7-pulse {');
+    expect(stylesCss).toContain('@property --s7-chase {');
+    expect(stylesCss).toContain('@property --s7-dim {');
+    // 予告編中は隠す（displayを戻すと演出が再生し直されるのでvisibility）。
+    const trailer = block('.ticket.trailer-on > .frame-s7');
+    expect(trailer).toContain('visibility: hidden;');
+    expect(trailer).toContain('display: block;');
+    expect(stylesCss.indexOf('.ticket.trailer-on > .frame-s7 {')).toBeGreaterThan(stylesCss.indexOf('.ticket.trailer-on > .ticket-frame {'));
+    // 動きを減らす設定では静止（全球点灯）。
+    expect(stylesCss).toMatch(
+      /@media \(prefers-reduced-motion: reduce\) \{\s*\.ticket > \.frame-s7\.frame-s7-premiere::before,\s*\.ticket > \.frame-s7\.frame-s7-premiere::after \{\s*animation: none;/,
+    );
   });
 
   it('B級映画は長期DBの最後で短期版・汎用refillへ進まない', () => {
