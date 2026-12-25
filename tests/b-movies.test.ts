@@ -1,4 +1,4 @@
-// 日本のB映画枠（keyword 11034）。memory store・fake adapter・fake長期DBだけで試験し、実通信はしない。
+// 日本のB映画枠（keyword 11034。provider指定なし・JPのflatrate|free|ads|rent|buy）。memory store・fake adapter・fake長期DBだけで試験し、実通信はしない。
 import { describe, expect, it } from 'vitest';
 import {
   B_MOVIE_MAX,
@@ -22,15 +22,37 @@ const EXP = T0 + 72 * 3600e3;
 const DAY = 24 * 3600e3;
 
 describe('tmdb-adapter bMovie', () => {
-  it('映画のdiscoverだけwith_keywords=11034を既存のJP定額条件に足す', () => {
+  it('映画のdiscoverのB映画だけwith_keywords=11034・provider指定なし・JPの全視聴形態', () => {
     const u = buildTmdbUrl({ kind: 'discover', mediaType: 'movie', providerIds: [8, 9], page: 3, bMovie: true });
+    expect(u.pathname).toBe('/3/discover/movie');
     expect(u.searchParams.get('with_keywords')).toBe('11034');
-    expect(u.searchParams.get('with_watch_providers')).toBe('8|9');
+    expect(u.searchParams.has('with_watch_providers')).toBe(false);
     expect(u.searchParams.get('watch_region')).toBe('JP');
-    expect(u.searchParams.get('with_watch_monetization_types')).toBe('flatrate');
+    expect(u.searchParams.get('language')).toBe('ja-JP');
+    expect(u.searchParams.get('include_adult')).toBe('false');
+    expect(u.searchParams.get('with_watch_monetization_types')).toBe('flatrate|free|ads|rent|buy');
     expect(u.searchParams.get('page')).toBe('3');
-    const plain = buildTmdbUrl({ kind: 'discover', mediaType: 'movie', providerIds: [8], page: 1 });
-    expect(plain.searchParams.has('with_keywords')).toBe(false);
+    expect(u.searchParams.get('sort_by')).toBe('popularity.desc');
+    expect(u.searchParams.has('with_genres')).toBe(false);
+    expect(u.searchParams.has('with_origin_country')).toBe(false);
+  });
+
+  it('通常のdiscover（映画・TV・アニメ・ジャンル指定）は従来どおりJP定額+provider条件のまま', () => {
+    const reqs: [TmdbRequest, string][] = [
+      [{ kind: 'discover', mediaType: 'movie', providerIds: [8], page: 1 }, '8'],
+      [{ kind: 'discover', mediaType: 'tv', providerIds: [8, 9], page: 2 }, '8|9'],
+      [{ kind: 'discover', mediaType: 'movie', providerIds: [8, 9], page: 1, japaneseAnime: { animationGenreId: 16 } }, '8|9'],
+      [{ kind: 'discover', mediaType: 'tv', providerIds: [8], page: 4, withGenres: [27] }, '8'],
+    ];
+    for (const [req, providers] of reqs) {
+      const p = buildTmdbUrl(req).searchParams;
+      expect(p.has('with_keywords')).toBe(false);
+      expect(p.get('with_watch_monetization_types')).toBe('flatrate');
+      expect(p.get('with_watch_providers')).toBe(providers);
+      expect(p.get('watch_region')).toBe('JP');
+      expect(p.get('language')).toBe('ja-JP');
+      expect(p.get('include_adult')).toBe('false');
+    }
   });
 
   it('TVや不正値のbMovieは送信前に拒否', () => {

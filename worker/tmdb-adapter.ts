@@ -63,7 +63,7 @@ export type TmdbRequest =
       readonly japaneseAnime?: JapaneseAnimeCondition;
       /** ジャンル指定の自動補充のみ。with_genresにAND（カンマ）で加える正の整数ID（1〜2個・重複なし）。 */
       readonly withGenres?: readonly number[];
-      /** 映画のみ。日本のB映画枠（with_keywords=11034を既存のJP定額provider条件に加える）。 */
+      /** 映画のみ。日本のB映画枠（with_keywords=11034。with_watch_providersは送らず、JPのflatrate|free|ads|rent|buyのいずれか）。 */
       readonly bMovie?: boolean;
     }
   | { readonly kind: 'details'; readonly mediaType: MediaType; readonly id: number }
@@ -150,9 +150,16 @@ export function buildTmdbUrl(req: TmdbRequest): URL {
       q.set('page', String(req.page));
       q.set('sort_by', 'popularity.desc');
       q.set('watch_region', 'JP');
-      q.set('with_watch_monetization_types', 'flatrate');
-      // パイプ区切り=OR。
-      q.set('with_watch_providers', providerIds.join('|'));
+      const bMovie = req.bMovie !== undefined;
+      if (bMovie && (req.bMovie !== true || req.mediaType !== 'movie')) throw new TmdbRequestError('bMovie is movie-only');
+      if (bMovie) {
+        // B映画枠だけの例外: 対象5社に限らず、日本で定額・無料・広告付き・レンタル・購入のいずれかで観られる作品（パイプ区切り=OR）。
+        q.set('with_watch_monetization_types', 'flatrate|free|ads|rent|buy');
+      } else {
+        q.set('with_watch_monetization_types', 'flatrate');
+        // パイプ区切り=OR。
+        q.set('with_watch_providers', providerIds.join('|'));
+      }
       const genres: number[] = [];
       if (req.japaneseAnime !== undefined) {
         assertId(req.japaneseAnime.animationGenreId, 'animationGenreId');
@@ -171,10 +178,7 @@ export function buildTmdbUrl(req: TmdbRequest): URL {
       }
       // カンマ区切り=AND。
       if (genres.length > 0) q.set('with_genres', genres.join(','));
-      if (req.bMovie !== undefined) {
-        if (req.bMovie !== true || req.mediaType !== 'movie') throw new TmdbRequestError('bMovie is movie-only');
-        q.set('with_keywords', String(B_MOVIE_KEYWORD_ID));
-      }
+      if (bMovie) q.set('with_keywords', String(B_MOVIE_KEYWORD_ID));
       break;
     }
     case 'details':
