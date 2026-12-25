@@ -98,4 +98,50 @@ export function recordBMovies(
   const items = [...merged].map(([key, f]) => ({ key, fetchedMs: f })).sort((a, b) => b.fetchedMs - a.fetchedMs).slice(0, B_MOVIE_MAX);
   const nextPage = cursor.done || !Number.isSafeInteger(cursor.nextPage) || cursor.nextPage > B_MOVIE_MAX_PAGE ? 1 : validPage(cursor.nextPage);
   tx.put(B_MOVIE_STATE_KEY, { nextPage, items } satisfies BMovieState);
+  // 記録が空の状態から始めた（新規導入）なら、旧条件からの移行パスは不要として完了扱いにする。
+  if (cur.items.length === 0 && tx.get(B_MOVIE_UPGRADE_KEY) === undefined) tx.put(B_MOVIE_UPGRADE_KEY, { left: 0 } satisfies BMovieUpgrade);
+}
+
+/**
+ * 旧条件（provider限定）の記録からJP全提供元条件への移行パス。旧記録に作品がある環境だけ、
+ * 実Cronの DB専用枠を使って1ページ目から最大B_MOVIE_UPGRADE_PAGESページ（または終端）まで1枠1ページで取り直す。
+ * 進捗は別キーに永続化し（再デプロイで最初からやり直さない）、left=0で完了・中止。以後は通常の1日12枠へ戻る。
+ */
+export const B_MOVIE_UPGRADE_KEY = 'bmovie:upgrade';
+export const B_MOVIE_UPGRADE_PAGES = 6;
+
+export interface BMovieUpgrade {
+  /** 移行パスで残っている成功ページ数（0=完了・中止）。 */
+  readonly left: number;
+}
+
+function upgradeLeft(v: unknown): number {
+  const left = (v as Partial<BMovieUpgrade> | null | undefined)?.left;
+  return typeof left === 'number' && Number.isSafeInteger(left) && left > 0 ? Math.min(left, B_MOVIE_UPGRADE_PAGES) : 0;
+}
+
+/**
+ * この実Cron DB専用枠を移行パスに使うか。未開始で旧記録に作品があれば開始する
+ * （旧IDは残したまま次ページを1に戻し、進捗キーを書く）。記録が無い・空なら何も書かずfalse。
+ */
+export function beginBMovieUpgrade(tx: StoreTx, now: number): boolean {
+  const raw = tx.get(B_MOVIE_UPGRADE_KEY);
+  if (raw !== undefined) return upgradeLeft(raw) > 0;
+  if (tx.get(B_MOVIE_STATE_KEY) === undefined) return false;
+  const cur = readBMovieState(tx, now);
+  if (cur.items.length === 0) return false;
+  tx.put(B_MOVIE_STATE_KEY, { nextPage: 1, items: cur.items } satisfies BMovieState);
+  tx.put(B_MOVIE_UPGRADE_KEY, { left: B_MOVIE_UPGRADE_PAGES } satisfies BMovieUpgrade);
+  return true;
+}
+
+/**
+ * 移行パスの1枠の結果。成功は1ページ消化（終端なら完了）、送信後の失敗は中止（ページは進めず、
+ * 以後は通常枠とバックオフに任せる）。送信前に断られた枠（予算等）は何も変えない。
+ */
+export function stepBMovieUpgrade(tx: StoreTx, step: 'success' | 'terminal' | 'failed'): void {
+  const left = upgradeLeft(tx.get(B_MOVIE_UPGRADE_KEY));
+  if (left === 0) return;
+  const next = step === 'success' ? left - 1 : 0;
+  tx.put(B_MOVIE_UPGRADE_KEY, { left: next } satisfies BMovieUpgrade);
 }

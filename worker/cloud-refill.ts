@@ -46,7 +46,7 @@ import { normalizeRefreshedWork } from './catalog-builder';
 import { jpServicesFromWatchProviders, soleJpServiceFromWatchProviders, type TmdbAdapter } from './tmdb-adapter';
 import { catalogKvKey, type CatalogKvMetadata, type KvReadPort } from './types';
 import type { LibraryEnrichTarget, LibraryPort } from './library';
-import { bMovieNextPage, isBMovieSlot, recordBMovies } from './b-movies';
+import { B_MOVIE_MAX_PAGE, bMovieNextPage, beginBMovieUpgrade, isBMovieSlot, recordBMovies, stepBMovieUpgrade } from './b-movies';
 
 export const REFILL_PATH = '/internal/refill';
 /** Cron（scheduled）からDO binding経由でだけ呼ぶ内部ルート。公開ルートは無い。 */
@@ -367,7 +367,15 @@ export class CloudRefill {
     version: string,
     filter: Filter,
     genreId?: number | null,
-    opts: { readonly reserveNormal?: number; readonly cron?: boolean; readonly dbOnly?: boolean; readonly maxDiscover?: number; readonly cronSlot?: number } = {},
+    opts: {
+      readonly reserveNormal?: number;
+      readonly cron?: boolean;
+      readonly dbOnly?: boolean;
+      readonly maxDiscover?: number;
+      readonly cronSlot?: number;
+      /** 実Cron（scheduled）のDB専用枠だけが立てる。B映画の移行パスに使ってよい枠。 */
+      readonly bUpgrade?: boolean;
+    } = {},
   ): Promise<RefillReply> {
     if (!isValidRefillVersion(version) || !isRefillFilter(filter)) return Promise.resolve({ status: 400, error: 'invalid_request' });
     if (genreId != null && !isRefillGenreFor(genreId, filter)) return Promise.resolve({ status: 400, error: 'invalid_genre' });
@@ -379,7 +387,9 @@ export class CloudRefill {
     const existing = cron ? undefined : this.inflight.get(version);
     if (existing !== undefined) return existing;
     const p = this.chain
-      .then(() => this.run(version, filter, genre, reserve, cron, opts.dbOnly === true && cron, opts.maxDiscover, opts.cronSlot))
+      .then(() =>
+        this.run(version, filter, genre, reserve, cron, opts.dbOnly === true && cron, opts.maxDiscover, opts.cronSlot, opts.bUpgrade === true && cron),
+      )
       .catch((): RefillReply => ({ status: 503, error: 'refill_unavailable', retryAfterSec: 60 }));
     this.chain = p;
     // 取り置き付き（Cron）の処理には手動要求を合流させない（手動が取り置き分の429を受けないため）。
@@ -534,6 +544,8 @@ export class CloudRefill {
       dbOnly,
       maxDiscover: this.discoverPages(cronSlot),
       ...(cronSlot !== undefined ? { cronSlot } : {}),
+      // 枠時刻付きの実CronのDB専用枠だけ（KV公開枠・手動・枠時刻なしは不可）。
+      ...(cronSlot !== undefined && dbOnly ? { bUpgrade: true } : {}),
     });
     if (reply.status === 200 && reply.body !== undefined) this.syncLibrary(reply.body);
     return { kind: 'refill', reply };
@@ -561,6 +573,7 @@ export class CloudRefill {
     dbOnly = false,
     maxDiscover?: number,
     cronSlot?: number,
+    bUpgradeSlot = false,
   ): Promise<RefillReply> {
     const { store } = this.deps;
     const start = this.deps.now();
@@ -593,7 +606,8 @@ export class CloudRefill {
     // DB専用Cronのうち4時間ごとの連続2枠（cronSlot%48が46・47 = JST 0/4/8/12/16/20時の50分・55分、1日12枠）は
     // 通常補充の代わりに日本のB映画を1ページだけ取る。偶数枠ずつ置き換えるので通常の映画/TV交互は偏らない。
     // 通常カーソル・refill:state・cursor:*・KVは動かさず、独立記録（b-movies.ts）だけを進める。
-    const bMode = libraryOnly && dbOnly && isBMovieSlot(cronSlot);
+    // 旧条件からの移行パス中は、実CronのDB専用枠ごとに（46・47以外も）B映画を1ページだけ取る（b-movies.ts）。
+    const bUpgradeCandidate = bUpgradeSlot && libraryOnly && dbOnly && cronSlot !== undefined;
 
     const pre = store.transaction((tx): RefillReply | null => {
       const now = this.deps.now();
@@ -614,6 +628,9 @@ export class CloudRefill {
       return null;
     });
     if (pre !== null) return pre;
+    // 開始（進捗キー作成）は送信できる見込みの枠でだけ行う。旧記録が無い・空なら何も書かない。
+    const bUpgrading = bUpgradeCandidate && store.transaction((tx) => beginBMovieUpgrade(tx, this.deps.now()));
+    const bMode = (libraryOnly && dbOnly && isBMovieSlot(cronSlot)) || bUpgrading;
 
     let adapter: TmdbAdapter | null = null;
     let expiringAt: number | null = null;
@@ -707,7 +724,14 @@ export class CloudRefill {
       this.saveDiscovered(bWorks, fetchedAt, base);
       if (bResult.calls > 0) {
         const keys = bWorks?.map((w) => w.key) ?? [];
-        store.transaction((tx) => recordBMovies(tx, this.deps.now(), keys, fetchedAt, bResult.cursors.movie));
+        const c = bResult.cursors.movie;
+        store.transaction((tx) => {
+          recordBMovies(tx, this.deps.now(), keys, fetchedAt, c);
+          // 移行パス: 成功1ページを消化（終端なら完了）。送信後の失敗は中止し、同じページを通常枠で取り直す。
+          if (bUpgrading) {
+            stepBMovieUpgrade(tx, bResult.kind === 'error' ? 'failed' : c.done || c.nextPage > B_MOVIE_MAX_PAGE ? 'terminal' : 'success');
+          }
+        });
       }
       if (bResult.kind !== 'error') return { status: 204 };
       switch (bResult.reason) {
